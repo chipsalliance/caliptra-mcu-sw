@@ -46,7 +46,6 @@ cfi = []
 hw-2-1 = []
 usb-recovery = ["dep:caliptra-mcu-usb-common"]
 network-boot = ["caliptra-mcu-boot-source-protocol", "caliptra-mcu-network-drivers", "caliptra-mcu-network-hil"]
-core_test = ["caliptra-mcu-romtime/core_test"]
 # Test-only: enables extra diagnostics in the I3C services / DOT recovery path.
 test-i3c-services = []
 # Test-only: enables DOT recovery reset coordination for ROM integration tests.
@@ -59,4 +58,8 @@ svn-manifest = []
 # `FirmwareBootReset`. Used by the DOT manifest hitless-update integration
 # test to exercise `FwHitlessUpdate::run` without a real PLDM update flow.
 test-force-hitless-update = []
+# Test-only: enables encrypted firmware boot decryption flow when selected by RomParameters.
+encrypted-boot = []
+# Test-only: enables populating UDS/FE from non-secret test OTP partitions when selected by RomParameters.
+non-secret-test-seeds = []
 stable-owner-key = []
