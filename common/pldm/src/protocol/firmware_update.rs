@@ -10,6 +10,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 pub const PLDM_FWUP_COMPONENT_RELEASE_DATA_LEN: usize = 8;
 pub const PLDM_FWUP_BASELINE_TRANSFER_SIZE: usize = 32;
 pub const PLDM_FWUP_MAX_PADDING_SIZE: usize = PLDM_FWUP_BASELINE_TRANSFER_SIZE;
+/// Longest version string this crate can hold. DSP0267 allows up to 255 bytes;
+/// this is our limit, not the protocol's, and longer strings are rejected.
 pub const PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN: usize = 32;
 pub const DESCRIPTOR_DATA_MAX_LEN: usize = 64; // Arbitrary limit for static storage
 pub const MAX_COMPONENT_COUNT: usize = 8; // Arbitrary limit, change as needed
@@ -348,6 +350,9 @@ impl PldmCodec for Descriptor {
             u16::decode(buffer.get(offset..).ok_or(PldmCodecError::BufferTooShort)?)?;
         offset += core::mem::size_of::<u16>();
 
+        if descriptor_length as usize > DESCRIPTOR_DATA_MAX_LEN {
+            return Err(PldmCodecError::InvalidData);
+        }
         let mut descriptor_data = [0u8; DESCRIPTOR_DATA_MAX_LEN];
         descriptor_data
             .get_mut(..descriptor_length as usize)
@@ -685,6 +690,9 @@ impl PldmCodec for ComponentParameterEntry {
         offset += core::mem::size_of::<ComponentParameterEntryFixed>();
 
         let active_comp_ver_str_len = comp_param_entry_fixed.active_comp_ver_str_len as usize;
+        if active_comp_ver_str_len > PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN {
+            return Err(PldmCodecError::InvalidData);
+        }
         let mut active_comp_ver_str = [0u8; PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN];
         active_comp_ver_str[..active_comp_ver_str_len].copy_from_slice(
             buffer
@@ -695,6 +703,9 @@ impl PldmCodec for ComponentParameterEntry {
 
         let pending_comp_ver_str = if comp_param_entry_fixed.pending_comp_ver_str_len > 0 {
             let len = comp_param_entry_fixed.pending_comp_ver_str_len as usize;
+            if len > PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN {
+                return Err(PldmCodecError::InvalidData);
+            }
             let mut arr = [0u8; PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN];
             arr[..len].copy_from_slice(
                 buffer
@@ -856,7 +867,7 @@ mod test {
         buffer[2..4].copy_from_slice(&descriptor.descriptor_length.to_ne_bytes());
         assert_eq!(
             Descriptor::decode(&buffer),
-            Err(PldmCodecError::BufferTooShort)
+            Err(PldmCodecError::InvalidData)
         );
     }
 
