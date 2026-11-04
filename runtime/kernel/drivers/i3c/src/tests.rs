@@ -94,6 +94,11 @@ impl Registers {
         unsafe { &*((self.0 + offset) as *const ReadWrite<u32>) }
     }
 
+    fn set_rx_queue_empty(&self, empty: bool) {
+        self.port(0x210)
+            .set(QueueStatus::RxDescQueueEmpty.val(empty as u32).value);
+    }
+
     fn base(&self) -> StaticRef<I3c> {
         // Safety: this permanent, aligned allocation covers the register block.
         unsafe { StaticRef::new(self.0 as *const I3c) }
@@ -159,6 +164,7 @@ impl TxClient for TxRecorder {
 struct RxRecorder {
     driver: &'static Driver,
     tx: &'static TxRecorder,
+    registers: Registers,
     requested: Cell<usize>,
     calls: Cell<usize>,
     tx_calls_at_rx: Cell<usize>,
@@ -180,8 +186,8 @@ impl RxClient for RxRecorder {
         self.tx_calls_at_rx.set(self.tx.calls.get());
         self.len.set(len);
         self.received.replace(buffer);
-        // A real FIFO pop deasserts RxDescStat. Test RAM has no read side effects.
-        self.driver.registers.tti_interrupt_status.set(0);
+        // Test RAM has no read side effects; model the FIFO pop.
+        self.registers.set_rx_queue_empty(true);
     }
 }
 
@@ -196,6 +202,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let registers = Registers::new();
+        registers.set_rx_queue_empty(true);
         let alarm = Box::leak(Box::new(TestAlarm::new()));
         let mux = Box::leak(Box::new(MuxAlarm::new(alarm)));
         alarm.set_alarm_client(mux);
@@ -211,6 +218,7 @@ impl Harness {
         let rx = Box::leak(Box::new(RxRecorder {
             driver,
             tx,
+            registers,
             requested: Cell::new(0),
             calls: Cell::new(0),
             tx_calls_at_rx: Cell::new(0),
@@ -242,6 +250,7 @@ impl Harness {
     }
 
     fn receive(&self, len: usize, error: u32) {
+        self.registers.set_rx_queue_empty(false);
         self.registers
             .port(0x270)
             .set((RxDesc::DataLength.val(len as u32) + RxDesc::Error.val(error)).value);
@@ -382,10 +391,10 @@ fn configured_read_and_write_limits_are_enforced() {
     assert_eq!(h.tx.buffer.take().unwrap().as_ptr(), ptr);
     h.driver.set_rx_buffer(buffer(8));
     h.receive(4, 0);
-    assert!(h.driver.handle_incoming_write());
+    assert_eq!(h.driver.handle_incoming_write(), RxDrain::Consumed);
     assert_eq!(h.rx.calls.get(), 0);
     h.receive(3, 0);
-    assert!(h.driver.handle_incoming_write());
+    assert_eq!(h.driver.handle_incoming_write(), RxDrain::Consumed);
     assert_eq!(h.rx.calls.get(), 1);
     assert_eq!(h.rx.len.get(), 3);
 }
@@ -523,7 +532,7 @@ fn rx_exact_length_and_padding_leave_unused_buffer_unchanged() {
         let ptr = buf.as_ptr();
         h.driver.set_rx_buffer(buf);
         h.receive(len, 0);
-        assert!(h.driver.handle_incoming_write());
+        assert_eq!(h.driver.handle_incoming_write(), RxDrain::Consumed);
         assert_eq!(h.rx.len.get(), len);
         let received = h.rx.received.take().unwrap();
         assert_eq!(received.as_ptr(), ptr);
@@ -542,7 +551,7 @@ fn rx_rejects_error_and_overflow_then_accepts_next_packet() {
     h.driver.set_rx_buffer(buf);
     for (len, error) in [(5, 1), (251, 0), (257, 0)] {
         h.receive(len, error);
-        assert!(h.driver.handle_incoming_write());
+        assert_eq!(h.driver.handle_incoming_write(), RxDrain::Consumed);
         assert_eq!(h.rx.calls.get(), 0);
         h.driver.rx_buffer.map(|buf| {
             assert_eq!(buf.as_ptr(), ptr);
@@ -550,13 +559,13 @@ fn rx_rejects_error_and_overflow_then_accepts_next_packet() {
         });
     }
     h.receive(4, 0);
-    assert!(h.driver.handle_incoming_write());
+    assert_eq!(h.driver.handle_incoming_write(), RxDrain::Consumed);
     assert_eq!(h.rx.calls.get(), 1);
     assert_eq!(h.rx.received.take().unwrap().as_ptr(), ptr);
 
     h.driver.set_rx_buffer(buffer(4));
     h.receive(5, 0);
-    assert!(h.driver.handle_incoming_write());
+    assert_eq!(h.driver.handle_incoming_write(), RxDrain::Consumed);
     assert_eq!(h.rx.calls.get(), 1);
     assert!(h.driver.rx_buffer.is_some());
 }
@@ -565,10 +574,6 @@ fn rx_rejects_error_and_overflow_then_accepts_next_packet() {
 fn rx_waits_for_buffer_and_retries_through_alarm() {
     let h = Harness::new();
     h.receive(4, 0);
-    h.driver
-        .registers
-        .tti_interrupt_status
-        .write(InterruptStatus::RxDescStat::SET);
     h.driver.handle_interrupt();
     assert_eq!(h.rx.requested.get(), 1);
     assert!(h.driver.retry_incoming_write.get());
@@ -585,11 +590,25 @@ fn rx_waits_for_buffer_and_retries_through_alarm() {
 }
 
 #[test]
+fn enable_schedules_drain_for_queued_rx_without_notification() {
+    let h = Harness::new();
+    h.driver.disable();
+    h.driver.set_rx_buffer(buffer(4));
+    // Hardware latches no RX_DESC_STAT while capture is disabled.
+    h.receive(4, 0);
+    h.driver.enable();
+    assert_eq!(h.rx.calls.get(), 0);
+    assert!(h.alarm.is_armed());
+    h.alarm.fire();
+    assert_eq!(h.rx.calls.get(), 1);
+}
+
+#[test]
 fn zero_length_rx_keeps_buffer_and_empty_tx_retries() {
     let h = Harness::new();
     h.driver.set_rx_buffer(buffer(4));
     h.receive(0, 0);
-    assert!(!h.driver.handle_incoming_write());
+    assert_eq!(h.driver.handle_incoming_write(), RxDrain::WaitingForBuffer);
     assert!(h.driver.rx_buffer.is_some());
     assert_eq!(h.rx.calls.get(), 0);
     h.driver.handle_outgoing_read();

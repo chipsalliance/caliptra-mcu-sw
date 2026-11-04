@@ -5,7 +5,7 @@
 use crate::hil::I3CTargetInfo;
 use crate::hil::{RxClient, TxClient};
 use caliptra_mcu_registers_generated::i3c::bits::{
-    InterruptEnable, InterruptStatus, Status, StbyCrDeviceAddr,
+    InterruptEnable, InterruptStatus, QueueStatus, Status, StbyCrDeviceAddr,
 };
 use caliptra_mcu_registers_generated::i3c::regs::I3c;
 use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
@@ -111,6 +111,17 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
                 + InterruptEnable::IbiDoneEn::SET
                 + InterruptEnable::TxDescCompleteEn::SET,
         );
+        // Writes received while RX_DESC_STAT_EN was clear raised no interrupt.
+        // Drain asynchronously via the alarm so enable() does not invoke client
+        // callbacks synchronously during a Tock downcall.
+        if !self
+            .registers
+            .tti_queue_status
+            .is_set(QueueStatus::RxDescQueueEmpty)
+        {
+            self.retry_incoming_write.set(true);
+            self.set_alarm(Self::RETRY_WAIT_TICKS);
+        }
     }
 
     pub fn disable_interrupts(&self) {
@@ -119,28 +130,39 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
     }
 
     pub fn handle_interrupt(&self) {
-        let mut tti_interrupts = self.registers.tti_interrupt_status.extract();
-        if tti_interrupts.get() != 0 {
-            if tti_interrupts.read(InterruptStatus::IbiDone) != 0 {
-                // we have to read the IBI status to clear the interrupt
-                let ibi_status = self.registers.tti_status.read(Status::LastIbiStatus);
-                self.ibi_done(ibi_status);
-            }
-            if tti_interrupts.read(InterruptStatus::TxDescComplete) != 0 {
-                self.registers
-                    .tti_interrupt_status
-                    .write(InterruptStatus::TxDescComplete::SET);
-                self.tx_desc_complete.set(true);
-                self.try_complete_tx();
-            }
-            // There is a pending Write Transaction. Software should read data from the RX Descriptor Queue and the RX Data Queue
-            while tti_interrupts.read(InterruptStatus::RxDescStat) != 0 {
-                if !self.handle_incoming_write() {
-                    break;
-                }
-                tti_interrupts = self.registers.tti_interrupt_status.extract();
-            }
+        let tti_interrupts = self.registers.tti_interrupt_status.extract();
+        if tti_interrupts.is_set(InterruptStatus::IbiDone) {
+            // we have to read the IBI status to clear the interrupt
+            let ibi_status = self.registers.tti_status.read(Status::LastIbiStatus);
+            self.ibi_done(ibi_status);
         }
+        if tti_interrupts.is_set(InterruptStatus::TxDescComplete) {
+            self.registers
+                .tti_interrupt_status
+                .write(InterruptStatus::TxDescComplete::SET);
+            self.tx_desc_complete.set(true);
+            self.try_complete_tx();
+        }
+        if tti_interrupts.is_set(InterruptStatus::RxDescStat) {
+            // Clear RX_DESC_STAT before draining: in RTL, rx_desc_queue_write_r
+            // latches one cycle after the queue write, so a pop inside that
+            // window can leave RX_DESC_STAT set on an empty queue.
+            self.registers
+                .tti_interrupt_status
+                .write(InterruptStatus::RxDescStat::SET);
+        }
+        self.drain_rx_queue();
+    }
+
+    fn drain_rx_queue(&self) {
+        // RX_DESC_STAT is cleared by any descriptor read, even if more writes
+        // are queued, so drain by queue occupancy instead.
+        while !self
+            .registers
+            .tti_queue_status
+            .is_set(QueueStatus::RxDescQueueEmpty)
+            && self.handle_incoming_write() == RxDrain::Consumed
+        {}
     }
 
     fn set_alarm(&self, ticks: u32) {
@@ -149,8 +171,7 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
     }
 
     // called when TTI has a private Write with data for us to grab
-    // Returns false if we could not process the write (e.g., no buffer available)
-    pub fn handle_incoming_write(&self) -> bool {
+    fn handle_incoming_write(&self) -> RxDrain {
         self.retry_incoming_write.set(false);
         if self.rx_buffer.is_none() {
             self.rx_client.map(|client| {
@@ -162,7 +183,7 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
             // try again later
             self.retry_incoming_write.set(true);
             self.set_alarm(Self::RETRY_WAIT_TICKS);
-            return false;
+            return RxDrain::WaitingForBuffer;
         };
 
         let desc = self.registers.tti_rx_desc_queue_port.get();
@@ -171,7 +192,7 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
         if len == 0 {
             // we're done
             self.rx_buffer.replace(rx_buffer);
-            return false;
+            return RxDrain::WaitingForBuffer;
         }
         let valid = desc.read(RxDesc::Error) == 0
             && len <= rx_buffer.len()
@@ -194,13 +215,13 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
         if !valid {
             // Keep the receive buffer armed for the next valid packet.
             self.rx_buffer.put(Some(rx_buffer));
-            return true;
+            return RxDrain::Consumed;
         }
 
         self.rx_client.map(|client| {
             client.receive_write(rx_buffer, len);
         });
-        true
+        RxDrain::Consumed
     }
 
     // called when TTI wants us to send data for a private Read
@@ -399,13 +420,19 @@ impl<'a, A: Alarm<'a>> crate::hil::I3CTarget<'a> for I3CCore<'a, A> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RxDrain {
+    Consumed,
+    WaitingForBuffer,
+}
+
 impl<'a, A: Alarm<'a>> AlarmClient for I3CCore<'a, A> {
     fn alarm(&self) {
         if self.retry_outgoing_read.get() {
             self.handle_outgoing_read();
         }
         if self.retry_incoming_write.get() {
-            self.handle_interrupt();
+            self.drain_rx_queue();
         }
     }
 }
