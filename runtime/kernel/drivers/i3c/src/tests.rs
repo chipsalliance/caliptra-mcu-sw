@@ -608,9 +608,13 @@ fn zero_length_rx_keeps_buffer_and_empty_tx_retries() {
     let h = Harness::new();
     h.driver.set_rx_buffer(buffer(4));
     h.receive(0, 0);
-    assert_eq!(h.driver.handle_incoming_write(), RxDrain::WaitingForBuffer);
+    assert_eq!(h.driver.handle_incoming_write(), RxDrain::Consumed);
+    // Test RAM does not model the descriptor pop.
+    h.registers.set_rx_queue_empty(true);
     assert!(h.driver.rx_buffer.is_some());
     assert_eq!(h.rx.calls.get(), 0);
+    assert!(!h.driver.retry_incoming_write.get());
+    assert!(!h.alarm.is_armed());
     h.driver.handle_outgoing_read();
     assert!(h.driver.retry_outgoing_read.get());
     h.alarm.fire();

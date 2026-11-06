@@ -190,9 +190,10 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
         let desc = LocalRegisterCopy::<u32, RxDesc::Register>::new(desc);
         let len = desc.read(RxDesc::DataLength) as usize;
         if len == 0 {
-            // we're done
+            // Discard empty/aborted writes without giving up the receive buffer.
+            // The descriptor read cleared RX_DESC_STAT; more may still be queued.
             self.rx_buffer.replace(rx_buffer);
-            return RxDrain::WaitingForBuffer;
+            return RxDrain::Consumed;
         }
         let valid = desc.read(RxDesc::Error) == 0
             && len <= rx_buffer.len()
