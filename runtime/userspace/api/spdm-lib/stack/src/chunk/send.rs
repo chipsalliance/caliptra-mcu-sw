@@ -32,7 +32,7 @@ use crate::vendor_defined;
 
 struct ChunkInfo {
     handle: u8,
-    chunk_seq_num: u16,
+    chunk_seq_num: u32,
     complete: bool,
 }
 
@@ -139,7 +139,7 @@ fn build_chunk_send_ack<'a, Pal: SpdmPal>(
     version: SpdmVersion,
     early_error: bool,
     handle: u8,
-    chunk_seq_num: u16,
+    chunk_seq_num: u32,
     response_to_large_request: &[u8],
 ) -> SpdmResult<PalBytes<'a, Pal>> {
     let head = pal.header_size();
@@ -159,7 +159,7 @@ fn build_chunk_send_ack<'a, Pal: SpdmPal>(
                 0
             },
             handle,
-            chunk_seq_num: U16::new(chunk_seq_num),
+            chunk_seq_num: U16::new(u16::try_from(chunk_seq_num).map_err(|_| SPDM_UNSPECIFIED)?), // chunk_seq_num was already checked while parsing the request
         })?;
     } else {
         w.write(&ChunkSendAckBodyV14 {
@@ -169,7 +169,7 @@ fn build_chunk_send_ack<'a, Pal: SpdmPal>(
                 0
             },
             handle,
-            chunk_seq_num: U32::new(chunk_seq_num as u32),
+            chunk_seq_num: U32::new(chunk_seq_num),
         })?;
     }
     w.write_bytes(response_to_large_request)?;
@@ -181,7 +181,7 @@ fn build_chunk_send_error_ack<'a, Pal: SpdmPal>(
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,
     version: SpdmVersion,
     handle: u8,
-    chunk_seq_num: u16,
+    chunk_seq_num: u32,
     error: SpdmError,
 ) -> SpdmResult<PalBytes<'a, Pal>> {
     let mut response = [0u8; SpdmMsgHdrPdu::SIZE + 2 + CALIPTRA_EXTENDED_ERROR_SIZE];
@@ -205,7 +205,7 @@ const DEBUG_UNLOCK_VENDOR_ID: [u8; 4] =
 
 enum ChunkProcessError {
     Spdm(SpdmError),
-    Early { handle: u8, chunk_seq_num: u16 },
+    Early { handle: u8, chunk_seq_num: u32 },
 }
 
 async fn process_chunk_send<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
@@ -244,11 +244,15 @@ async fn process_chunk_send<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     let (chunk_req, rest) = ChunkSendReqBody::ref_from_prefix(body)
         .map_err(|_| ChunkProcessError::Spdm(SPDM_INVALID_REQUEST))?;
     let handle = chunk_req.handle;
-    let chunk_seq_num = chunk_req.chunk_seq_num.get();
+    // Reassembly state still tracks 16-bit sequence numbers, so values above
+    // `u16::MAX` are rejected on SPDM 1.4 as well (see issue #2165).
+    let chunk_seq_num = chunk_req
+        .get_chunk_seq_num(state.version)
+        .ok()
+        .ok_or(ChunkProcessError::Spdm(SPDM_INVALID_REQUEST))?;
     let chunk_size = chunk_req.chunk_size.get() as usize;
     let last_chunk = (chunk_req.chunk_sender_attr & CHUNK_ATTR_LAST_CHUNK) != 0;
-    if chunk_req.reserved.get() != 0 || (chunk_req.chunk_sender_attr & !CHUNK_ATTR_LAST_CHUNK) != 0
-    {
+    if (chunk_req.chunk_sender_attr & !CHUNK_ATTR_LAST_CHUNK) != 0 {
         return Err(ChunkProcessError::Early {
             handle,
             chunk_seq_num,
@@ -308,7 +312,7 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,
     vdm: &Vdm,
     handle: u8,
-    chunk_seq_num: u16,
+    chunk_seq_num: u32,
     chunk_size: usize,
     last_chunk: bool,
     rest: &[u8],
@@ -421,7 +425,7 @@ async fn process_next_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,
     vdm: &Vdm,
     handle: u8,
-    chunk_seq_num: u16,
+    chunk_seq_num: u32,
     chunk_size: usize,
     last_chunk: bool,
     rest: &[u8],
@@ -745,7 +749,7 @@ async fn build_final_chunk_send_ack<
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,
     vdm: &Vdm,
     handle: u8,
-    chunk_seq_num: u16,
+    chunk_seq_num: u32,
 ) -> SpdmResult<PalBytes<'a, Pal>> {
     let active = state.large_msg_ctx.active_request().copied();
     let len = state.large_msg_ctx.state.large_msg_size as usize;
@@ -995,7 +999,7 @@ fn deliver_final_chunk_response<'a, Pal: SpdmPal>(
     pal: &'a Pal,
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,
     handle: u8,
-    chunk_seq_num: u16,
+    chunk_seq_num: u32,
     early_error: bool,
     response_to_large_request: &[u8],
 ) -> SpdmResult<PalBytes<'a, Pal>> {
@@ -1052,7 +1056,7 @@ async fn build_final_chunked_key_exchange_response<'a, Pal: SpdmPal, const MAX_S
     pal: &'a Pal,
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,
     handle: u8,
-    chunk_seq_num: u16,
+    chunk_seq_num: u32,
 ) -> SpdmResult<PalBytes<'a, Pal>> {
     let request_len = state.large_msg_ctx.state.large_msg_size as usize;
     let secure_session = state.large_msg_ctx.state.session_id.is_some();
