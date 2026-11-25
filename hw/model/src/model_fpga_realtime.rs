@@ -769,8 +769,12 @@ impl McuHwModel for ModelFpgaRealtime {
     {
         // Signal boot and select flash or recovery without clearing the input straps.
         let wires = &self.base.wrapper.regs().mci_generic_input_wires;
-        let gpio1 = (wires[1].get() | 0xc000_0000) & !(1 << 29);
-        let gpio1 = gpio1 | (u32::from(self.flash_boot) << 29);
+        let gpio1 = (wires[1].get() | 0xc000_0000) & !crate::MCI_FLASH_BOOT_WIRE_BIT;
+        let gpio1 = if self.flash_boot {
+            gpio1 | crate::MCI_FLASH_BOOT_WIRE_BIT
+        } else {
+            gpio1
+        };
         println!(
             "Setting: MCI generic input wires: {:08x?}",
             [wires[0].get(), gpio1]
