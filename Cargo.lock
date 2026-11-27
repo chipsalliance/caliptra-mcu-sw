@@ -1130,6 +1130,7 @@ dependencies = [
 name = "caliptra-mcu-components"
 version = "0.1.0"
 dependencies = [
+ "caliptra-api",
  "caliptra-mcu-capsules-emulator",
  "caliptra-mcu-capsules-runtime",
  "caliptra-mcu-config",
@@ -2241,6 +2242,7 @@ dependencies = [
  "caliptra-mcu-registers-generated",
  "caliptra-mcu-romtime",
  "caliptra-mcu-usb-common",
+ "caliptra-ureg",
  "constant_time_eq 0.4.2",
  "riscv-csr",
  "rv32i",
