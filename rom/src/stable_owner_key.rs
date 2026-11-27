@@ -19,7 +19,7 @@ use caliptra_api::mailbox::{
 use caliptra_mcu_error::{McuError, McuResult};
 use caliptra_mcu_registers_generated::{fuses, soc};
 use caliptra_mcu_romtime::otp::{Otp, HEK_OFFSETS, HEK_SEED_SIZE, HEK_ZER_MARKER_OFFSET};
-use caliptra_mcu_romtime::{McuRomBootStatus, StaticRef};
+use caliptra_mcu_romtime::{McuRomBootStatus, SocManagerMailbox, StaticRef};
 use tock_registers::interfaces::Writeable;
 use zerocopy::transmute;
 
