@@ -978,12 +978,23 @@ pub unsafe fn main() {
     );
 
     const CALIPTRA_SRAM_AXI_BASE: u32 = 0xA8C0_0000;
+    // Exclude the persistent storage reservation (_sstorage.._estorage) at the end
+    // of SRAM so DMA cannot read or write kernel-only storage.
+    // When built outside the firmware-bundler (e.g. cargo check), _sstorage ==
+    // _estorage == 0, so fall back to the full declared SRAM size.
+    let dma_sram_size = if addr_of!(_sstorage) as usize != addr_of!(_estorage) as usize {
+        (addr_of!(_sstorage) as u32)
+            .saturating_sub(MCU_MEMORY_MAP.sram_offset)
+            .min(MCU_MEMORY_MAP.sram_size)
+    } else {
+        MCU_MEMORY_MAP.sram_size
+    };
     let dma = caliptra_mcu_components::dma::DmaComponent::new(
         &emulator_peripherals.dma,
         board_kernel,
         caliptra_mcu_capsules_emulator::dma::DMA_CTRL_DRIVER_NUM,
         MCU_MEMORY_MAP.sram_offset,
-        MCU_MEMORY_MAP.sram_size,
+        dma_sram_size,
         CALIPTRA_SRAM_AXI_BASE,
     )
     .finalize(kernel::static_buf!(
