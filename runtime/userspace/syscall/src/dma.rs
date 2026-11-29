@@ -227,4 +227,19 @@ mod tests {
         let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, 7) };
         assert_eq!(dma.mcu_sram_to_cptra_axi(slice), Err(ErrorCode::Invalid));
     }
+
+    #[test]
+    fn test_mcu_sram_to_cptra_axi_rejects_reserved_storage_region() {
+        let kernel = fake::Kernel::new();
+        let driver = Rc::new(fake::FakeDMADriver::new());
+        kernel.add_driver(&driver);
+
+        let dma = DMA::<crate::DefaultSyscalls>::new();
+        // Reserved storage starts at the last 4 KiB of SRAM (0x400F_F000 in 1 MiB layout,
+        // 0xA8C7_F000 in 512 KiB FPGA layout).
+        for storage_addr in [0x400F_F000usize, 0xA8C7_F000usize] {
+            let slice = unsafe { core::slice::from_raw_parts(storage_addr as *const u8, 32) };
+            assert_eq!(dma.mcu_sram_to_cptra_axi(slice), Err(ErrorCode::Size));
+        }
+    }
 }
