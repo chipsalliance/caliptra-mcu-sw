@@ -27,7 +27,9 @@ use caliptra_mcu_spdm_codec::{
     KeyExSel, KeyScheduleAlgos, NegotiateAlgorithmsReqBodyFixed, OtherParamSupport, PqcAsymAlgos,
     ResponseBody, SpdmMsgHdrPdu, SpdmVersion,
 };
-use caliptra_mcu_spdm_traits::{PalBytes, SpdmPal, SpdmPalAlloc, SpdmPalIo, SpdmPalIoTransport};
+use caliptra_mcu_spdm_traits::{
+    PalBytes, SpdmPal, SpdmPalAlloc, SpdmPalAsymAlgo, SpdmPalIo, SpdmPalIoTransport,
+};
 use zerocopy::FromBytes;
 
 use crate::build::build_response;
@@ -91,13 +93,29 @@ pub(crate) async fn handle_negotiate_algorithms<'a, Pal: SpdmPal>(
     let (resp, spdm_len) = {
         let alg_structs = locate_alg_structs(fixed, body)?;
         let peer = parse_peer_algs(alg_structs, state.version)?;
+        let pqc = if state.version >= SpdmVersion::V14 {
+            state.pqc_asym_sel & fixed.pqc_asym_algo
+        } else {
+            PqcAsymAlgos::EMPTY
+        };
+        let base = state.base_asym_sel & fixed.base_asym_algo;
+        let prefer_pqc = !pqc.is_empty()
+            && (base.is_empty()
+                || pal.provisioned_slots(SpdmPalAsymAlgo::MlDsa87) != 0
+                || pal.provisioned_slots(SpdmPalAsymAlgo::EccP384) == 0);
+        (
+            state.negotiated_base_asym_sel,
+            state.negotiated_pqc_asym_sel,
+        ) = if prefer_pqc {
+            (AsymAlgos::EMPTY, pqc)
+        } else {
+            (base, PqcAsymAlgos::EMPTY)
+        };
         let (rsp_body, key_ex_sel) =
             build_response_body(state, fixed, &peer, pal.secure_message_supported());
         let spdm_len = rsp_body.encoded_size();
         state.other_param_sel = rsp_body.other_param_support;
-        state.negotiated_base_asym_sel = rsp_body.base_asym_sel;
         state.negotiated_base_hash_sel = rsp_body.base_hash_sel;
-        state.negotiated_pqc_asym_sel = rsp_body.pqc_asym_sel;
         state.negotiated_key_ex_sel = key_ex_sel;
 
         let resp = build_response(pal, io, state.version, &rsp_body)?;
@@ -140,9 +158,6 @@ fn locate_alg_structs<'a>(
     fixed: &NegotiateAlgorithmsReqBodyFixed,
     body: &'a [u8],
 ) -> SpdmResult<&'a [u8]> {
-    // PQCAsymAlgo is ignored because this responder only selects classical
-    // signatures. Reserved fields and bits are ignored when received.
-
     // `length` is the full request size including the 2-byte SPDM
     // common header — `body` starts after it.
     let total = fixed.length.get();
@@ -235,7 +250,7 @@ fn parse_peer_algs(slice: &[u8], version: SpdmVersion) -> SpdmResult<PeerAlgs> {
 }
 
 /// Builds the `ALGORITHMS` response body by intersecting the
-/// responder's local policy with the peer-offered bitmaps.
+/// responder's fixed policy with the peer-offered bitmaps.
 ///
 /// Because local profiles set at most one bit per family, every
 /// `state.X & peer.X` is either the responder's single bit or
@@ -244,9 +259,8 @@ fn parse_peer_algs(slice: &[u8], version: SpdmVersion) -> SpdmResult<PeerAlgs> {
 /// # Parameters
 ///
 /// * `state` — Connection state holding the responder's fixed policy.
-/// * `fixed` — Decoded fixed prefix of the request (provides
-///   per-family bitmaps for `MeasurementSpec`, `OtherParamSupport`,
-///   `BaseAsymAlgo`, `BaseHashAlgo`).
+/// * `fixed` — Decoded fixed prefix of the request, including the
+///   requester's base and PQC signing algorithms.
 /// * `peer` — Peer-offered DHE / AEAD / KeySchedule bitmaps from the
 ///   `AlgStruct[]` tail.
 ///
@@ -284,17 +298,6 @@ fn build_response_body<S, L>(
         );
     }
 
-    let (base_asym_sel, pqc_asym_sel) = if state.version >= SpdmVersion::V14
-        && !(state.pqc_asym_sel & fixed.pqc_asym_algo).is_empty()
-    {
-        (AsymAlgos::EMPTY, state.pqc_asym_sel & fixed.pqc_asym_algo)
-    } else {
-        (
-            state.base_asym_sel & fixed.base_asym_algo,
-            PqcAsymAlgos::EMPTY,
-        )
-    };
-
     // Select ML-KEM if available, DHE otherwise.
     let key_ex_sel = if !kem.is_empty() {
         KeyExSel::Kem
@@ -311,9 +314,9 @@ fn build_response_body<S, L>(
             // MeasurementHashAlgo has no peer bitmap to intersect — the
             // requester relies on the responder's choice.
             meas_hash_algo: state.meas_hash_algo,
-            base_asym_sel,
+            base_asym_sel: state.negotiated_base_asym_sel,
             base_hash_sel: state.base_hash_sel & fixed.base_hash_algo,
-            pqc_asym_sel,
+            pqc_asym_sel: state.negotiated_pqc_asym_sel,
             // Although DHE and KEM are mutually exclusive, we place them at two distinct indices
             // to perserve ordering requirements (`AlgType` has to be monotonically rising).
             // A more sophisicated approach might be necessary if the space is needed otherwise.
@@ -339,7 +342,7 @@ fn multi_key_cap_allows_connection(local: CapFlags, peer: CapFlags) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
 
     use super::*;
@@ -357,7 +360,7 @@ mod tests {
     use crate::measurements::support;
     use support::{test_digest, TestHashState, TestIo, TestPal};
 
-    fn negotiate_request(
+    pub(crate) fn negotiate_request(
         version: SpdmVersion,
         pqc_asym_algo: PqcAsymAlgos,
         base_asym_algo: AsymAlgos,
@@ -723,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn test_algorithms_v14_negotiates_mldsa87_and_sets_asym_algo() {
+    fn v14_ecc_only_provisioned_falls_back_to_ecc_and_gets_digests() {
         let req = negotiate_request(
             SpdmVersion::V14,
             PqcAsymAlgos::ML_DSA_87,
@@ -731,7 +734,10 @@ mod tests {
             false,
         );
 
-        let pal = TestPal::default();
+        let pal = TestPal {
+            mldsa_provisioned_slots: Some(0),
+            ..TestPal::default()
+        };
         let mut state = ConnectionState {
             version: SpdmVersion::V14,
             phase: Phase::AfterCapabilities,
@@ -742,16 +748,13 @@ mod tests {
 
         assert_eq!(
             state.negotiated_base_asym_sel.into_bits(),
-            AsymAlgos::EMPTY.into_bits()
+            AsymAlgos::ECDSA_ECC_NIST_P384.into_bits()
         );
         assert_eq!(
             state.negotiated_pqc_asym_sel.into_bits(),
-            PqcAsymAlgos::ML_DSA_87.into_bits()
+            PqcAsymAlgos::EMPTY.into_bits()
         );
-        assert_eq!(
-            state.asym_algo(),
-            caliptra_mcu_spdm_traits::SpdmPalAsymAlgo::MlDsa87
-        );
+        assert_eq!(state.asym_algo(), SpdmPalAsymAlgo::EccP384);
         assert_eq!(state.phase, Phase::AfterAlgorithms);
 
         let (_hdr, body) = SpdmMsgHdrPdu::ref_from_prefix(&response[..]).unwrap();
@@ -761,11 +764,113 @@ mod tests {
         .unwrap();
         assert_eq!(
             fixed.base_asym_sel.into_bits(),
-            AsymAlgos::EMPTY.into_bits()
+            AsymAlgos::ECDSA_ECC_NIST_P384.into_bits()
         );
         assert_eq!(
             fixed.pqc_asym_sel.into_bits(),
+            PqcAsymAlgos::EMPTY.into_bits()
+        );
+
+        let digests_req = [SpdmVersion::V14.to_u8(), ReqRespCode::GET_DIGESTS.0, 0, 0];
+        let digests_io = TestIo::message(digests_req.to_vec());
+        let (digests_rsp, spdm_len) = block_on(crate::digests::handle_get_digests(
+            &mut state,
+            &pal,
+            &digests_io,
+            &digests_req,
+        ))
+        .unwrap();
+        assert_eq!(state.phase, Phase::AfterDigests);
+        assert_eq!(digests_rsp[1], ReqRespCode::DIGESTS.0);
+        assert_eq!(digests_rsp[3], 0b0000_0001);
+        assert_eq!(spdm_len, 4 + 48);
+
+        // If the requester offers only ML-DSA-87, it is still selected even when
+        // only ECC is currently provisioned.
+        let mut mldsa_only_state = ConnectionState {
+            version: SpdmVersion::V14,
+            phase: Phase::AfterCapabilities,
+            ..ConnectionState::default()
+        };
+        let mldsa_only_io = TestIo::message(negotiate_request(
+            SpdmVersion::V14,
+            PqcAsymAlgos::ML_DSA_87,
+            AsymAlgos::EMPTY,
+            false,
+        ));
+        block_on(handle_negotiate_algorithms(
+            &mut mldsa_only_state,
+            &pal,
+            &mldsa_only_io,
+        ))
+        .unwrap();
+        assert!(mldsa_only_state.negotiated_base_asym_sel.is_empty());
+        assert_eq!(
+            mldsa_only_state.negotiated_pqc_asym_sel.into_bits(),
             PqcAsymAlgos::ML_DSA_87.into_bits()
+        );
+    }
+
+    #[test]
+    fn v14_has_no_match_when_requester_offers_no_supported_signing_algorithm() {
+        let pal = TestPal::default();
+        let mut state = ConnectionState {
+            version: SpdmVersion::V14,
+            phase: Phase::AfterCapabilities,
+            ..ConnectionState::default()
+        };
+        let io = TestIo::message(negotiate_request(
+            SpdmVersion::V14,
+            PqcAsymAlgos::EMPTY,
+            AsymAlgos::EMPTY,
+            false,
+        ));
+        let response = block_on(handle_negotiate_algorithms(&mut state, &pal, &io)).unwrap();
+        let (_, body) = SpdmMsgHdrPdu::ref_from_prefix(&response).unwrap();
+        let (fixed, _) = AlgorithmsRspBodyFixed::ref_from_prefix(body).unwrap();
+        assert!(fixed.base_asym_sel.is_empty() && fixed.pqc_asym_sel.is_empty());
+        assert!(
+            state.negotiated_base_asym_sel.is_empty() && state.negotiated_pqc_asym_sel.is_empty()
+        );
+    }
+
+    #[cfg(feature = "set-certificate")]
+    #[test]
+    fn v14_set_certificate_installs_the_first_chain_for_the_negotiated_algorithm() {
+        let pal = TestPal {
+            supported_slots: 1,
+            provisioned_slots: 0,
+            ..TestPal::default()
+        };
+        let mut state = ConnectionState {
+            version: SpdmVersion::V14,
+            phase: Phase::AfterCapabilities,
+            advertised_cap_flags: CapFlags::SET_CERT | CapFlags::ALIAS_CERT,
+            ..ConnectionState::default()
+        };
+        let io = TestIo::message(negotiate_request(
+            SpdmVersion::V14,
+            PqcAsymAlgos::ML_DSA_87,
+            AsymAlgos::ECDSA_ECC_NIST_P384,
+            false,
+        ));
+        block_on(handle_negotiate_algorithms(&mut state, &pal, &io)).unwrap();
+        assert!(state.negotiated_base_asym_sel.is_empty());
+        assert_eq!(
+            state.negotiated_pqc_asym_sel.into_bits(),
+            PqcAsymAlgos::ML_DSA_87.into_bits()
+        );
+
+        let payload = support::cert_payload(pal.cert_chain, test_digest(&pal.cert_chain[..5]));
+        let io = support::set_certificate_io(SpdmVersion::V14, 0, 0, &payload);
+        let response = block_on(crate::set_certificate::handle_set_certificate(
+            &mut state, &pal, &io,
+        ))
+        .unwrap();
+        assert_eq!(response[1], ReqRespCode::SET_CERTIFICATE_RSP.0);
+        assert_eq!(
+            pal.write_algo.get(),
+            Some(caliptra_mcu_spdm_traits::SpdmPalAsymAlgo::MlDsa87)
         );
     }
 
@@ -773,11 +878,14 @@ mod tests {
     fn test_algorithms_v12_omits_pqc_asym_algo() {
         let req = negotiate_request(
             SpdmVersion::V12,
-            PqcAsymAlgos::EMPTY,
+            PqcAsymAlgos::ML_DSA_87,
             AsymAlgos::ECDSA_ECC_NIST_P384,
             false,
         );
-        let pal = TestPal::default();
+        let pal = TestPal {
+            provisioned_slots: 0,
+            ..TestPal::default()
+        };
         let mut state = ConnectionState {
             version: SpdmVersion::V12,
             phase: Phase::AfterCapabilities,
@@ -800,6 +908,10 @@ mod tests {
             body.get(..AlgorithmsRspBodyFixed::SIZE).unwrap(),
         )
         .unwrap();
+        assert_eq!(
+            fixed.base_asym_sel.into_bits(),
+            AsymAlgos::ECDSA_ECC_NIST_P384.into_bits()
+        );
         assert_eq!(
             fixed.pqc_asym_sel.into_bits(),
             PqcAsymAlgos::EMPTY.into_bits()

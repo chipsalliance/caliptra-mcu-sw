@@ -398,17 +398,19 @@ fn test_get_certificate_chunked_full_fetch() {
 }
 
 #[test]
-fn test_get_certificate_v14_with_mldsa87_negotiated() {
-    let pal = TestPal::default();
+fn v14_empty_mldsa_slot_reports_capacity_but_does_not_serve_the_ecc_chain() {
+    let pal = TestPal {
+        mldsa_provisioned_slots: Some(0),
+        ..TestPal::default()
+    };
     let mut state = init_cert_test_state(SpdmVersion::V14, &pal);
     state.advertised_cap_flags |= CapFlags::LARGE_RESP;
+    state.negotiated_base_asym_sel = AsymAlgos::EMPTY;
     state.negotiated_pqc_asym_sel = caliptra_mcu_spdm_codec::PqcAsymAlgos::ML_DSA_87;
-    assert_eq!(
-        state.asym_algo(),
-        caliptra_mcu_spdm_traits::SpdmPalAsymAlgo::MlDsa87
-    );
-
     let mut sessions = SessionManager::new();
+    let read = standard_cert_request(SpdmVersion::V14, 0, 0, 0, u16::MAX);
+    let err = dispatch_cert_request(&mut state, &mut sessions, &pal, read).unwrap_err();
+    assert_eq!(err, SPDM_INVALID_REQUEST);
     let total_len = (SPDM_CERT_CHAIN_HDR_LEN + TEST_CERT_CHAIN.len()) as u32;
 
     // Query size using large cert request
@@ -427,6 +429,32 @@ fn test_get_certificate_v14_with_mldsa87_negotiated() {
     };
     assert_eq!(body, &wanted_body);
     assert!(payload.is_empty());
+}
+
+#[test]
+fn test_get_digests_without_provisioned_chains_returns_error() {
+    for version in [SpdmVersion::V12, SpdmVersion::V14] {
+        let pal = TestPal {
+            provisioned_slots: if version == SpdmVersion::V14 { 1 } else { 0 },
+            mldsa_provisioned_slots: Some(0),
+            ..TestPal::default()
+        };
+        let mut state = init_cert_test_state(version, &pal);
+        if version == SpdmVersion::V14 {
+            state.negotiated_base_asym_sel = caliptra_mcu_spdm_codec::AsymAlgos::EMPTY;
+            state.negotiated_pqc_asym_sel = caliptra_mcu_spdm_codec::PqcAsymAlgos::ML_DSA_87;
+        }
+        let io = TestIo::message(vec![version.to_u8(), ReqRespCode::GET_DIGESTS.0, 0, 0]);
+        let err = block_on(crate::digests::handle_get_digests(
+            &mut state,
+            &pal,
+            &io,
+            &io.request,
+        ))
+        .unwrap_err();
+        assert_eq!(err.spec_byte(), SPDM_UNSPECIFIED.spec_byte());
+        assert_eq!(state.phase, Phase::AfterAlgorithms);
+    }
 }
 
 #[test]

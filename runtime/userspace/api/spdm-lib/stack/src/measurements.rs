@@ -702,15 +702,27 @@ mod tests {
     }
 
     #[test]
-    fn measurements_without_signature_is_algorithm_independent() {
+    fn measurements_without_a_matching_chain_are_available_only_unsigned() {
         let pal = support::TestPal {
             mtu: 8192,
             large_buffered_msg_capacity: 8192,
             measurement_info: &MEASUREMENT_INFO,
             measurement_value: &MEASUREMENT_VALUE,
+            mldsa_provisioned_slots: Some(0),
             ..Default::default()
         };
         let mut state = mldsa_state(SpdmVersion::V14);
+
+        let io = support::TestIo::message(get_measurements_request(SpdmVersion::V14, true));
+        block_on(state.transcript.append_vca(&pal, &io, b"VCA")).unwrap();
+        let err = block_on(handle_get_measurements_req(
+            &mut state,
+            &pal,
+            &io,
+            io.request(),
+        ))
+        .unwrap_err();
+        assert_eq!(err, SPDM_INVALID_REQUEST);
 
         let io = support::TestIo::message(get_measurements_request(SpdmVersion::V14, false));
         let (resp, _) = block_on(handle_get_measurements_req(
