@@ -11,10 +11,11 @@
 //! 3. Session used for secured message framing
 //! 4. GET_VERSION or error → [`SessionManager::remove_all_and_destroy`]
 
-use caliptra_mcu_spdm_codec::{errors::SPDM_SESSION_LIMIT_EXCEEDED, SpdmVersion};
+use caliptra_mcu_spdm_codec::SpdmVersion;
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalHash, SpdmPalIo};
 use core::ops::{Deref, DerefMut};
 
+use crate::error::{SpdmResult, SPDM_SESSION_LIMIT_EXCEEDED};
 use crate::key_schedule::{spdm_version_str, KeySchedule};
 
 // ── Session state ───────────────────────────────────────────────────
@@ -211,7 +212,7 @@ impl<K: Clone, S, B: Deref<Target = SessionInfo<K, S>> + DerefMut, const N: usiz
         req_session_id: u16,
         version: SpdmVersion,
         alloc_fn: impl FnOnce(SessionInfo<K, S>) -> McuResult<B>,
-    ) -> McuResult<u32> {
+    ) -> SpdmResult<u32> {
         let slot = self
             .sessions
             .iter()
@@ -279,7 +280,7 @@ impl<K: Clone, S, B: Deref<Target = SessionInfo<K, S>> + DerefMut, const N: usiz
 
     /// Allocate a responder session ID that doesn't collide with
     /// existing sessions. Skips ID 0.
-    fn alloc_rsp_session_id(&mut self, req_id: u16) -> McuResult<u16> {
+    fn alloc_rsp_session_id(&mut self, req_id: u16) -> SpdmResult<u16> {
         // Try up to N+1 IDs (to handle wrap-around)
         for _ in 0..=N {
             let rsp_id = self.next_rsp_session_id;
@@ -365,7 +366,7 @@ mod tests {
 
     type TestManager<const N: usize> = SessionManager<u8, (), Box<SessionInfo<u8, ()>>, N>;
 
-    fn create<const N: usize>(sessions: &mut TestManager<N>, requester_id: u16) -> McuResult<u32> {
+    fn create<const N: usize>(sessions: &mut TestManager<N>, requester_id: u16) -> SpdmResult<u32> {
         sessions.create_session(requester_id, SpdmVersion::V12, |info| Ok(Box::new(info)))
     }
 

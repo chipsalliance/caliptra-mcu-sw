@@ -30,9 +30,7 @@ const _: () = assert!(ML_KEM_1024_EXCHANGE_DATA_SIZE == MLKEM1024_CIPHERTEXT_SIZ
 
 use crate::build::{align_send_len, sign_transcript};
 use crate::chunk::{self, WipeOnDrop};
-use crate::error::{
-    SpdmError, SpdmResult, SPDM_INVALID_REQUEST, SPDM_UNEXPECTED_REQUEST, SPDM_UNSPECIFIED,
-};
+use crate::error::{SpdmResult, SPDM_INVALID_REQUEST, SPDM_UNEXPECTED_REQUEST, SPDM_UNSPECIFIED};
 use crate::key_schedule::SessionKeyType;
 use crate::stack::{ConnState, Phase, Sessions};
 
@@ -307,8 +305,7 @@ async fn handle_key_exchange_request<'a, Pal: SpdmPal, const N: usize>(
         pal.alloc_persistent(info)
     }) {
         Ok(id) => id,
-        Err(e) => {
-            let err = SpdmError::from(e);
+        Err(err) => {
             drop(shared_secret);
             return Err(err);
         }

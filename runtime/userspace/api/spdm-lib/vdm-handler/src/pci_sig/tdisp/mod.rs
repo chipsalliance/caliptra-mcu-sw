@@ -10,7 +10,7 @@ mod commands;
 mod driver;
 mod state;
 
-use caliptra_mcu_spdm_codec::errors::{SPDM_INVALID_REQUEST, SPDM_VERSION_MISMATCH};
+use super::{VDM_INVALID_REQUEST, VDM_VERSION_MISMATCH};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     TdispMessageHeader, TDISP_HEADER_LEN,
 };
@@ -74,7 +74,7 @@ where
         let (req_hdr, req_payload) = TdispMessageHeader::decode(payload)?;
 
         if TdispVersion::try_from(req_hdr.version).is_err() {
-            return Err(SPDM_VERSION_MISMATCH);
+            return Err(VDM_VERSION_MISMATCH);
         }
 
         let req_code = match TdispCommand::try_from(req_hdr.message_type) {
@@ -131,13 +131,13 @@ where
                 TDISP_ERROR_UNSUPPORTED_REQUEST,
                 req_hdr.message_type as u32,
             )),
-            _ => Err(SPDM_INVALID_REQUEST),
+            _ => Err(VDM_INVALID_REQUEST),
         }?;
 
         match result {
             TdispHandlerResult::Response(payload_len) => {
                 let Some(response_code) = req_code.response() else {
-                    return Err(SPDM_INVALID_REQUEST);
+                    return Err(VDM_INVALID_REQUEST);
                 };
                 TdispMessageHeader::new(req_hdr.version, response_code, req_hdr.interface_id)
                     .encode(out)?;

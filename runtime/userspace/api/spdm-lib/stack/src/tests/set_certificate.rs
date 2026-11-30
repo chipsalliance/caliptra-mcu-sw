@@ -4,10 +4,18 @@ extern crate std;
 
 use super::*;
 use crate::error::{SPDM_BUSY, SPDM_OPERATION_FAILED, SPDM_RESET_REQUIRED, SPDM_UNSPECIFIED};
-use caliptra_mcu_spdm_codec::{errors as wire_errors, OtherParamSupport, PqcAsymAlgos};
+use caliptra_mcu_spdm_codec::{OtherParamSupport, PqcAsymAlgos};
+use caliptra_mcu_spdm_errors::SUBDOMAIN_PAL;
 use caliptra_mcu_spdm_traits::SpdmPalAsymAlgo;
 use futures::executor::block_on;
+use mcu_error::domain;
 use std::vec::Vec;
+
+const PAL_CERT_BUSY: McuErrorCode = McuErrorCode::new(domain::SPDM, SUBDOMAIN_PAL, 0x0003);
+const PAL_CERT_RESET_REQUIRED: McuErrorCode =
+    McuErrorCode::new(domain::SPDM, SUBDOMAIN_PAL, 0x000C);
+const PAL_CERT_OPERATION_FAILED: McuErrorCode =
+    McuErrorCode::new(domain::SPDM, SUBDOMAIN_PAL, 0x0044);
 
 #[path = "support.rs"]
 mod support;
@@ -452,7 +460,7 @@ fn test_handle_set_certificate_calls_pal_validation_before_write() {
 #[test]
 fn test_handle_set_certificate_preserves_wire_validation_error() {
     let pal = TestPal {
-        validate_error: Some(wire_errors::SPDM_OPERATION_FAILED),
+        validate_error: Some(PAL_CERT_OPERATION_FAILED),
         ..TestPal::default()
     };
     let mut state = state(SpdmVersion::V12);
@@ -469,7 +477,7 @@ fn test_handle_set_certificate_preserves_wire_validation_error() {
 #[test]
 fn test_handle_set_certificate_preserves_wire_write_error() {
     let pal = TestPal {
-        write_error: Some(wire_errors::SPDM_BUSY),
+        write_error: Some(PAL_CERT_BUSY),
         ..TestPal::default()
     };
     let mut state = state(SpdmVersion::V12);
@@ -486,7 +494,7 @@ fn test_handle_set_certificate_preserves_wire_write_error() {
 #[test]
 fn test_handle_set_certificate_preserves_wire_erase_error() {
     let pal = TestPal {
-        erase_error: Some(wire_errors::SPDM_RESET_REQUIRED),
+        erase_error: Some(PAL_CERT_RESET_REQUIRED),
         ..TestPal::default()
     };
     let mut state = state(SpdmVersion::V13);
