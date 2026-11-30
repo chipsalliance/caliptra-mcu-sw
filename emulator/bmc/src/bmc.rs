@@ -12,9 +12,18 @@ pub struct Bmc {
 
     /// Recovery state machine
     recovery_state_machine: recovery::StateMachine<recovery::Context>,
+
+    /// Clock cycles until the next read of the recovery interface.
+    recovery_poll_countdown: u32,
 }
 
 impl Bmc {
+    /// Clock cycles between reads of the recovery interface. Each read is an
+    /// event that every Caliptra peripheral sees and that Caliptra answers
+    /// with another, so reading on every cycle dominates the emulator's run
+    /// time.
+    const RECOVERY_POLL_INTERVAL: u32 = 128;
+
     pub fn new(
         events_to_caliptra: mpsc::Sender<Event>,
         events_from_caliptra: mpsc::Receiver<Event>,
@@ -28,6 +37,7 @@ impl Bmc {
             events_to_mcu,
             events_from_mcu,
             recovery_state_machine: recovery::StateMachine::new(recovery_context),
+            recovery_poll_countdown: 0,
         }
     }
 
@@ -87,6 +97,12 @@ impl Bmc {
         if state == recovery::States::Done {
             return;
         }
+
+        if self.recovery_poll_countdown > 0 {
+            self.recovery_poll_countdown -= 1;
+            return;
+        }
+        self.recovery_poll_countdown = Self::RECOVERY_POLL_INTERVAL - 1;
 
         if let Some(event) = recovery::state_to_read_request(state) {
             self.events_to_caliptra.send(event).unwrap();
