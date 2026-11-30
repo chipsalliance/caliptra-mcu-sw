@@ -11,7 +11,7 @@ Abstract:
     File contains Ethernet peripheral implementation for the Network Coprocessor.
 --*/
 
-use caliptra_emu_bus::{Clock, ReadWriteRegister, Timer};
+use caliptra_emu_bus::{ActionHandle, Clock, ReadWriteRegister, Timer};
 use caliptra_emu_cpu::Irq;
 use caliptra_emu_types::RvData;
 use caliptra_mcu_emulator_registers_generated::ethernet::{EthernetGenerated, EthernetPeripheral};
@@ -187,6 +187,8 @@ pub struct Ethernet {
     irq: Irq,
     irq_pending: bool,
     timer: Timer,
+    /// The scheduled periodic poll.
+    next_poll: Option<ActionHandle>,
 }
 
 impl Ethernet {
@@ -199,7 +201,7 @@ impl Ethernet {
     pub fn new(tap: Option<Arc<Mutex<Box<dyn TapDevice>>>>, irq: Irq, clock: &Clock) -> Self {
         let timer = Timer::new(clock);
         // Schedule initial poll
-        timer.schedule_poll_in(1);
+        let next_poll = Some(timer.schedule_poll_in(1));
         Self {
             generated: EthernetGenerated::new(),
             tap,
@@ -209,6 +211,7 @@ impl Ethernet {
             irq,
             irq_pending: false,
             timer,
+            next_poll,
         }
     }
 
@@ -332,8 +335,11 @@ impl EthernetPeripheral for Ethernet {
         // Poll for incoming frames
         self.poll_rx();
 
-        // Schedule next poll
-        self.timer.schedule_poll_in(1000); // Poll every 1000 cycles
+        // Schedule the next poll (every 1000 cycles) once the previous one
+        // has fired; other peripherals' poll requests also end up here.
+        if self.timer.fired(&mut self.next_poll) {
+            self.next_poll = Some(self.timer.schedule_poll_in(1000));
+        }
     }
 
     fn warm_reset(&mut self) {
