@@ -1,6 +1,6 @@
 // Licensed under the Apache-2.0 license
 
-use caliptra_mcu_spdm_codec::errors::SPDM_INVALID_REQUEST;
+use crate::pci_sig::VDM_INVALID_REQUEST;
 use caliptra_mcu_spdm_codec::{
     IdeKmHdr, IdeRegBlock, LinkIdeStreamRegBlock, PortConfig, Query, SelectiveIdeStreamRegBlock,
     WireReader, WireWriter,
@@ -40,7 +40,7 @@ where
     W: QueryResponseWriter,
     Alloc: SpdmPalAlloc,
 {
-    let query = *reader.read::<Query>().map_err(|_| SPDM_INVALID_REQUEST)?;
+    let query = *reader.read::<Query>().map_err(|_| VDM_INVALID_REQUEST)?;
     generate_query_resp(query.port_index, driver, scratch, writer)
 }
 
@@ -59,28 +59,28 @@ where
         .write(&IdeKmHdr {
             object_id: caliptra_mcu_spdm_codec::IDE_KM_OBJECT_ID_QUERY_RESP,
         })
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
 
     writer
         .write(&Query {
             reserved: 0,
             port_index,
         })
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
 
     let port_config: PortConfig = driver
         .port_config(port_index, scratch)
         .map_err(map_ide_error)?;
     writer
         .write(&port_config)
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
 
     let ide_reg_block: IdeRegBlock = driver
         .ide_reg_block(port_index, scratch)
         .map_err(map_ide_error)?;
     writer
         .write(&ide_reg_block)
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
 
     let ide_cap_reg = ide_reg_block.ide_cap_reg;
     if ide_cap_reg.link_ide_stream_supported() == 1 {
@@ -88,7 +88,7 @@ where
             let block: LinkIdeStreamRegBlock = driver
                 .link_ide_reg_block(port_index, block_index, scratch)
                 .map_err(map_ide_error)?;
-            writer.write(&block).map_err(|_| SPDM_INVALID_REQUEST)?;
+            writer.write(&block).map_err(|_| VDM_INVALID_REQUEST)?;
         }
     }
 
@@ -113,26 +113,26 @@ where
 {
     let count = block.capability_reg.num_addr_association_reg_blocks() as usize;
     if count > caliptra_mcu_spdm_codec::MAX_SELECTIVE_IDE_ADDR_ASSOC_BLOCK_COUNT {
-        return Err(SPDM_INVALID_REQUEST);
+        return Err(VDM_INVALID_REQUEST);
     }
 
     writer
         .write(&block.capability_reg)
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
     writer
         .write(&block.ctrl_reg)
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
     writer
         .write(&block.status_reg)
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
     writer
         .write(&block.rid_association_reg_1)
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
     writer
         .write(&block.rid_association_reg_2)
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
     for reg in block.addr_association_reg_block.iter().take(count) {
-        writer.write(reg).map_err(|_| SPDM_INVALID_REQUEST)?;
+        writer.write(reg).map_err(|_| VDM_INVALID_REQUEST)?;
     }
 
     Ok(())

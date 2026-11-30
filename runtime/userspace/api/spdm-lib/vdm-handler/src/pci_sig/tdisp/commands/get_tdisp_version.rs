@@ -2,7 +2,7 @@
 
 //! GET_TDISP_VERSION command handler.
 
-use caliptra_mcu_spdm_codec::errors::SPDM_UNSPECIFIED;
+use crate::pci_sig::VDM_BUFFER_TOO_SMALL;
 use caliptra_mcu_spdm_traits::McuResult;
 
 use crate::pci_sig::tdisp::{TdispHandlerResult, TdispResponder};
@@ -19,11 +19,13 @@ pub(crate) fn handle<D>(
         return Ok(TdispHandlerResult::Error(TDISP_ERROR_INVALID_INTERFACE, 0));
     }
 
-    let payload = out.get_mut(TDISP_HEADER_LEN..).ok_or(SPDM_UNSPECIFIED)?;
+    let payload = out
+        .get_mut(TDISP_HEADER_LEN..)
+        .ok_or(VDM_BUFFER_TOO_SMALL)?;
     let needed = 1usize
         .checked_add(tdisp.supported_versions.len())
-        .ok_or(SPDM_UNSPECIFIED)?;
-    let payload = payload.get_mut(..needed).ok_or(SPDM_UNSPECIFIED)?;
+        .ok_or(VDM_BUFFER_TOO_SMALL)?;
+    let payload = payload.get_mut(..needed).ok_or(VDM_BUFFER_TOO_SMALL)?;
     payload[0] = tdisp.supported_versions.len() as u8;
     for (dst, version) in payload[1..].iter_mut().zip(tdisp.supported_versions.iter()) {
         *dst = version.to_u8();

@@ -9,13 +9,24 @@
 pub mod ide_km;
 pub mod tdisp;
 
-use caliptra_mcu_spdm_codec::errors::{
-    SPDM_INVALID_REQUEST, SPDM_UNSPECIFIED, SPDM_UNSUPPORTED_REQUEST,
-};
 use caliptra_mcu_spdm_codec::StandardsBodyId;
+use caliptra_mcu_spdm_errors::SUBDOMAIN_VDM;
 use caliptra_mcu_spdm_traits::{
-    McuResult, SpdmPalAlloc, SpdmPalIo, SpdmVdmBackend, VdmRegistry, VdmResponse, VdmResponseBuffer,
+    McuErrorCode, McuResult, SpdmPalAlloc, SpdmPalIo, SpdmVdmBackend, VdmRegistry, VdmResponse,
+    VdmResponseBuffer,
 };
+use mcu_error::domain;
+
+pub(crate) const VDM_NO_RESPONSE: McuErrorCode =
+    McuErrorCode::new(domain::SPDM, SUBDOMAIN_VDM, 0x0000);
+pub(crate) const VDM_INVALID_REQUEST: McuErrorCode =
+    McuErrorCode::new(domain::SPDM, SUBDOMAIN_VDM, 0x0001);
+pub(crate) const VDM_BUFFER_TOO_SMALL: McuErrorCode =
+    McuErrorCode::new(domain::SPDM, SUBDOMAIN_VDM, 0x0005);
+pub(crate) const VDM_UNSUPPORTED_REQUEST: McuErrorCode =
+    McuErrorCode::new(domain::SPDM, SUBDOMAIN_VDM, 0x0007);
+pub(crate) const VDM_VERSION_MISMATCH: McuErrorCode =
+    McuErrorCode::new(domain::SPDM, SUBDOMAIN_VDM, 0x0041);
 
 /// PCI-SIG protocol identifier for TDISP.
 pub const TDISP_PROTOCOL_ID: u8 = 0x01;
@@ -57,10 +68,10 @@ where
     {
         let VdmResponseBuffer { inline, alloc, .. } = rsp;
         let Some((&protocol_id, payload)) = req.split_first() else {
-            return Err(SPDM_INVALID_REQUEST);
+            return Err(VDM_INVALID_REQUEST);
         };
         if protocol_id != TDISP_PROTOCOL_ID {
-            return Err(SPDM_UNSUPPORTED_REQUEST);
+            return Err(VDM_UNSUPPORTED_REQUEST);
         }
         handle_tdisp_protocol_payload(&self.tdisp, protocol_id, payload, inline, alloc).await
     }
@@ -85,7 +96,7 @@ where
     Alloc: SpdmPalAlloc,
 {
     let Some(tdisp_inline) = inline.get_mut(1..) else {
-        return Err(SPDM_UNSPECIFIED);
+        return Err(VDM_BUFFER_TOO_SMALL);
     };
     let response = tdisp
         .handle_tdisp_payload(payload, alloc, tdisp_inline)
@@ -95,7 +106,7 @@ where
             inline[0] = protocol_id;
             Ok(VdmResponse::Inline(len + 1))
         }
-        VdmResponse::Large(_) => Err(SPDM_UNSPECIFIED),
+        VdmResponse::Large(_) => Err(VDM_BUFFER_TOO_SMALL),
     }
 }
 
@@ -110,7 +121,7 @@ mod tests {
     use core::pin::Pin;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-    use caliptra_mcu_spdm_codec::{errors::SPDM_VERSION_MISMATCH, IDE_KM_PROTOCOL_ID};
+    use caliptra_mcu_spdm_codec::IDE_KM_PROTOCOL_ID;
     use caliptra_mcu_spdm_traits::{SpdmPalIoKind, VdmResponse};
     use std::boxed::Box;
     use std::vec;
@@ -588,7 +599,7 @@ mod tests {
             Ok(_) => panic!("IDE-KM protocol id is unsupported"),
             Err(err) => err,
         };
-        assert_eq!(err, SPDM_UNSUPPORTED_REQUEST);
+        assert_eq!(err, VDM_UNSUPPORTED_REQUEST);
     }
 
     #[test]
@@ -599,7 +610,7 @@ mod tests {
             Ok(_) => panic!("response opcode is invalid"),
             Err(err) => err,
         };
-        assert_eq!(err, SPDM_INVALID_REQUEST);
+        assert_eq!(err, VDM_INVALID_REQUEST);
     }
 
     #[test]
@@ -623,7 +634,7 @@ mod tests {
             Err(err) => err,
         };
 
-        assert_eq!(err, SPDM_VERSION_MISMATCH);
+        assert_eq!(err, VDM_VERSION_MISMATCH);
     }
 
     #[test]
@@ -637,7 +648,7 @@ mod tests {
             Err(err) => err,
         };
 
-        assert_eq!(err, SPDM_VERSION_MISMATCH);
+        assert_eq!(err, VDM_VERSION_MISMATCH);
     }
 
     #[test]
@@ -651,7 +662,7 @@ mod tests {
             Err(err) => err,
         };
 
-        assert_eq!(err, SPDM_VERSION_MISMATCH);
+        assert_eq!(err, VDM_VERSION_MISMATCH);
     }
 
     #[test]
