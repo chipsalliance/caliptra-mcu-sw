@@ -80,11 +80,7 @@ pub(crate) async fn handle_get_capabilities<'a, Pal: SpdmPal>(
     state.peer_cap_flags = body.flags;
 
     let mtu = pal.mtu();
-    let mut flags = CapFlags::from_bits(state.cap_flags.into_bits() & responder_cap_mask(version));
-    if !pal.secure_message_supported() {
-        let secure_session_caps = CapFlags::KEY_EX | CapFlags::ENCRYPT | CapFlags::MAC;
-        flags = CapFlags::from_bits(flags.into_bits() & !secure_session_caps.into_bits());
-    }
+    let flags = effective_advertised_cap_flags(state.cap_flags, version, pal);
     state.advertised_cap_flags = flags;
     // MaxSPDMmsgSize covers all buffered and streamed inbound request paths.
     let max_spdm_msg_size = if flags.contains(CapFlags::CHUNK) {
@@ -160,6 +156,19 @@ fn validate_capabilities_body(body: &CapabilitiesBody) -> SpdmResult<(u32, u32)>
 const RESPONDER_CAP_FLAGS_V12_MASK: u32 = (1 << 22) - 1;
 const RESPONDER_CAP_FLAGS_V13_MASK: u32 = (1 << 30) - 1;
 const RESPONDER_CAP_FLAGS_V14_MASK: u32 = u32::MAX;
+
+pub(crate) fn effective_advertised_cap_flags<Pal: SpdmPal>(
+    cap_flags: CapFlags,
+    version: SpdmVersion,
+    pal: &Pal,
+) -> CapFlags {
+    let mut flags = CapFlags::from_bits(cap_flags.into_bits() & responder_cap_mask(version));
+    if !pal.secure_message_supported() {
+        let secure_session_caps = CapFlags::KEY_EX | CapFlags::ENCRYPT | CapFlags::MAC;
+        flags = CapFlags::from_bits(flags.into_bits() & !secure_session_caps.into_bits());
+    }
+    flags
+}
 
 fn responder_cap_mask(version: SpdmVersion) -> u32 {
     match version {

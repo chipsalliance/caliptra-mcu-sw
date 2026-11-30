@@ -152,7 +152,11 @@ impl<S> Transcript<S> {
                 return Ok(());
             }
             Slot::M1 if self.m1.is_none() => {
-                let vca = self.vca.as_ref().ok_or(mcu_error::codes::INVARIANT)?;
+                // M1 is only finalized by plaintext CHALLENGE. Inside a restored
+                // session where no plaintext VCA is active, skip M1 accumulation.
+                let Some(vca) = self.vca.as_ref() else {
+                    return Ok(());
+                };
                 self.m1 = Some(hash.hash_clone(io, vca)?);
             }
             Slot::L1 if self.l1.is_none() => {
