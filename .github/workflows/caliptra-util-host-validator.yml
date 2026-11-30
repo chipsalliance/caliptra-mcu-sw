@@ -33,7 +33,7 @@ on:
 # ROM, FMC and runtime follow the selected core/caliptra-sw pin together.
 
 env:
-  CALIPTRA_HW_REV: ${{ inputs.hw-revision }}
+  CALIPTRA_HW_REV: ${{ inputs.hw-revision || '2.1' }}
 
 jobs:
   precheckin:
@@ -267,7 +267,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: caliptra-util-host-validator-test-results
+          name: caliptra-util-host-validator-test-results-${{ inputs.hw-revision }}
           path: |
             target/*/debug/*.log
             target/*/debug/*.txt
