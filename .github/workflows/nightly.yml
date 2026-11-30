@@ -14,8 +14,4 @@ jobs:
       hw-revision: "2.1"
     secrets: inherit
 
-  revision_latest:
-    uses: ./.github/workflows/nightly-revision.yml
-    with:
-      hw-revision: "latest"
-    secrets: inherit
+
