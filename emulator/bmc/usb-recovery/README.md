@@ -122,6 +122,10 @@ adjustment accounts for Linux/libusb scheduling and does not change production
 ROM watchdog policy. The emulator also routes the programmed MCI NMI vector to
 the CPU so a watchdog NMI does not fetch instructions from address zero.
 
+The two successful full-image recovery tests allow 300 seconds overall, with a
+360-second helper/watchdog budget for CI scheduling margin. The 30-second
+no-progress limit and the intentional stalled-recovery test remain unchanged.
+
 The required profile includes enumeration/probe, both complete boot paths,
 a corrupt partial-word manifest, missing and empty MCU images, detach and VBUS disconnect
 during a real FIFO transfer, and stalled-ROM timeout handling. Failure cases
