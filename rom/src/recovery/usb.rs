@@ -22,7 +22,8 @@ pub(crate) fn validate(params: &RomParameters, mci: &Mci) -> McuResult<()> {
             && (provider_boot
                 || params.image_provider_manager.is_some()
                 || params.request_network_boot
-                || params.force_i3c_services))
+                || params.force_i3c_services
+                || params.dot_recovery_reset_flow))
     {
         return Err(McuError::ROM_COLD_BOOT_RECOVERY_NOT_CONFIGURED_ERROR);
     }
@@ -285,6 +286,20 @@ mod tests {
             validate(&params, &mci),
             Err(McuError::ROM_COLD_BOOT_RECOVERY_NOT_CONFIGURED_ERROR)
         );
+    }
+
+    #[test]
+    fn dot_reset_recovery_requires_i3c() {
+        let mci = mci();
+        let mut params = params();
+        params.dot_recovery_reset_flow = true;
+        assert_eq!(
+            validate(&params, &mci),
+            Err(McuError::ROM_COLD_BOOT_RECOVERY_NOT_CONFIGURED_ERROR)
+        );
+        params.recovery_interface = RecoveryInterface::I3c;
+        params.usb = None;
+        assert_eq!(validate(&params, &mci), Ok(()));
     }
 
     #[test]

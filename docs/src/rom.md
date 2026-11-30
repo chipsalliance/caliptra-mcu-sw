@@ -152,7 +152,10 @@ before Caliptra boot-go and verify readback, preserving other capability bits.
 ROM logs the selected Caliptra recovery interface before boot-go on both flows.
 The default remains I3C, including flash/provider and network recovery.
 USB cannot be combined with an image provider, forced provider-recovery wire,
-network boot, or forced I3C services. It does not use I3C AXI bypass.
+network boot, forced I3C services, or `dot_recovery_reset_flow`. Invalid
+combinations fail with `ROM_COLD_BOOT_RECOVERY_NOT_CONFIGURED_ERROR` before
+Caliptra boot-go. The DOT reset-recovery handshake is currently I3C-only;
+transporting it over USB is not supported. USB does not use I3C AXI bypass.
 
 Normal lifecycle initialization, fuse provisioning, DOT owner policy, mailbox
 allowlists and SRAM execution-region configuration remain in effect. Caliptra's

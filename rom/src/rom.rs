@@ -1322,6 +1322,7 @@ pub struct RomParameters<'a> {
     /// `FW_ERROR_FATAL`. A subsequent cold boot with RESET_CTRL=0x10 forces the
     /// fused owner PK hash, while RESET_CTRL=0x11 continues the regular DOT
     /// verification flow.
+    /// Currently I3C-only; selecting USB recovery with this enabled is rejected.
     pub dot_recovery_reset_flow: bool,
     pub otp_enable_integrity_check: bool,
     pub otp_enable_consistency_check: bool,
