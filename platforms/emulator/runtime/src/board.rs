@@ -54,7 +54,8 @@ use caliptra_mcu_components::mcu_mbox_component_static;
 use caliptra_mcu_components::memory_flash_partition_component_static;
 use caliptra_mcu_components::{
     dpe_handle_store_component_static, external_otp_component_static, mailbox_component_static,
-    mbox_sram_component_static, soft_pcr_store_component_static,
+    mbox_sram_component_static, persistent_sram_store_component_static,
+    soft_pcr_store_component_static,
 };
 #[cfg(any(feature = "flash-boot", feature = "firmware-update"))]
 use caliptra_mcu_components::{flash_partition_component_static, instantiate_flash_partitions};
@@ -229,6 +230,8 @@ struct VeeR {
     external_otp: &'static caliptra_mcu_capsules_runtime::external_otp::ExternalOtpCapsule<'static>,
     dpe_handle_store: &'static caliptra_mcu_capsules_runtime::dpe_handle_store::DpeHandleStore,
     pcr_store: &'static caliptra_mcu_capsules_runtime::soft_pcr_store::SoftPcrStore,
+    spdm_state_store:
+        &'static caliptra_mcu_capsules_runtime::persistent_sram_store::PersistentSramStore,
     #[cfg(any(feature = "dot-mci-mailbox", feature = "dot-spdm-vdm"))]
     dot_blob_store: &'static FlashPartition<'static>,
     system: &'static caliptra_mcu_capsules_runtime::system::System<'static, EmulatorExiter>,
@@ -312,6 +315,9 @@ impl SyscallDriverLookup for VeeR {
                 f(Some(self.dpe_handle_store))
             }
             caliptra_mcu_capsules_runtime::soft_pcr_store::DRIVER_NUM => f(Some(self.pcr_store)),
+            caliptra_mcu_capsules_runtime::persistent_sram_store::DRIVER_NUM => {
+                f(Some(self.spdm_state_store))
+            }
             #[cfg(any(feature = "dot-mci-mailbox", feature = "dot-spdm-vdm"))]
             n if n == caliptra_mcu_config::DOT_BLOB_STORE_DRIVER_NUM as usize => {
                 f(Some(self.dot_blob_store))
@@ -1066,25 +1072,30 @@ pub unsafe fn main() {
     )
     .finalize(external_otp_component_static!());
 
-    // DPE Handle Store + Software PCR Store: both backed by the persistent storage
-    // SRAM reservation (_sstorage.._estorage).  The region is split as:
-    //   [_sstorage .. _sstorage + DPE_STORE_SIZE)  → DPE Handle Store
-    //   [_sstorage + DPE_STORE_SIZE .. _estorage)   → Software PCR Store
+    // DPE Handle Store + Software PCR Store + SPDM Retained SRAM Store: backed by
+    // the persistent storage SRAM reservation (_sstorage.._estorage). The region
+    // is split as:
+    //   [_sstorage .. _sstorage + DPE_STORE_SIZE)                    → DPE Handle Store
+    //   [_sstorage + DPE_STORE_SIZE .. + PCR_STORE_SIZE)             → Software PCR Store
+    //   [_sstorage + DPE_STORE_SIZE + PCR_STORE_SIZE .. _estorage)   → SPDM State Store
     // When built outside the firmware-bundler (e.g. cargo check), _sstorage ==
-    // _estorage == 0 so both slices are empty, which is safe.
+    // _estorage == 0 so all slices are empty, which is safe.
     // Storage layout constants: board owns the split, capsules derive capacity
     // from the slice length they receive.
     const DPE_STORE_SIZE: usize = 0x400; // 1 KiB → DPE Handle Store
-    const PCR_STORE_SIZE: usize = 0xC00; // 3 KiB → Software PCR Store
-    let (dpe_handle_store, pcr_store) = {
+    const PCR_STORE_SIZE: usize = 0xA00; // 2.5 KiB → Software PCR Store
+    const SPDM_STORE_SIZE: usize = 0x200; // 512 B → SPDM Persistent SRAM Store
+    let (dpe_handle_store, pcr_store, spdm_state_store) = {
         let start = addr_of!(_sstorage) as *mut u8;
         let end = addr_of!(_estorage) as usize;
         let total_len = end.saturating_sub(start as usize);
         let dpe_len = DPE_STORE_SIZE.min(total_len);
         let pcr_len = PCR_STORE_SIZE.min(total_len.saturating_sub(dpe_len));
+        let spdm_len = SPDM_STORE_SIZE.min(total_len.saturating_sub(dpe_len + pcr_len));
         let full: &'static mut [u8] = core::slice::from_raw_parts_mut(start, total_len);
         let (dpe_sram, rest) = full.split_at_mut(dpe_len);
-        let pcr_sram = &mut rest[..pcr_len];
+        let (pcr_sram, rest) = rest.split_at_mut(pcr_len);
+        let spdm_sram = &mut rest[..spdm_len];
         let dpe = caliptra_mcu_components::dpe_handle_store::DpeHandleStoreComponent::new(
             board_kernel,
             caliptra_mcu_capsules_runtime::dpe_handle_store::DRIVER_NUM,
@@ -1097,7 +1108,14 @@ pub unsafe fn main() {
             pcr_sram,
         )
         .finalize(soft_pcr_store_component_static!());
-        (dpe, pcr)
+        let spdm =
+            caliptra_mcu_components::persistent_sram_store::PersistentSramStoreComponent::new(
+                board_kernel,
+                caliptra_mcu_capsules_runtime::persistent_sram_store::DRIVER_NUM,
+                spdm_sram,
+            )
+            .finalize(persistent_sram_store_component_static!());
+        (dpe, pcr, spdm)
     };
 
     // MCU mailbox0 capsule
@@ -1184,6 +1202,7 @@ pub unsafe fn main() {
             external_otp,
             dpe_handle_store,
             pcr_store,
+            spdm_state_store,
             #[cfg(any(feature = "dot-mci-mailbox", feature = "dot-spdm-vdm"))]
             dot_blob_store,
             system,
