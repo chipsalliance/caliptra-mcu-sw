@@ -133,6 +133,8 @@ impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
     }
 }
 
+impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalSessionStore for McuSpdmPal<M, S> {}
+
 impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPal for McuSpdmPal<M, S> {
     fn max_inbound_spdm_request_size(&self) -> usize {
         self.max_inbound_spdm_request_size

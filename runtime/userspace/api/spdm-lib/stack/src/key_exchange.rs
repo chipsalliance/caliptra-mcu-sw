@@ -32,6 +32,7 @@ use crate::build::{align_send_len, sign_transcript};
 use crate::chunk::{self, WipeOnDrop};
 use crate::error::{SpdmResult, SPDM_INVALID_REQUEST, SPDM_UNEXPECTED_REQUEST, SPDM_UNSPECIFIED};
 use crate::key_schedule::SessionKeyType;
+use crate::session::SessionNegotiatedState;
 use crate::stack::{ConnState, Phase, Sessions};
 
 const ECDH_P384_ENCRYPTED_CONTEXT_SIZE: usize = 76;
@@ -144,6 +145,7 @@ async fn handle_key_exchange_request<'a, Pal: SpdmPal, const N: usize>(
     let (
         slot_id,
         req_session_id,
+        termination_policy,
         selected_version,
         spdm_req_len,
         no_sig_len,
@@ -169,9 +171,17 @@ async fn handle_key_exchange_request<'a, Pal: SpdmPal, const N: usize>(
         let ke_req =
             KeyExchangeReq::parse(rest, exchange_data_size).map_err(|_| SPDM_INVALID_REQUEST)?;
 
+        // EventAllPolicy (bit 1) is invalid when EVENT_CAP is not advertised by the Responder.
+        if state.version.to_u8() >= caliptra_mcu_spdm_codec::SpdmVersion::V13.to_u8()
+            && ke_req.fixed.event_all_policy()
+        {
+            return Err(SPDM_INVALID_REQUEST);
+        }
+
         let slot_id = ke_req.fixed.slot_id & 0x0F;
         let meas_hash_type = ke_req.fixed.meas_summary_hash_type;
         let req_session_id = ke_req.fixed.req_session_id_u16();
+        let termination_policy = ke_req.fixed.termination_policy();
 
         // Validate slot_id.
         if slot_id >= MAX_SLOTS || (pal.provisioned_slots(state.asym_algo()) & (1 << slot_id)) == 0
@@ -289,6 +299,7 @@ async fn handle_key_exchange_request<'a, Pal: SpdmPal, const N: usize>(
         (
             slot_id,
             req_session_id,
+            termination_policy,
             selected_version,
             spdm_req_len,
             no_sig_len,
@@ -301,15 +312,26 @@ async fn handle_key_exchange_request<'a, Pal: SpdmPal, const N: usize>(
     };
 
     // ── Create session ──────────────────────────────────────────────
-    let session_id = match sessions.create_session(req_session_id, state.version, |info| {
-        pal.alloc_persistent(info)
-    }) {
-        Ok(id) => id,
-        Err(err) => {
-            drop(shared_secret);
-            return Err(err);
-        }
+    let negotiated = SessionNegotiatedState {
+        version: state.version,
+        asym_algo: state.asym_algo(),
+        other_param_sel: state.other_param_sel,
+        termination_policy,
+        restored_from_hfu: false,
+        peer_cap_flags: state.peer_cap_flags,
+        peer_data_transfer_size: state.peer_data_transfer_size,
+        peer_max_spdm_msg_size: state.peer_max_spdm_msg_size,
     };
+    let session_id =
+        match sessions.create_session_with_negotiated(req_session_id, negotiated, |info| {
+            pal.alloc_persistent(info)
+        }) {
+            Ok(id) => id,
+            Err(err) => {
+                drop(shared_secret);
+                return Err(err);
+            }
+        };
     let rsp_session_id = (session_id >> 16) as u16;
 
     // From here on, errors must clean up the session.

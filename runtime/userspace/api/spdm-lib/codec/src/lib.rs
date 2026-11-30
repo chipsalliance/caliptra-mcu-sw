@@ -55,7 +55,8 @@ pub use header::{
 pub use key_exchange::{
     KeyExchangeReq, KeyExchangeReqBodyFixed, KeyExchangeRsp, ECDH_P384_EXCHANGE_DATA_SIZE,
     KEY_EXCHANGE_RANDOM_DATA_LEN, KEY_EXCHANGE_RSP_FIXED_BODY_SIZE, MAX_EXCHANGE_DATA_SIZE,
-    ML_KEM_1024_EXCHANGE_DATA_SIZE,
+    ML_KEM_1024_EXCHANGE_DATA_SIZE, SESSION_POLICY_EVENT_ALL_POLICY,
+    SESSION_POLICY_TERMINATION_POLICY,
 };
 pub use measurements::{
     DmtfMeasurementBlockHeader, GetMeasurementsReqBody, MeasurementsRsp, MEAS_BLOCK_METADATA_SIZE,
