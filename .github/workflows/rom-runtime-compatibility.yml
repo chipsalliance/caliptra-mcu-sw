@@ -5,10 +5,6 @@ name: Released ROM/runtime compatibility
 on:
   workflow_call:
     inputs:
-      hw-revision:
-        description: Hardware revision; compatibility fixtures currently support only 2.1
-        type: string
-        default: "2.1"
       fixture-agreement:
         description: Owner approval of 2.1 Core b99535d, LMS test keys, Raw OTP, release flash/streaming and non-TCB/TCB/mixed live-service configurations
         type: string
@@ -19,11 +15,6 @@ on:
         default: ""
   workflow_dispatch:
     inputs:
-      hw-revision:
-        description: Hardware revision; compatibility fixtures currently support only 2.1
-        type: choice
-        options: ["2.1", "latest"]
-        default: "2.1"
       fixture-agreement:
         description: Owner approval of the fixed 2.1 Core/OTP/signing, release flash/streaming and non-TCB/TCB/mixed live-service configurations
         type: string
@@ -45,7 +36,7 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_BUILD_JOBS: "4"
   CARGO_INCREMENTAL: "0"
-  CALIPTRA_HW_REV: ${{ inputs.hw-revision }}
+  CALIPTRA_HW_REV: "2.1"
   MCU_COMPAT_AGREEMENT: ${{ inputs.fixture-agreement || vars.MCU_COMPAT_FIXTURE_AGREEMENT }}
   MCU_COMPAT_CAPABILITIES: ${{ inputs.expected-capabilities || vars.MCU_COMPAT_CAPABILITIES }}
 
@@ -62,18 +53,10 @@ jobs:
           ref: main-2.1
       - id: source
         run: |
-          if [ "$CALIPTRA_HW_REV" != "2.1" ]; then
-            echo "::error::Compatibility fixtures currently support only hardware revision 2.1"
-            exit 1
-          fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           # The Core firmware that ships with the current runtime.
-          revision_pattern="${CALIPTRA_HW_REV//./\\.}"
-          if ! core="$(grep -oP "^\"$revision_pattern\"\s*=\s*\"\K[0-9a-f]{40}(?=\"\s*$)" core/versions.toml)" ||
-            [[ ! "$core" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Expected exactly one valid $CALIPTRA_HW_REV Core pin in core/versions.toml"
-            exit 1
-          fi
+          core="$(grep -oP 'caliptra-sw", rev = "\K[0-9a-f]{40}' Cargo.toml | head -1)"
+          test -n "$core"
           echo "core=$core" >> "$GITHUB_OUTPUT"
 
   build-images:

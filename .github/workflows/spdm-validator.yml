@@ -27,7 +27,7 @@ concurrency:
 # ROM, FMC and runtime follow the selected core/caliptra-sw pin together.
 
 env:
-  CALIPTRA_HW_REV: ${{ inputs.hw-revision }}
+  CALIPTRA_HW_REV: ${{ inputs.hw-revision || '2.1' }}
 
 jobs:
   build_spdm_emu_tools:

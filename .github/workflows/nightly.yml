@@ -1,17 +1,30 @@
 # Licensed under the Apache-2.0 license
 
 name: Nightly Workflows
+run-name: Nightly Workflows (${{ inputs.hw-revision || 'all' }})
 
 on:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
+    inputs:
+      hw-revision:
+        description: Hardware revision to test
+        type: choice
+        options: [all, "2.1", latest]
+        default: all
 
 jobs:
   revision_2_1:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.hw-revision == '' || inputs.hw-revision == 'all' || inputs.hw-revision == '2.1' }}
     uses: ./.github/workflows/nightly-revision.yml
     with:
       hw-revision: "2.1"
     secrets: inherit
 
-
+  revision_latest:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.hw-revision == '' || inputs.hw-revision == 'all' || inputs.hw-revision == 'latest' }}
+    uses: ./.github/workflows/nightly-revision.yml
+    with:
+      hw-revision: "latest"
+    secrets: inherit

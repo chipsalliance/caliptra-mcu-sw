@@ -30,9 +30,7 @@ jobs:
     secrets: inherit
 
   rom_runtime_compatibility:
-    # Remove when 2.2 support is added to the rom runtime compatibility tests
-    if: inputs.hw-revision == '2.1'
+    # Latest has no released ROM/runtime compatibility baseline yet.
+    if: ${{ inputs.hw-revision == '2.1' }}
     uses: ./.github/workflows/rom-runtime-compatibility.yml
-    with:
-      hw-revision: ${{ inputs.hw-revision }}
     secrets: inherit
