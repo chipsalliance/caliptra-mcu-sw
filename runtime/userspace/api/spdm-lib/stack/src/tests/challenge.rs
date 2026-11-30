@@ -194,6 +194,20 @@ fn challenge_v14_mldsa87_response_is_chunked_when_over_data_transfer_size() {
 }
 
 #[test]
+fn challenge_cannot_sign_with_an_ecc_chain_when_mldsa_was_negotiated() {
+    let pal = TestPal {
+        mldsa_provisioned_slots: Some(0),
+        ..TestPal::default()
+    };
+    let mut state = mldsa_state(SpdmVersion::V14);
+    let io = TestIo::message(challenge_request(SpdmVersion::V14, 0, 0));
+    block_on(state.transcript.append_vca(&pal, &io, b"VCA")).unwrap();
+    let err = block_on(handle_challenge(&mut state, &pal, &io)).unwrap_err();
+    assert_eq!(err, crate::error::SPDM_INVALID_REQUEST);
+    assert!(pal.sign_ops.borrow().is_empty());
+}
+
+#[test]
 fn challenge_v13_still_uses_ecdsa_sizing() {
     let pal = TestPal::default();
     let mut state = ecdsa_state(SpdmVersion::V13);
