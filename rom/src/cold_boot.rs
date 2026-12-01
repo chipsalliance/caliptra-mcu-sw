@@ -1930,7 +1930,7 @@ impl BootFlow for ColdBoot {
                 .modify(RecIntfCfg::RecIntfBypass::SET);
 
             let driver = NetworkMboxDriver::new();
-            let image_provider = crate::recovery::network::NetworkImageProvider::new(&driver);
+            let image_provider = crate::recovery::network::NetworkImageProvider::new(&driver, &[]);
             driver.set_client(&image_provider);
             image_provider
                 .ensure_initiated()
