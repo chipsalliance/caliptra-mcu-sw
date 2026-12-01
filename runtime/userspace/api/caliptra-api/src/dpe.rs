@@ -1062,6 +1062,11 @@ const fn invoke_dpe_req_len<C: DpeCommand>(profile: DpeProfile) -> usize {
     profile.invoke_req_prefix_len() + size_of::<CommandHdr>() + size_of::<C>()
 }
 
+/// Length of a complete `INVOKE_DPE` request carrying the byte serialzed `cmd`: the mailbox framing for `profile`, the DPE `CommandHdr` and the command body.
+const fn invoke_dpe_req_len_bytes(profile: DpeProfile, cmd: &[u8]) -> usize {
+    profile.invoke_req_prefix_len() + size_of::<CommandHdr>() + cmd.len()
+}
+
 /// Write a complete `INVOKE_DPE` request carrying `cmd` into the first [`invoke_dpe_req_len`] bytes of `req`: the mailbox framing for `profile`, the DPE `CommandHdr`, the command body and the mailbox checksum.
 ///
 /// `axi_response` asks Caliptra to DMA the response to that target; only the ML-DSA-87 framing carries it.
@@ -1071,38 +1076,48 @@ fn write_invoke_dpe_req<C: DpeCommand>(
     axi_response: Option<AxiResponseInfo>,
     cmd: &C,
 ) -> McuResult<()> {
-    let req = checked_slice_mut(req, 0, invoke_dpe_req_len::<C>(profile))?;
-    // Zeroes `hdr.chksum` for the checksum below, and the ML-DSA-87 flags and AXI target when unused.
-    req.fill(0);
-    let payload_len = ((size_of::<CommandHdr>() + size_of::<C>()) as u32).to_le_bytes();
-    match profile {
-        DpeProfile::P384Sha384 => write_fixed(req, INVOKE_DPE_REQ_DATA_SIZE_OFF, &payload_len)?,
-        DpeProfile::Mldsa87 => {
-            if let Some(axi_response) = axi_response {
-                write_fixed(
-                    req,
-                    INVOKE_DPE_MLDSA87_REQ_FLAGS_OFF,
-                    &InvokeDpeMldsa87Flags::EXTERNAL_AXI_RESPONSE
-                        .bits()
-                        .to_le_bytes(),
-                )?;
-                write_fixed(
-                    req,
-                    INVOKE_DPE_MLDSA87_REQ_AXI_RESPONSE_OFF,
-                    axi_response.as_bytes(),
-                )?;
+    fn write_invoke_dpe_req_bytes(
+        req: &mut [u8],
+        profile: DpeProfile,
+        axi_response: Option<AxiResponseInfo>,
+        cmd_id: u32,
+        cmd: &[u8],
+    ) -> McuResult<()> {
+        let req = checked_slice_mut(req, 0, invoke_dpe_req_len_bytes(profile, cmd))?;
+
+        // Zeroes `hdr.chksum` for the checksum below, and the ML-DSA-87 flags and AXI target when unused.
+        req.fill(0);
+        let payload_len = ((size_of::<CommandHdr>() + cmd.len()) as u32).to_le_bytes();
+        match profile {
+            DpeProfile::P384Sha384 => write_fixed(req, INVOKE_DPE_REQ_DATA_SIZE_OFF, &payload_len)?,
+            DpeProfile::Mldsa87 => {
+                if let Some(axi_response) = axi_response {
+                    write_fixed(
+                        req,
+                        INVOKE_DPE_MLDSA87_REQ_FLAGS_OFF,
+                        &InvokeDpeMldsa87Flags::EXTERNAL_AXI_RESPONSE
+                            .bits()
+                            .to_le_bytes(),
+                    )?;
+                    write_fixed(
+                        req,
+                        INVOKE_DPE_MLDSA87_REQ_AXI_RESPONSE_OFF,
+                        axi_response.as_bytes(),
+                    )?;
+                }
+                write_fixed(req, INVOKE_DPE_MLDSA87_REQ_DATA_SIZE_OFF, &payload_len)?;
             }
-            write_fixed(req, INVOKE_DPE_MLDSA87_REQ_DATA_SIZE_OFF, &payload_len)?;
         }
+        let hdr_off = profile.invoke_req_prefix_len();
+        write_fixed(
+            req,
+            hdr_off,
+            CommandHdr::new(profile.into(), cmd_id).as_bytes(),
+        )?;
+        write_fixed(req, hdr_off + size_of::<CommandHdr>(), cmd)?;
+        populate_checksum(profile.invoke_cmd_id(), req)
     }
-    let hdr_off = profile.invoke_req_prefix_len();
-    write_fixed(
-        req,
-        hdr_off,
-        CommandHdr::new(profile.into(), C::ID).as_bytes(),
-    )?;
-    write_fixed(req, hdr_off + size_of::<CommandHdr>(), cmd.as_bytes())?;
-    populate_checksum(profile.invoke_cmd_id(), req)
+    write_invoke_dpe_req_bytes(req, profile, axi_response, C::ID, cmd.as_bytes())
 }
 
 /// Allocate and write a complete `INVOKE_DPE` request carrying `cmd`.
