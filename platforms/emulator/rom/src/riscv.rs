@@ -509,7 +509,7 @@ pub extern "C" fn rom_entry() -> ! {
             };
 
             let network_driver = NetworkMboxDriver::new();
-            let network_provider = NetworkImageProvider::new(&network_driver);
+            let network_provider = NetworkImageProvider::new(&network_driver, &[]);
             network_driver.set_client(&network_provider);
             let mut network_provider_ref = NetworkImageProviderRef(&network_provider);
             let mut entries = [

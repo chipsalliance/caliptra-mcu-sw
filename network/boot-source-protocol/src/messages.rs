@@ -114,6 +114,7 @@ pub const MCU_RT_IDENTIFIER: u32 = 0x02;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
+/// Fixed header followed by optional, opaque source-specific initialization bytes.
 pub struct InitiateBootRequest {
     pub message_type: u8,
     pub reserved: [u8; 3],
@@ -121,6 +122,7 @@ pub struct InitiateBootRequest {
 }
 
 impl InitiateBootRequest {
+    /// Header size; the complete request is this size plus the source-specific payload.
     pub const SIZE: usize = core::mem::size_of::<Self>();
 
     pub fn new(protocol_version: u32) -> Self {
@@ -129,6 +131,24 @@ impl InitiateBootRequest {
             reserved: [0u8; 3],
             protocol_version,
         }
+    }
+
+    /// Parse the header and all remaining bytes as the source-specific payload.
+    /// `buf` must contain exactly the mailbox message length, without word padding.
+    pub fn parse_from(buf: &[u8]) -> Option<(&Self, &[u8])> {
+        Self::ref_from_prefix(buf).ok()
+    }
+
+    /// Encode the header and payload, returning the exact message length.
+    /// An empty payload preserves the header-only request format.
+    pub fn write_to_buf(&self, source_specific: &[u8], buf: &mut [u8]) -> Option<usize> {
+        let total = Self::SIZE.checked_add(source_specific.len())?;
+        if buf.len() < total {
+            return None;
+        }
+        buf[..Self::SIZE].copy_from_slice(self.as_bytes());
+        buf[Self::SIZE..total].copy_from_slice(source_specific);
+        Some(total)
     }
 }
 
@@ -571,6 +591,42 @@ mod tests {
         assert_eq!(bytes[0], 0x01); // message type
         assert_eq!(bytes[1..4], [0, 0, 0]); // reserved
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1); // version
+    }
+
+    #[test]
+    fn initiate_boot_source_specific_round_trip() {
+        let req = InitiateBootRequest::new(1);
+        let source_specific = [0xA5; 17];
+        for payload_len in [0, 1, 3, 4, 17] {
+            let payload = &source_specific[..payload_len];
+            let mut words = [0u32; 8];
+            let buf = words.as_mut_bytes();
+            buf.fill(0xCC);
+
+            let len = req.write_to_buf(payload, buf).unwrap();
+            assert_eq!(len, 8 + payload_len);
+            assert_eq!(&buf[..8], &[0x01, 0, 0, 0, 1, 0, 0, 0]);
+            assert_eq!(&buf[8..len], payload);
+            assert!(buf[len..].iter().all(|&b| b == 0xCC));
+
+            let (header, parsed_payload) = InitiateBootRequest::parse_from(&buf[..len]).unwrap();
+            assert_eq!(header.protocol_version, 1);
+            assert_eq!(parsed_payload, payload);
+        }
+    }
+
+    #[test]
+    fn initiate_boot_source_specific_short_buffers() {
+        let req = InitiateBootRequest::new(1);
+        let mut words = [0u32; 3];
+        let buf = words.as_mut_bytes();
+        for len in 0..InitiateBootRequest::SIZE {
+            assert!(InitiateBootRequest::parse_from(&buf[..len]).is_none());
+            assert!(req.write_to_buf(&[], &mut buf[..len]).is_none());
+        }
+        assert!(req.write_to_buf(&[1, 2, 3], &mut buf[..10]).is_none());
+        assert_eq!(buf, &[0; 12]);
+        assert_eq!(req.write_to_buf(&[1, 2, 3], &mut buf[..11]), Some(11));
     }
 
     #[test]
