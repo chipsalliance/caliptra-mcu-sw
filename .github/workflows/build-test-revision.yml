@@ -435,6 +435,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         hw-revision: ["${{ inputs.hw-revision }}"]
         shard: [1, 2, 3, 4]
