@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod test {
-    use anyhow::Result;
+    use anyhow::{ensure, Result};
 
     use caliptra_mcu_error::McuError;
     use caliptra_mcu_hw_model::{DefaultHwModel, McuHwModel, McuManager};
@@ -10,7 +10,7 @@ mod test {
     use caliptra_mcu_romtime::{
         pqc_key_type_entry, vendor_ecc_revocation_entry, vendor_lms_revocation_entry,
         vendor_mldsa_revocation_entry, write_fuse_value, write_single_fuse_value, FuseLayout,
-        PqcKeyType,
+        McuBootMilestones, PqcKeyType,
     };
 
     use crate::test::{start_runtime_hw_model, TestParams};
@@ -92,6 +92,116 @@ mod test {
             vendor_pqc_type: None,
             ..Default::default()
         })
+    }
+
+    fn wait_for_vendor_pk_lock(hw: &mut DefaultHwModel, expect_locked: bool) -> Result<()> {
+        let expected_lock = if expect_locked {
+            if cfg!(hw_rev = "latest") {
+                0x7fff
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        let deadline = hw.cycle_count() + 100_000_000;
+        hw.step_until(|hw| {
+            let lock = hw
+                .mcu_manager()
+                .with_otp(|otp| otp.vendor_pk_hash_volatile_lock().read());
+            // A zero lock is conclusive only after ROM's lock-or-skip decision.
+            lock != 0
+                || hw
+                    .mci_boot_milestones()
+                    .contains(McuBootMilestones::COLD_BOOT_FLOW_COMPLETE)
+                || hw.mci_fw_fatal_error().is_some()
+                || hw.cycle_count() >= deadline
+        });
+
+        let milestones = hw.mci_boot_milestones();
+        let fatal_error = hw.mci_fw_fatal_error();
+        let lock = hw
+            .mcu_manager()
+            .with_otp(|otp| otp.vendor_pk_hash_volatile_lock().read());
+        ensure!(
+            (lock != 0 || milestones.contains(McuBootMilestones::COLD_BOOT_FLOW_COMPLETE))
+                && fatal_error.is_none()
+                && lock == expected_lock,
+            "Vendor PK lock decision failed or timed out: expected lock={expected_lock:#x}, \
+             lock={lock:#x}, boot milestones={:#x}, fatal error={fatal_error:?}",
+            u16::from(milestones),
+        );
+        #[cfg(hw_rev = "latest")]
+        assert_eq!(
+            hw.mcu_manager()
+                .with_otp(|otp| otp.manuf_pk_hash_volatile_lock().read()),
+            u32::from(expect_locked),
+        );
+        Ok(())
+    }
+
+    #[cfg(hw_rev = "latest")]
+    fn otp_dai_access(
+        hw: &mut DefaultHwModel,
+        addr: usize,
+        write: Option<u32>,
+    ) -> Result<(u32, u32)> {
+        hw.mcu_manager().with_otp(|otp| {
+            otp.direct_access_address().write(|_| (addr as u32).into());
+            if let Some(value) = write {
+                otp.dai_wdata_rf().direct_access_wdata_0().write(|_| value);
+            }
+            otp.direct_access_cmd().write(|w| {
+                if write.is_some() {
+                    w.wr(true)
+                } else {
+                    w.rd(true)
+                }
+            });
+        });
+        let deadline = hw.cycle_count() + 10_000;
+        hw.step_until(|hw| {
+            hw.mcu_manager()
+                .with_otp(|otp| otp.status().read().dai_idle())
+                || hw.cycle_count() >= deadline
+        });
+        hw.mcu_manager().with_otp(|otp| {
+            let status = otp.status().read();
+            let error = otp.err_code_rf().err_code_0().read().err_code();
+            ensure!(status.dai_idle(), "OTP DAI timed out at {addr:#x}");
+            ensure!(
+                status.dai_error() == (error != 0),
+                "OTP DAI status/error mismatch at {addr:#x}: error={error}",
+            );
+            Ok((error, otp.dai_rdata_rf().direct_access_rdata_0().read()))
+        })
+    }
+
+    #[cfg(hw_rev = "latest")]
+    fn check_vendor_pk_write_access(hw: &mut DefaultHwModel, locked: bool) -> Result<()> {
+        for entry in [
+            fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0,
+            fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0,
+            fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_1,
+            fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_1,
+            fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_15,
+            fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_15,
+        ] {
+            let (error, original) = otp_dai_access(hw, entry.byte_offset, None)?;
+            assert_eq!(error, 0);
+            let value = original | 1;
+            let (error, _) = otp_dai_access(hw, entry.byte_offset, Some(value))?;
+            assert_eq!(error, if locked { 5 } else { 0 }, "{}", entry.name);
+            let (error, actual) = otp_dai_access(hw, entry.byte_offset, None)?;
+            assert_eq!(error, 0);
+            assert_eq!(
+                actual,
+                if locked { original } else { value },
+                "{}",
+                entry.name
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -214,10 +324,6 @@ mod test {
     }
 
     #[test]
-    #[cfg_attr(
-        hw_rev = "latest",
-        ignore = "Caliptra 2.2 vendor-lock investigation: https://github.com/chipsalliance/caliptra-mcu-sw/issues/2279"
-    )]
     fn test_vendor_pk_lock_applied() -> Result<()> {
         let mut hw = setup_hw_model(
             0x0000,
@@ -229,41 +335,31 @@ mod test {
                 },
             )],
         );
-        hw.step_until_output_contains("[mcu-fuse-write] Selected vendor PK slot 0")?;
-        hw.step_until_output_contains(
-            "[mcu-fuse-write] Locking vendor PK hash slots from index 0",
-        )?;
-
-        // Step a few cycles to ensure the write is executed
-        for _ in 0..100 {
-            hw.step();
-        }
-
-        let lock_val = hw
-            .mcu_manager()
-            .with_otp(|otp| otp.vendor_pk_hash_volatile_lock().read());
-        assert_eq!(lock_val, 1);
+        wait_for_vendor_pk_lock(&mut hw, true)?;
+        #[cfg(hw_rev = "latest")]
+        check_vendor_pk_write_access(&mut hw, true)?;
         Ok(())
     }
 
     #[test]
     fn test_vendor_pk_lock_not_applied() -> Result<()> {
-        let mut hw = setup_hw_model(0x0000, &[(0, SlotConfig::default())]);
+        let mut hw = setup_hw_model(
+            0x0000,
+            &[(
+                0,
+                SlotConfig {
+                    pqc_type: Some(PqcKeyType::LMS),
+                    ..SlotConfig::default()
+                },
+            )],
+        );
 
         // Set input wire bit to not lock the pk hashes
         hw.set_mcu_generic_input_wires(&[0, 0x1]);
 
-        hw.step_until_output_contains("[mcu-fuse-write] Selected vendor PK slot 0")?;
-
-        // Step a few cycles
-        for _ in 0..100 {
-            hw.step();
-        }
-
-        let lock_val = hw
-            .mcu_manager()
-            .with_otp(|otp| otp.vendor_pk_hash_volatile_lock().read());
-        assert_eq!(lock_val, 0);
+        wait_for_vendor_pk_lock(&mut hw, false)?;
+        #[cfg(hw_rev = "latest")]
+        check_vendor_pk_write_access(&mut hw, false)?;
         Ok(())
     }
 

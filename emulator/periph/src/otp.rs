@@ -73,7 +73,7 @@ pub struct Otp {
     direct_access_cmd: ReadWriteRegister<u32, DirectAccessCmd::Register>,
     status: ReadWriteRegister<u32, OtpStatus::Register>,
     /// DAI error code (3-bit value written to err_code_rf_err_code_0).
-    /// 0 = NoError, 4 = MacroWriteBlankError.
+    /// 0 = NoError, 4 = MacroWriteBlankError, 5 = AccessError.
     dai_err_code: u32,
     timer: Timer,
     partitions: Rc<RefCell<Vec<u8>>>,
@@ -277,6 +277,28 @@ impl Otp {
         }
     }
 
+    #[cfg(hw_rev = "latest")]
+    fn vendor_hash_write_locked(&mut self, addr: usize) -> bool {
+        use caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral;
+
+        let manuf_start = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_offset;
+        let manuf_end = fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0.byte_offset
+            + fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0.byte_size;
+        if (manuf_start..manuf_end).contains(&addr) {
+            return self.generated.read_manuf_pk_hash_volatile_lock() & 1 != 0;
+        }
+
+        // Production hash/PQC pairs are contiguous; bit 0 protects slot 1.
+        let prod_start = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_1.byte_offset;
+        let prod_end = fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_15.byte_offset
+            + fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_15.byte_size;
+        let slot_size = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_2.byte_offset - prod_start;
+        (prod_start..prod_end).contains(&addr)
+            && self.generated.read_vendor_pk_hash_volatile_lock()
+                & (1 << ((addr - prod_start) / slot_size))
+                != 0
+    }
+
     fn calculate_digests(&mut self) -> Result<(), std::io::Error> {
         let partitions = self.calculate_digests_on_reset.clone();
         for partition in partitions {
@@ -367,6 +389,7 @@ impl Otp {
 
 /// OTP error codes matching the hardware definition.
 const OTP_ERR_MACRO_WRITE_BLANK: u32 = 4;
+const OTP_ERR_ACCESS: u32 = 5;
 
 /// Returns true if `byte_addr` falls within a 64-bit access granule region.
 /// Secret partition data, digest fields, and trailing ZER markers use 64-bit
@@ -534,7 +557,12 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
             }
         }
 
-        // Clear any previous DAI error before processing a new command
+        #[cfg(hw_rev = "latest")]
+        if self.direct_access_cmd.reg.get() == 0 {
+            return;
+        }
+
+        // Clear any previous DAI error before processing a new command.
         self.dai_err_code = 0;
 
         if self.direct_access_cmd.reg.read(DirectAccessCmd::Wr) == 1 {
@@ -546,8 +574,13 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
                 (self.direct_access_address & 0xffff_fffc) as usize
             };
 
+            #[cfg(hw_rev = "latest")]
+            let write_locked = self.vendor_hash_write_locked(addr);
+            #[cfg(hw_rev = "2.1")]
+            let write_locked = false;
+
             let mut blank_error = false;
-            if addr + 4 <= TOTAL_SIZE {
+            if !write_locked && addr + 4 <= TOTAL_SIZE {
                 let mut partitions = self.partitions.borrow_mut();
                 let current_lo = u32::from_le_bytes([
                     partitions[addr],
@@ -591,8 +624,12 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
                 }
             }
 
-            if blank_error {
+            if write_locked {
+                self.dai_err_code = OTP_ERR_ACCESS;
+            } else if blank_error {
                 self.dai_err_code = OTP_ERR_MACRO_WRITE_BLANK;
+            }
+            if self.dai_err_code != 0 {
                 self.status
                     .reg
                     .set(OtpStatus::DaiIdle::SET.value | OtpStatus::DaiError::SET.value);
@@ -604,7 +641,11 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
                     addr,
                     self.direct_access_buffer_hi,
                     self.direct_access_buffer,
-                    if blank_error { " (blank error)" } else { "" }
+                    match self.dai_err_code {
+                        OTP_ERR_ACCESS => " (access error)",
+                        OTP_ERR_MACRO_WRITE_BLANK => " (blank error)",
+                        _ => "",
+                    }
                 )
             });
             // reset direct access
@@ -1006,6 +1047,99 @@ mod test {
         );
         assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
         assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
+    }
+
+    #[test]
+    #[cfg(hw_rev = "latest")]
+    fn test_vendor_pk_hash_volatile_lock_enforces_dai_writes() {
+        for (slot, hash, pqc) in [
+            (
+                0,
+                fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0,
+                fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0,
+            ),
+            (
+                1,
+                fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_1,
+                fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_1,
+            ),
+            (
+                8,
+                fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_8,
+                fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_8,
+            ),
+            (
+                15,
+                fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_15,
+                fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_15,
+            ),
+        ] {
+            let clock = Clock::new();
+            let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+            let addresses = [
+                hash.byte_offset,
+                hash.byte_offset + hash.byte_size - 4,
+                pqc.byte_offset,
+            ];
+            for addr in addresses {
+                dai_write(&mut otp, addr as u32, 1);
+                assert_eq!(otp.dai_err_code, 0);
+            }
+            if slot == 0 {
+                otp.write_manuf_pk_hash_volatile_lock(1);
+                otp.write_manuf_pk_hash_volatile_lock(0);
+            } else {
+                otp.write_vendor_pk_hash_volatile_lock(1 << (slot - 1));
+                otp.write_vendor_pk_hash_volatile_lock(0);
+            }
+
+            let original = otp.partitions.borrow().clone();
+            for addr in addresses {
+                dai_write(&mut otp, addr as u32, 3);
+                assert_eq!(
+                    otp.dai_err_code, OTP_ERR_ACCESS,
+                    "slot {slot}, addr {addr:#x}"
+                );
+                assert_eq!(
+                    otp.status.reg.get(),
+                    OtpStatus::DaiIdle::SET.value | OtpStatus::DaiError::SET.value,
+                );
+                assert_eq!(*otp.partitions.borrow(), original);
+                otp.poll();
+                assert_eq!(otp.dai_err_code, OTP_ERR_ACCESS);
+                assert_eq!(dai_read(&mut otp, addr as u32), 1);
+                assert_eq!(otp.dai_err_code, 0);
+                assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
+            }
+            for addr in [hash.byte_offset - 4, pqc.byte_offset + pqc.byte_size] {
+                dai_write(&mut otp, addr as u32, 3);
+                assert_eq!(otp.dai_err_code, 0, "neighbor of slot {slot}: {addr:#x}");
+                assert_eq!(dai_read(&mut otp, addr as u32), 3);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(hw_rev = "latest")]
+    fn test_vendor_pk_hash_lock_banks_are_independent() {
+        let clock = Clock::new();
+        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        otp.write_manuf_pk_hash_volatile_lock(1 << 31);
+        otp.write_vendor_pk_hash_volatile_lock((1 << 31) | 1);
+
+        let manuf = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_offset as u32;
+        dai_write(&mut otp, manuf, 1);
+        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(dai_read(&mut otp, manuf), 1);
+
+        otp.write_manuf_pk_hash_volatile_lock(1);
+        dai_write(&mut otp, manuf, 3);
+        assert_eq!(otp.dai_err_code, OTP_ERR_ACCESS);
+
+        let unlocked = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_2.byte_offset as u32;
+        dai_write(&mut otp, unlocked, 1);
+        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(dai_read(&mut otp, unlocked), 1);
     }
 
     /// Helper: DAI write a 32-bit value at the given byte address.

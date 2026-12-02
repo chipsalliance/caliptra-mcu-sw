@@ -75,9 +75,22 @@ impl Otp {
         Otp { registers }
     }
 
-    pub fn volatile_lock(&self, index: u32) {
-        // the register is 1-indexed in hardware
-        self.registers.vendor_pk_hash_volatile_lock.set(index + 1);
+    pub fn volatile_lock(&self, index: usize) -> McuResult<()> {
+        vendor_pk_hash_entry(index)?;
+        #[cfg(hw_rev = "2.1")]
+        self.registers
+            .vendor_pk_hash_volatile_lock
+            .set(index as u32 + 1);
+        #[cfg(hw_rev = "latest")]
+        {
+            if index == 0 {
+                self.registers.manuf_pk_hash_volatile_lock.set(1);
+            }
+            // Production bits 0..14 protect slots 1..15.
+            let mask = (0x7fff_u32 << index.saturating_sub(1)) & 0x7fff;
+            self.registers.vendor_pk_hash_volatile_lock.set(mask);
+        }
+        Ok(())
     }
 
     pub fn wait_for_not_pending(&self) -> McuResult<()> {

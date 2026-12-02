@@ -808,6 +808,7 @@ dependencies = [
  "caliptra-api",
  "caliptra-api-types",
  "caliptra-coverage",
+ "caliptra-drivers",
  "caliptra-emu-bus",
  "caliptra-emu-cpu",
  "caliptra-emu-periph",

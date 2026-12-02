@@ -80,6 +80,7 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
 
     > **Note:** Revocation or rotation of the `CPTRA_SS_OWNER_PK_HASH` fuse value is outside the scope of DOT. DOT provides its own key lifecycle (install, lock, unlock, disable) through the DOT blob and fuse array. If an integrator needs to revoke or rotate the fuse-based owner key independently, that must be managed through a separate platform-specific mechanism.
 
+1. [2.2] Assert `END_STASH` to finish the boot measurement-register handshake before Caliptra Runtime waits for it. MCU ROM's optional ROM digest measurement is sent later through the runtime mailbox.
 1. Send the `RI_DOWNLOAD_FIRMWARE` command to Caliptra to start the firmware loading process. Caliptra will:
    1. Follow all of the [steps](https://github.com/chipsalliance/caliptra-sw/blob/main/rom/dev/README.md#firmware-processor-stage) in the Caliptra ROM documentation for firmware loading in the ROM cold reset.
    1. Transition to Caliptra runtime firmware.
@@ -410,14 +411,16 @@ The verification process:
 
 ### Vendor PK Hash Volatile Lock
 
-The MCU ROM supports locking the selected vendor public key hash slot (and all higher order slots) to prevent post-ROM manipulation. This is controlled by writing to the `VENDOR_PK_HASH_VOLATILE_LOCK` register.
+The MCU ROM supports locking the selected vendor public key hash slot (and all higher order slots) to prevent post-ROM manipulation. On 2.1, this uses the legacy one-indexed `VENDOR_PK_HASH_VOLATILE_LOCK` value. On 2.2, ROM writes a production-slot bitmask to that register and also sets `MANUF_PK_HASH_VOLATILE_LOCK` when slot 0 is selected.
+
+On 2.2, a locked slot rejects DAI writes to both its hash and its PQC key type with `AccessError`, without modifying OTP. These locks do not restrict reads or writes outside the locked slot ranges.
 
 **Strapping Override**:
 The locking behavior is gated by bit 0 of the MCI generic input wires (`mci_reg_generic_input_wires[1]`).
 *   **Production Mode** (Bit 0 is `0`): The ROM automatically applies the volatile lock to the selected key slot index (locking that slot and all higher slots).
 *   **Provisioning Mode** (Bit 0 is `1`): The ROM skips applying the lock, allowing potential post-ROM code to provision higher order hash slots.
 
-> **Note:** In the current version, the lock register remains mutable past the ROM; therefore, the runtime firmware must be trusted to not overwrite the lock and corrupt the hashes.
+> **Note:** On 2.1 the lock register remains mutable past ROM, so runtime firmware must be trusted not to overwrite it. On 2.2 the lock registers are write-one-to-set: later software can add locks, but cannot clear them by writing the registers. Provisioning mode skips setting these locks; it does not clear locks that are already set.
 
 
 ### Warm Reset Considerations
