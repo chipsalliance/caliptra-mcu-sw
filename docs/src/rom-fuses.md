@@ -40,6 +40,13 @@ every cold boot. These are read by MCU ROM from OTP, transformed if needed,
 and written to Caliptra's `FUSE_*` registers or `SS_STRAP_GENERIC[*]` /
 `CPTRA_I_TRNG_*` registers.
 
+On 2.2, the named OTP-controller layout and firmware-feature configuration
+are also required, but are platform configuration rather than additional
+OTP fuse storage. See the [fuse and configuration
+handoff](rom.md#fuse-and-configuration-handoff) for programming order and
+warm-reset behavior, and the [numeric SVN word
+layout](svn.md#core-register-handoff-on-22) for the OTP-to-register conversion.
+
 | Fuse | Logical size | Notes |
 |---|---|---|
 | `CPTRA_CORE_VENDOR_PK_HASH_{0..N}` | 384 bits each | One slot active per boot; reference map has 16 slots |

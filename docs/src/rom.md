@@ -10,6 +10,57 @@ The ROM's main responsibilities to the overall Caliptra subsystem are to:
 
 It can also handle any other custom SoC-specific initialization that needs to happen early.
 
+## Caliptra Core 2.2 integration contract
+
+The following requirements apply when pairing the `CALIPTRA_HW_REV=latest`
+MCU ROM with Caliptra Core 2.2 firmware. The 2.1 build retains its legacy
+configuration and fuse handoff.
+
+### Fuse and configuration handoff
+
+On cold boot, MCU ROM supplies the OTP-controller layout through
+`SS_OTP_FC_STATUS_CFG` and `SS_OTP_FC_CMD_CFG`, and the firmware feature policy
+through `SS_FW_FEATURE_CFG`. See [OTP controller layout and firmware feature
+policy](rom-fuses.md#fuse-field-reference) for the reference values and
+platform overrides. Zero reset values are not defaults for the OTP-controller
+layout.
+
+The SoC and owner manifest floors use the [four independent numeric SVN
+words](svn.md#core-register-handoff-on-22), not a 128-bit register bitmap or
+an owner-SVN field in generic strap 3. This register handoff does not change
+the physical OTP encoding or enable independent MCU Runtime SVN enforcement.
+Generic strap 2 remains the entropy-configuration handoff.
+
+Complete the named configuration and SVN writes before asserting
+`CPTRA_FUSE_WR_DONE`. The named configuration registers are then locked,
+retain their values across warm reset, and clear on `cptra_pwrgood`.
+Warm boot must not attempt to reprovision these locked values, but must
+still complete the ready-for-fuses/fuse-write-done handshake described below.
+
+### Boot-time stash handoff
+
+Caliptra Core 2.2 rejects the ROM `STASH_MEASUREMENT` mailbox command.
+Boot-time measurements instead use the [Core stash register
+bank](https://github.com/chipsalliance/caliptra-sw/blob/caliptra-2.2-dev/runtime/README.md#stash_measurement):
+
+1. The platform must assign a trusted early-boot producer, either an MCU ROM
+   integration or a SoC agent, to populate slots consecutively from slot 0
+   and lock each populated slot after writing its complete contents.
+   Non-sequential locked slots are invalid.
+1. That producer must assert `END_STASH` after the last slot, including when
+   there are no measurements, before waiting for runtime mailbox readiness.
+1. Caliptra Runtime waits for `END_STASH`, drains the locked slots into DPE
+   and PCR31, and locks the bank before accepting mailbox commands. With
+   debug locked, the wait is guarded by the Core watchdog.
+
+**Reference MCU integration status:** the current MCU ROM does not populate
+this bank or assert `END_STASH`. Platforms using the 2.2 Core stash contract
+must supply and validate that producer/finalization path. The current MCU
+ROM hashes measurements with the cryptographic mailbox and submits them
+through runtime `STASH_MEASUREMENT` after runtime mailbox readiness. Those
+later commands remain distinct from, and do not complete, the boot-time
+bank handoff.
+
 ## Boot Flows
 
 There are four main boot flows for its role in the Caliptra subsystem:
@@ -34,10 +85,10 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
 1. Read non-secret fuses from the OTP controller. The authoritative fuse map is contained in [the main Caliptra specification](https://github.com/chipsalliance/Caliptra/blob/main/doc/Caliptra.md#fuse-map).
 1. Write fuse data to Caliptra SoC interface fuse registers. The following fuses are written to the corresponding Caliptra registers:
     * [`FUSE_PQC_KEY_TYPE`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_pqc_key_type): Vendor PQC key type (2 bits)
-    * [`FUSE_FMC_KEY_MANIFEST_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_soc_manifest_svn%5B0%5D): FMC key manifest SVN (32 bits)
+    * [2.1] `FUSE_FMC_KEY_MANIFEST_SVN`: reserved FMC key manifest SVN (32 bits); not forwarded on 2.2.
     * [`FUSE_VENDOR_PK_HASH`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_vendor_pk_hash%5B0%5D): Vendor public key hash (384 bits)
     * [`FUSE_RUNTIME_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_runtime_svn%5B0%5D): Runtime SVN (128 bits)
-    * [`FUSE_SOC_MANIFEST_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_soc_manifest_svn): SoC manifest SVN (128 bits)
+    * [`FUSE_SOC_MANIFEST_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_soc_manifest_svn): four independent numeric words on 2.2; a 128-bit bitmap on 2.1. See [Core register handoff on 2.2](svn.md#core-register-handoff-on-22).
     * [`FUSE_SOC_MANIFEST_MAX_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_soc_manifest_max_svn): SoC manifest max SVN (32 bits)
     * [`FUSE_MANUF_DBG_UNLOCK_TOKEN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_manuf_dbg_unlock_token): Manufacturing debug unlock token (128 bits)
     * [`FUSE_ECC_REVOCATION`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_ecc_revocation): Vendor ECC key revocation (4 bits)
@@ -67,6 +118,7 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
 1. [2.1] Set [FC_FIPS_ZEROZATION](https://chipsalliance.github.io/caliptra-ss/main/regs/?p=soc.mci_top.mci_reg.FC_FIPS_ZEROZATION) to the value provided by `RomParameters::fips_zeroization_mask`. This must happen before `SS_CONFIG_DONE` is set because the register becomes read-only once configuration is locked. Platform integrators detect the FIPS PPD signal and supply the appropriate mask; if `None`, the register is left at its reset-default value.
 1. Set `SS_CONFIG_DONE_STICKY`, `SS_CONFIG_DONE` registers to lock MCI configuration.
 1. Verify PK hashes and MCU mailbox AXI users after locking (see [Security Configuration](#security-configuration) below).
+1. Signal `CPTRA_FUSE_WR_DONE` after completing fuse and configuration writes.
 1. Poll on Caliptra `FLOW_STATUS` registers for Caliptra to deassert the Ready for Fuses state.
 1. **Determine and install the owner public key hash.** After Caliptra completes fuse initialization, the MCU ROM selects the owner public key hash. On 2.1 it sends a nonzero digest through Caliptra's `INSTALL_OWNER_PK_HASH` mailbox command. On latest (2.2) it writes and verifies all twelve `CPTRA_OWNER_PK_HASH` words, then sets and verifies `CPTRA_OWNER_PK_HASH_LOCK` before firmware download. Latest also locks an all-zero digest when no owner is pinned or debug intent suppresses owner authentication. An already locked matching digest is accepted; a locked mismatch or failed readback is fatal. The source depends on whether [Device Ownership Transfer (DOT)](./dot.md) is configured and the current DOT state:
     1. **DOT configured and DOT blob present**: The ROM runs the full DOT flow — derives the `DOT_EFFECTIVE_KEY`, verifies the DOT blob's HMAC, and determines the owner from the blob's state:
@@ -93,7 +145,7 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
       1. MCU issues the `ACTIVATE_FIRMWARE` command to Caliptra (with the `INITIAL_ACTIVATE` flag) to publish `FW_EXEC_CTRL[2]` without triggering the hitless update reset sequence.
    1. Caliptra sets the MCI [`FW_EXEC_CTRL[2]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_GENERIC_FW_EXEC_CTRL%5B0%5D) bit to indicate that MCU firmware is ready
 1. Wait for Caliptra to indicate MCU firmware is ready by polling the firmware ready status.
-1. Stash the MCU ROM and other security-sensitive measurements after Caliptra Runtime is available, using `CM_SHA_{INIT,UPDATE,FINAL}`.
+1. Wait for Caliptra Runtime mailbox readiness. Hash measurement data with the cryptographic mailbox, then submit the field-entropy-state measurement and optional MCU ROM digest through runtime `STASH_MEASUREMENT`. This is separate from the [2.2 boot-time stash handoff](#boot-time-stash-handoff), which must already be complete.
 1. MCU ROM triggers a reset by writing `0x1` to the MCI `RESET_REQUEST` register. This generates a hardware reset of the MCU core while maintaining power. The MCI hardware automatically sets `RESET_REASON` to `FirmwareBootReset`, causing the MCU to restart and enter the Firmware Boot Reset flow, which will jump to the loaded firmware.
 
 ```mermaid
@@ -115,6 +167,7 @@ sequenceDiagram
     mcu->>mci: set SS_CONFIG_DONE
     mcu->>mci: verify PK hashes
     mcu->>mci: verify MCU mailbox AXI users
+    mcu->>caliptra: signal CPTRA_FUSE_WR_DONE
     loop wait for NOT ready for fuses
     mcu->>caliptra: read flow status
     end
@@ -134,6 +187,9 @@ sequenceDiagram
     loop wait for firmware ready
     mcu->>mci: check FW_EXEC_CTL
     end
+    mcu->>caliptra: wait for runtime mailbox readiness
+    mcu->>caliptra: hash measurements via cryptographic mailbox
+    mcu->>caliptra: STASH_MEASUREMENT (runtime)
     mcu->>mci: write RESET_REQUEST (0x1)
     note right of mcu: resets to Firmware Boot flow
 ```
