@@ -7,6 +7,7 @@
 
 use core::cell::Cell;
 use core::fmt;
+use core::ops::Range;
 use kernel::platform::mpu;
 use kernel::utilities::registers::interfaces::{Readable, Writeable};
 use kernel::utilities::registers::{FieldValue, LocalRegisterCopy};
@@ -16,7 +17,30 @@ use rv32i::pmp::{pmpcfg_octet, NAPOTRegionSpec, TORRegionSpec, TORUserPMP, TORUs
 
 const MPU_REGIONS: usize = 16;
 pub const AVAILABLE_ENTRIES: usize = 64;
-const MAX_KERNEL_ENTRIES: usize = AVAILABLE_ENTRIES - MPU_REGIONS * 2;
+
+/// Number of PMP entries reserved for MCU ROM patching. With `rom-patching`,
+/// the MCU ROM may lock these entries before jumping to Tock, and a locked
+/// entry only clears on an MCU reset, so Tock must neither reset them nor
+/// allocate kernel regions over them. Zero without the feature.
+#[cfg(feature = "rom-patching")]
+const ROM_PATCH_ENTRIES: usize = 8;
+#[cfg(not(feature = "rom-patching"))]
+const ROM_PATCH_ENTRIES: usize = 0;
+
+/// First PMP entry reserved for MCU ROM patching. The reservation takes the
+/// highest-numbered entries, so the leftover ROM entries have the lowest
+/// priority and never override a region Tock configures.
+const ROM_PATCH_FIRST_ENTRY: usize = AVAILABLE_ENTRIES - ROM_PATCH_ENTRIES;
+
+/// PMP entries reserved for MCU ROM patching: 56..64 with `rom-patching`,
+/// empty without it. Must match the entries the MCU ROM arms.
+const ROM_PATCH_ENTRY_RANGE: Range<usize> = ROM_PATCH_FIRST_ENTRY..AVAILABLE_ENTRIES;
+
+const MAX_KERNEL_ENTRIES: usize = AVAILABLE_ENTRIES - MPU_REGIONS * 2 - ROM_PATCH_ENTRIES;
+
+// User regions, the kernel budget and the ROM patching reservation must not
+// overlap.
+const _: () = assert!(MPU_REGIONS * 2 + MAX_KERNEL_ENTRIES <= ROM_PATCH_ENTRY_RANGE.start);
 
 /// Maximum number of logical kernel PMP regions that can fit in a
 /// `PMPRegionList`.
@@ -28,6 +52,15 @@ const MAX_KERNEL_ENTRIES: usize = AVAILABLE_ENTRIES - MPU_REGIONS * 2;
 const MAX_KERNEL_REGIONS: usize = MAX_KERNEL_ENTRIES;
 
 pub type VeeRPMP = PMPUserMPU<MPU_REGIONS, VeeRProtectionMMLEPMP>;
+
+fn pmpcfg_octet_of(i: usize) -> LocalRegisterCopy<u8, pmpcfg_octet::Register> {
+    let pmpcfg_csr = csr::CSR.pmpconfig_get(i / 4);
+    LocalRegisterCopy::new(pmpcfg_csr.overflowing_shr(((i % 4) * 8) as u32).0 as u8)
+}
+
+fn is_locked(i: usize) -> bool {
+    pmpcfg_octet_of(i).is_set(pmpcfg_octet::l)
+}
 
 fn reset_entry(i: usize) {
     // Read the entry's CSR:
@@ -286,11 +319,26 @@ impl fmt::Display for PMPRegionList {
         )?;
         writeln!(f, "    RWX:  R=Read, W=Write, X=Execute, -=Not-Allowed")?;
         writeln!(f, "    LOCK: LOCK=Locked-to-Machine, USER=User-Accessible")?;
-        writeln!(
+        write!(
             f,
-            "  PMP Entry Layout: User regions (0..{}), Kernel regions ((64-N)..63)",
+            "  PMP Entry Layout: User regions (0..{})",
             MPU_REGIONS * 2 - 1
         )?;
+        write!(
+            f,
+            ", Kernel regions (({}-N)..{})",
+            ROM_PATCH_ENTRY_RANGE.start,
+            ROM_PATCH_ENTRY_RANGE.start - 1
+        )?;
+        if !ROM_PATCH_ENTRY_RANGE.is_empty() {
+            write!(
+                f,
+                ", ROM patch regions ({}..{}, reserved)",
+                ROM_PATCH_ENTRY_RANGE.start,
+                ROM_PATCH_ENTRY_RANGE.end - 1
+            )?;
+        }
+        writeln!(f)?;
         for (i, region) in self.iter().enumerate() {
             writeln!(f, "  [{}]: {}", i, region)?;
         }
@@ -323,17 +371,25 @@ impl fmt::Display for PMPRegionList {
 ///   |     0..(M*2-1)| User MPU regions (dynamic allocation)  |       |   |       |
 ///   |             | - M TOR regions × 2 entries each (M=MPU_REGIONS) |   |       |
 ///   |             | - Configured via shadow_user_pmpcfgs  | TOR   |   | ????? |
-///   |    (64-N)..63| Kernel regions (1:1 from PMPRegionList)      |   |       |
+///   |  (R-N)..(R-1)| Kernel regions (1:1 from PMPRegionList)      |   |       |
 ///   |             | - NAPOT regions (MMIO): 1 entry each  | NAPOT | ? | R/W   |
 ///   |             | - TOR regions (Code/Data): 2 entries   |       |   |       |
 ///   |             |   * Entry N:   start address          | OFF   | L | ----- |
 ///   |             |   * Entry N+1: end address            | TOR   | L | R?W?X |
+///   |       R..63 | ROM patching (`rom-patching` only)     |       |   |       |
+///   |             | - Locked by MCU ROM, left alone by Tock| NA4   | L | R---- |
 ///   +-------------+----------------------------------------+-------+---+-------+
 ///   ```
 ///
+///   R is `ROM_PATCH_FIRST_ENTRY`: 56 with `rom-patching`, 64 without.
+///
 /// **Key Design Principles:**
 /// - **1:1 Mapping**: PMPRegionList entries are written directly to PMP registers in order
-/// - **Fixed Layout**: User regions occupy entries 0..(MPU_REGIONS*2-1), kernel regions use last N entries (64-N)..63
+/// - **Fixed Layout**: User regions occupy entries 0..(MPU_REGIONS*2-1), kernel regions use the last N entries
+///   below the ROM patching reservation, (R-N)..(R-1)
+/// - **ROM Patching**: With `rom-patching`, entries 56..63 are reserved for the MCU ROM, which may lock
+///   them before jumping to Tock. Kernel regions move down to end at entry 55 and the kernel budget
+///   shrinks by 8 entries. As the highest-numbered entries, the ROM entries have the lowest priority
 /// - **Entry Efficiency**: NAPOT regions use 1 entry, TOR regions use 2 entries
 /// - **Security**: Kernel regions are locked (L=1), user regions are dynamic
 /// - **Boot Override**: Kernel regions at end allow Tock to override entries during boot as needed
@@ -351,14 +407,27 @@ pub struct VeeRProtectionMMLEPMP {
 impl VeeRProtectionMMLEPMP {
     // Start user-mode TOR regions at entry 0 (kernel regions are at the end)
     // Entries 0..(MPU_REGIONS*2-1) are used for dynamic user MPU regions (MPU_REGIONS TOR regions × 2 entries each)
-    // Entries (64-N)..63 are reserved for kernel regions from PMPRegionList (where N = kernel entries needed)
+    // Entries (R-N)..(R-1) are reserved for kernel regions from PMPRegionList (where N = kernel entries needed
+    // and R = ROM_PATCH_FIRST_ENTRY, which is 64 without `rom-patching`)
+    // Entries in ROM_PATCH_ENTRY_RANGE are reserved for MCU ROM patching (empty without `rom-patching`)
     fn tor_regions_offset(&self) -> usize {
         0
     }
 
     pub unsafe fn new(pmp_regions: PMPRegionList) -> Result<Self, ()> {
-        // Clear all PMP entries first
+        // Clear all PMP entries first, except the ones the MCU ROM locked in
+        // ROM_PATCH_ENTRY_RANGE. Unlocked entries in that range are reset
+        // like any other, and a locked entry outside it still panics.
         for i in 0..AVAILABLE_ENTRIES {
+            if ROM_PATCH_ENTRY_RANGE.contains(&i) && is_locked(i) {
+                // A locked TOR entry also makes pmpaddr[i-1] read-only. At the
+                // first reserved entry that is the highest kernel entry, which
+                // is written below without reading back.
+                if pmpcfg_octet_of(i).matches_all(pmpcfg_octet::a::TOR) {
+                    panic!("MCU ROM locked a ROM patching PMP entry as TOR");
+                }
+                continue;
+            }
             reset_entry(i);
         }
 
@@ -367,24 +436,29 @@ impl VeeRProtectionMMLEPMP {
         // we re-check below as defence in depth.
         let actual_kernel_entries = pmp_regions.total_entries();
 
-        // Check the region storage bound and PMP entry budget (reserve MPU_REGIONS*2 for user MPU).
+        // Check the region storage bound and PMP entry budget (reserve MPU_REGIONS*2 for user MPU
+        // and ROM_PATCH_ENTRIES for ROM patching).
         if actual_kernel_entries > MAX_KERNEL_ENTRIES || pmp_regions.count() > MAX_KERNEL_REGIONS {
             return Err(());
         }
 
-        // Calculate starting entry for kernel regions (at the end of PMP entries)
-        let kernel_start_entry = AVAILABLE_ENTRIES - actual_kernel_entries;
+        // Calculate starting entry for kernel regions (at the end of PMP entries, below the ROM
+        // patching reservation)
+        let kernel_start_entry = ROM_PATCH_FIRST_ENTRY - actual_kernel_entries;
 
         // Process regions from PMPRegionList in order, writing directly to PMP registers
         // This creates a 1:1 mapping from PMPRegionList to PMP hardware entries.
         //
         // PMP Entry Layout:
         // - Entries 0..(MPU_REGIONS*2-1): User MPU regions (using shadow_user_pmpcfgs for dynamic config)
-        // - Entries (64-N)..63: Direct mapping from PMPRegionList regions (where N = kernel entries needed)
+        // - Entries (R-N)..(R-1): Direct mapping from PMPRegionList regions (where N = kernel entries needed
+        //   and R = ROM_PATCH_FIRST_ENTRY)
+        // - Entries in ROM_PATCH_ENTRY_RANGE: MCU ROM patching, not written here (empty without `rom-patching`)
         // - NAPOT regions: Use 1 PMP entry each
         // - TOR regions: Use 2 PMP entries each (start=OFF, end=TOR)
         //
-        // Maximum entries used: up to (MPU_REGIONS*2) for user regions + up to (64-MPU_REGIONS*2) for kernel regions = 64 total
+        // Maximum entries used: up to (MPU_REGIONS*2) for user regions + up to MAX_KERNEL_ENTRIES for kernel
+        // regions + ROM_PATCH_ENTRIES for ROM patching = 64 total
         let mut pmp_entry = kernel_start_entry;
 
         for region in pmp_regions.iter() {
@@ -859,13 +933,19 @@ mod tests {
         assert_eq!(list.total_entries(), MAX_KERNEL_ENTRIES);
     }
 
+    // A TOR/NAPOT mix that exactly fills MAX_KERNEL_ENTRIES: 4 NAPOT plus TOR
+    // for the rest (14 TOR without `rom-patching`, 10 TOR with it).
+    fn exact_budget_mix() -> (usize, usize) {
+        let tor_count = (MAX_KERNEL_ENTRIES - 4) / 2;
+        (tor_count, MAX_KERNEL_ENTRIES - 2 * tor_count)
+    }
+
     #[test]
     fn accepts_mixed_list_reaching_exact_budget() {
-        // 14 TOR (28 entries) + 4 NAPOT (4 entries) == MAX_KERNEL_ENTRIES,
-        // spread over 18 regions (< MAX_KERNEL_REGIONS), so the entry budget
-        // (not the array bound) is the binding constraint.
-        let tor_count = 14;
-        let napot_count = 4;
+        // The mix fills MAX_KERNEL_ENTRIES with fewer regions than
+        // MAX_KERNEL_REGIONS, so the entry budget (not the array bound) is
+        // the binding constraint.
+        let (tor_count, napot_count) = exact_budget_mix();
         assert_eq!(2 * tor_count + napot_count, MAX_KERNEL_ENTRIES);
         assert!(tor_count + napot_count < MAX_KERNEL_REGIONS);
 
@@ -882,7 +962,7 @@ mod tests {
 
     #[test]
     fn rejects_region_after_budget_is_exactly_full() {
-        let (tor_count, napot_count) = (14usize, 4usize);
+        let (tor_count, napot_count) = exact_budget_mix();
         let mut list = PMPRegionList::new();
         for _ in 0..tor_count {
             list.add_region(tor()).unwrap();
@@ -913,5 +993,20 @@ mod tests {
             assert_eq!(list.total_entries(), expected);
         }
         assert_eq!(list.count(), plan.len());
+    }
+
+    #[cfg(feature = "rom-patching")]
+    #[test]
+    fn rom_patching_reserves_entries_56_to_63() {
+        // The MCU ROM arms exactly these entries.
+        assert_eq!(ROM_PATCH_ENTRY_RANGE, 56..64);
+        assert_eq!(MAX_KERNEL_ENTRIES, 24);
+    }
+
+    #[cfg(not(feature = "rom-patching"))]
+    #[test]
+    fn no_entries_reserved_without_rom_patching() {
+        assert_eq!(ROM_PATCH_ENTRY_RANGE, 64..64);
+        assert_eq!(MAX_KERNEL_ENTRIES, 32);
     }
 }

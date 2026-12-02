@@ -6,6 +6,9 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 
+[features]
+rom-patching = []
+
 [target.'cfg(target_arch = "riscv32")'.dependencies]
 capsules-core.workspace = true
 capsules-extra.workspace = true
