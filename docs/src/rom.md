@@ -80,7 +80,7 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
 
     > **Note:** Revocation or rotation of the `CPTRA_SS_OWNER_PK_HASH` fuse value is outside the scope of DOT. DOT provides its own key lifecycle (install, lock, unlock, disable) through the DOT blob and fuse array. If an integrator needs to revoke or rotate the fuse-based owner key independently, that must be managed through a separate platform-specific mechanism.
 
-1. [2.2] Assert `END_STASH` to finish the boot measurement-register handshake before Caliptra Runtime waits for it. MCU ROM's optional ROM digest measurement is sent later through the runtime mailbox.
+1. [2.2] Assert `END_STASH` to finish the boot measurement-register handshake before Caliptra Runtime waits for it. In `core_test` builds, the test host controls this handshake instead. MCU ROM's optional ROM digest measurement is sent later through the runtime mailbox.
 1. Send the `RI_DOWNLOAD_FIRMWARE` command to Caliptra to start the firmware loading process. Caliptra will:
    1. Follow all of the [steps](https://github.com/chipsalliance/caliptra-sw/blob/main/rom/dev/README.md#firmware-processor-stage) in the Caliptra ROM documentation for firmware loading in the ROM cold reset.
    1. Transition to Caliptra runtime firmware.

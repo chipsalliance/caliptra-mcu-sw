@@ -1813,7 +1813,7 @@ impl BootFlow for ColdBoot {
         let encrypted_boot = cfg!(feature = "core_test")
             && mci.registers.mci_reg_generic_input_wires[1].get() & ENCRYPTED_BOOT_WIRE_BIT != 0;
 
-        #[cfg(hw_rev = "latest")]
+        #[cfg(all(hw_rev = "latest", not(feature = "core_test")))]
         {
             use caliptra_api::SocManager;
 
