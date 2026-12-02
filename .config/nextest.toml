@@ -1,11 +1,5 @@
 # Licensed under the Apache-2.0 license
 
-[profile.usb-stress-fpga]
-default-filter = 'package(caliptra-mcu-tests-integration) and test(test_fpga_usb_stress_dev0)'
-test-threads = 1
-retries = 0
-slow-timeout = { period = "60s", terminate-after = 2 }
-
 [profile.nightly]
 failure-output = "immediate-final"
 fail-fast = false
@@ -71,6 +65,7 @@ default-filter = """
     - test(model_emulated::test::test_new_unbooted)) |
 (package(caliptra-mcu-tests-integration) and test(test_axi_bypass)) |
 (package(caliptra-mcu-tests-integration) and test(test_fpga_usb_arch_b)) |
+(package(caliptra-mcu-tests-integration) and test(test_fpga_usb_stress_dev0)) |
 (package(caliptra-mcu-tests-integration) and test(test_jtag_taps)) |
 (package(caliptra-mcu-tests-integration) and test(test_bare_metal_jtag_sideload)) |
 (package(caliptra-mcu-tests-integration) and test(test_lc_transitions)) |

@@ -36,13 +36,25 @@ const PID_NIB_DATA0: u8 = 0x3;
 const PID_NIB_DATA1: u8 = 0xB;
 const PID_NIB_STALL: u8 = 0xE;
 
+/// A device STALL, distinct from a timeout or transport failure.
+#[derive(Debug)]
+pub struct UsbStall;
+
+impl std::fmt::Display for UsbStall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("USB STALL")
+    }
+}
+
+impl std::error::Error for UsbStall {}
+
 fn out_packet_accepted(pid: u8) -> Result<bool> {
     // This HS controller returns NYET after accepting an OUT packet when its
     // endpoint buffer is exhausted. Do not replay the accepted payload.
     match pid {
         PID_NIB_ACK | PID_NIB_NYET => Ok(true),
         PID_NIB_NAK => Ok(false),
-        PID_NIB_STALL => bail!("OUT packet STALL"),
+        PID_NIB_STALL => Err(UsbStall.into()),
         other => bail!("Unexpected PID 0x{other:x} on OUT packet"),
     }
 }
@@ -358,7 +370,7 @@ impl FpgaUlpiUsbHost {
                     return Ok(());
                 }
                 PID_NIB_NAK => {}
-                PID_NIB_STALL => bail!("Control SETUP STALL"),
+                PID_NIB_STALL => return Err(UsbStall.into()),
                 other => bail!("Unexpected PID 0x{other:x} on SETUP: {st:?}"),
             }
             step_fn();
@@ -379,9 +391,46 @@ impl FpgaUlpiUsbHost {
             (1..=127).contains(&addr) && (1..=15).contains(&endpoint),
             "invalid bulk target"
         );
+        self.write_packet(addr, endpoint, data, data1, &mut step, timeout)
+    }
+
+    /// Begin an EP0 transfer without completing its data/status stages.
+    pub fn control_setup<F: FnMut()>(
+        &self,
+        addr: u8,
+        setup: [u8; 8],
+        mut step: F,
+        timeout: Duration,
+    ) -> Result<()> {
+        ensure!(addr <= 127, "invalid control target");
+        self.exec_setup(addr, &setup, &mut step, Instant::now() + timeout)
+    }
+
+    /// Send one EP0 data/status packet for control-sequencing tests.
+    pub fn control_out_packet<F: FnMut()>(
+        &self,
+        addr: u8,
+        data: &[u8],
+        data1: bool,
+        step: F,
+        timeout: Duration,
+    ) -> Result<()> {
+        ensure!(addr <= 127, "invalid control target");
+        self.write_packet(addr, 0, data, data1, step, timeout)
+    }
+
+    fn write_packet<F: FnMut()>(
+        &self,
+        addr: u8,
+        endpoint: u8,
+        data: &[u8],
+        data1: bool,
+        mut step: F,
+        timeout: Duration,
+    ) -> Result<()> {
         ensure!(
             data.len() <= 64,
-            "Architecture-B bulk packets are limited to 64 bytes"
+            "Architecture-B packets are limited to 64 bytes"
         );
         self.write_tx_buf(data);
         let deadline = Instant::now() + timeout;
@@ -412,16 +461,41 @@ impl FpgaUlpiUsbHost {
         endpoint: u8,
         out: &mut [u8],
         data1: bool,
-        mut step: F,
+        step: F,
         timeout: Duration,
     ) -> Result<usize> {
         ensure!(
             (1..=127).contains(&addr) && (1..=15).contains(&endpoint),
             "invalid bulk target"
         );
+        self.read_packet(addr, endpoint, out, data1, step, timeout)
+    }
+
+    /// Receive one EP0 data/status packet without completing the transfer.
+    pub fn control_in_packet<F: FnMut()>(
+        &self,
+        addr: u8,
+        out: &mut [u8],
+        data1: bool,
+        step: F,
+        timeout: Duration,
+    ) -> Result<usize> {
+        ensure!(addr <= 127, "invalid control target");
+        self.read_packet(addr, 0, out, data1, step, timeout)
+    }
+
+    fn read_packet<F: FnMut()>(
+        &self,
+        addr: u8,
+        endpoint: u8,
+        out: &mut [u8],
+        data1: bool,
+        mut step: F,
+        timeout: Duration,
+    ) -> Result<usize> {
         ensure!(
             out.len() <= 64,
-            "Architecture-B bulk packets are limited to 64 bytes"
+            "Architecture-B packets are limited to 64 bytes"
         );
         let deadline = Instant::now() + timeout;
         loop {
@@ -436,6 +510,9 @@ impl FpgaUlpiUsbHost {
                 step();
                 std::thread::sleep(Duration::from_micros(50));
                 continue;
+            }
+            if status.rx_pid == PID_NIB_STALL {
+                return Err(UsbStall.into());
             }
             ensure!(
                 status.rx_pid == if data1 { PID_NIB_DATA1 } else { PID_NIB_DATA0 },
@@ -468,8 +545,8 @@ impl FpgaUlpiUsbHost {
             "control_read_raw requires Device-to-Host bmRequestType (got 0x{bm_request_type:02x})"
         );
         ensure!(
-            usize::from(w_length) <= out.len() && w_length <= 64,
-            "control_read_raw w_length={w_length} exceeds single-packet buffer (len={})",
+            usize::from(w_length) <= out.len(),
+            "control_read_raw w_length={w_length} exceeds output buffer (len={})",
             out.len()
         );
         let deadline = Instant::now() + timeout;
@@ -486,7 +563,9 @@ impl FpgaUlpiUsbHost {
         self.exec_setup(addr, &setup, &mut step_fn, deadline)?;
 
         // DATA IN stage
-        let rx_len = loop {
+        let mut rx_len = 0;
+        let mut data1 = true;
+        while rx_len < usize::from(w_length) {
             let rem = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
@@ -495,26 +574,34 @@ impl FpgaUlpiUsbHost {
                         "Control Read DATA IN timeout (req=0x{bm_request_type:02x}/0x{b_request:02x} val=0x{w_value:04x})"
                     )
                 })?;
-            let st = self.exec_cmd(Self::make_cmd(OP_IN, true, addr, 0, 0), rem)?;
+            let st = self.exec_cmd(Self::make_cmd(OP_IN, data1, addr, 0, 0), rem)?;
             if !st.timeout_err {
                 match st.rx_pid {
-                    PID_NIB_DATA1 => {
+                    PID_NIB_DATA0 | PID_NIB_DATA1 => {
                         ensure!(
-                            st.rx_len <= usize::from(w_length),
+                            st.rx_pid == if data1 { PID_NIB_DATA1 } else { PID_NIB_DATA0 },
+                            "Control Read DATA IN toggle mismatch: {st:?}"
+                        );
+                        ensure!(
+                            st.rx_len <= 64 && st.rx_len <= usize::from(w_length) - rx_len,
                             "Control Read returned {} bytes, requested {w_length}",
                             st.rx_len
                         );
-                        self.read_rx_buf(out, st.rx_len);
-                        break st.rx_len;
+                        self.read_rx_buf(&mut out[rx_len..], st.rx_len);
+                        rx_len += st.rx_len;
+                        data1 = !data1;
+                        if st.rx_len < 64 {
+                            break;
+                        }
                     }
                     PID_NIB_NAK => {
                         step_fn();
                         std::thread::sleep(Duration::from_micros(20));
                     }
                     PID_NIB_STALL => {
-                        bail!(
-                            "Control Read DATA IN STALL (req=0x{bm_request_type:02x}/0x{b_request:02x} val=0x{w_value:04x})"
-                        );
+                        return Err(anyhow::Error::new(UsbStall).context(format!(
+                            "Control Read DATA IN req=0x{bm_request_type:02x}/0x{b_request:02x} val=0x{w_value:04x}"
+                        )));
                     }
                     other => {
                         bail!("Unexpected PID 0x{other:x} on Control Read DATA IN: {st:?}");
@@ -523,7 +610,7 @@ impl FpgaUlpiUsbHost {
             } else {
                 bail!("Control Read DATA IN hardware timeout: {st:?}");
             }
-        };
+        }
 
         // STATUS OUT ZLP stage (DATA1)
         loop {
@@ -565,8 +652,8 @@ impl FpgaUlpiUsbHost {
             "control_write_raw requires Host-to-Device bmRequestType (got 0x{bm_request_type:02x})"
         );
         ensure!(
-            data.len() <= 64,
-            "control_write_raw payload len={} exceeds 64 bytes",
+            data.len() <= u16::MAX as usize,
+            "control_write_raw payload len={} exceeds USB wLength",
             data.len()
         );
         let deadline = Instant::now() + timeout;
@@ -584,8 +671,8 @@ impl FpgaUlpiUsbHost {
         self.exec_setup(addr, &setup, &mut step_fn, deadline)?;
 
         // Optional DATA OUT stage (DATA1)
-        if !data.is_empty() {
-            self.write_tx_buf(data);
+        for (index, packet) in data.chunks(64).enumerate() {
+            self.write_tx_buf(packet);
             loop {
                 let rem = deadline
                     .checked_duration_since(Instant::now())
@@ -595,7 +682,10 @@ impl FpgaUlpiUsbHost {
                             "Control Write DATA OUT timeout (req=0x{bm_request_type:02x}/0x{b_request:02x} val=0x{w_value:04x})"
                         )
                     })?;
-                let st = self.exec_cmd(Self::make_cmd(OP_OUT, true, addr, 0, data.len()), rem)?;
+                let st = self.exec_cmd(
+                    Self::make_cmd(OP_OUT, index % 2 == 0, addr, 0, packet.len()),
+                    rem,
+                )?;
                 if !st.timeout_err {
                     match out_packet_accepted(st.rx_pid).with_context(|| {
                         format!("Control Write DATA OUT (val=0x{w_value:04x}): {st:?}")
@@ -636,9 +726,7 @@ impl FpgaUlpiUsbHost {
                         std::thread::sleep(Duration::from_micros(20));
                     }
                     PID_NIB_STALL => {
-                        bail!(
-                            "Control Write STATUS IN STALL (req=0x{bm_request_type:02x}/0x{b_request:02x} val=0x{w_value:04x})"
-                        );
+                        return Err(UsbStall.into());
                     }
                     other => bail!("Unexpected PID 0x{other:x} on STATUS IN: {st:?}"),
                 }
@@ -1064,8 +1152,14 @@ mod tests {
         assert!(out_packet_accepted(PID_NIB_ACK).unwrap());
         assert!(out_packet_accepted(PID_NIB_NYET).unwrap());
         assert!(!out_packet_accepted(PID_NIB_NAK).unwrap());
-        assert!(out_packet_accepted(PID_NIB_STALL).is_err());
-        assert!(out_packet_accepted(PID_NIB_DATA1).is_err());
+        assert!(out_packet_accepted(PID_NIB_STALL)
+            .unwrap_err()
+            .downcast_ref::<UsbStall>()
+            .is_some());
+        assert!(out_packet_accepted(PID_NIB_DATA1)
+            .unwrap_err()
+            .downcast_ref::<UsbStall>()
+            .is_none());
     }
 
     fn config() -> Vec<u8> {
@@ -1161,6 +1255,15 @@ mod tests {
         registers[ULPI_HOST_WRAPPER_WORD_OFFSET] = ULPI_HOST_MAGIC;
         let host = unsafe { FpgaUlpiUsbHost::from_wrapper_ptr(registers.as_mut_ptr()) }.unwrap();
         let mut response = [0; 64];
+        assert!(host
+            .control_setup(128, [0; 8], || {}, Duration::from_secs(1))
+            .is_err());
+        assert!(host
+            .control_out_packet(7, &[0; 65], true, || {}, Duration::from_secs(1))
+            .is_err());
+        assert!(host
+            .control_in_packet(7, &mut [0; 65], true, || {}, Duration::from_secs(1))
+            .is_err());
         for (request_type, length) in [(0x21, 64), (0xa1, 65)] {
             assert!(host
                 .control_read_raw(
@@ -1176,7 +1279,7 @@ mod tests {
                 )
                 .is_err());
         }
-        for (request_type, data) in [(0xa1, vec![1]), (0x21, vec![1; 65])] {
+        for (request_type, data) in [(0xa1, vec![1]), (0x21, vec![1; 65536])] {
             assert!(host
                 .control_write_raw(
                     7,
