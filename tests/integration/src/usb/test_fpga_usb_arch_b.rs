@@ -10,8 +10,11 @@ use caliptra_mcu_builder::FirmwareBinaries;
 use caliptra_mcu_hw_model::fpga_ulpi_usb::FpgaUlpiUsbHost;
 use caliptra_mcu_hw_model::{new_unbooted, DefaultHwModel, Fuses, InitParams, McuHwModel};
 use caliptra_mcu_ocp::protocol::{
-    device_id, hw_status, indirect_fifo_ctrl::IndirectFifoCtrl, indirect_fifo_status, prot_cap,
-    RecoveryCommand,
+    device_id,
+    device_reset::{self, DeviceReset, ForcedRecoveryMode, InterfaceControl, ResetControl},
+    hw_status,
+    indirect_fifo_ctrl::IndirectFifoCtrl,
+    indirect_fifo_status, prot_cap, RecoveryCommand,
 };
 use caliptra_mcu_romtime::McuBootMilestones;
 use caliptra_mcu_usb_recovery::{
@@ -461,6 +464,15 @@ fn test_fpga_usb_arch_b_reenumerates_after_interrupted_image() -> Result<()> {
     transport.host.set_vbus(false)?;
     transport.wait_for_status_only()?;
 
+    let mut reset = [0; device_reset::MESSAGE_LEN];
+    DeviceReset::new(
+        ResetControl::ResetDevice,
+        ForcedRecoveryMode::None,
+        InterfaceControl::DisableMastering,
+    )
+    .to_message(&mut reset)
+    .map_err(|error| anyhow::anyhow!("encode device reset request: {error:?}"))?;
+
     for _ in 0..2 {
         transport.wait(Duration::from_millis(100))?;
         transport.ensure_no_mcu_boot()?;
@@ -471,7 +483,7 @@ fn test_fpga_usb_arch_b_reenumerates_after_interrupted_image() -> Result<()> {
             (RecoveryCommand::RecoveryCtrl, &[0, 0, 0x0f][..]),
             (RecoveryCommand::IndirectFifoCtrl, &control[..]),
             (RecoveryCommand::IndirectFifoData, &[1, 2, 3, 4][..]),
-            (RecoveryCommand::DeviceReset, &[0][..]),
+            (RecoveryCommand::DeviceReset, &reset[..]),
         ] {
             transport.expect_write_stall(command, data)?;
             transport.check_failed_diagnostics()?;

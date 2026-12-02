@@ -229,6 +229,21 @@ impl FpgaUlpiUsbHost {
     }
 
     fn exec_cmd(&self, cmd: u32, timeout: Duration) -> Result<UlpiHostStatus> {
+        // An automatic SOF can start after an idle read and make HOST_CMD
+        // silently ignore the write. Quiesce that sequencer before submission.
+        let control = self.read_reg(REG_CTRL);
+        let auto_sof = control & CTRL_AUTO_SOF_EN != 0;
+        if auto_sof {
+            self.write_reg(REG_CTRL, control & !CTRL_AUTO_SOF_EN);
+        }
+        let result = self.exec_cmd_quiesced(cmd, timeout);
+        if auto_sof {
+            self.write_reg(REG_CTRL, control);
+        }
+        result
+    }
+
+    fn exec_cmd_quiesced(&self, cmd: u32, timeout: Duration) -> Result<UlpiHostStatus> {
         let start = Instant::now();
         while self.status().busy {
             if start.elapsed() > timeout {
