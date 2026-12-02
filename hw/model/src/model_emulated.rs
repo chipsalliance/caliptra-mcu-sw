@@ -403,16 +403,13 @@ impl McuHwModel for ModelEmulated {
         let mci_irq = pic.register_irq(McuRootBus::MCI_IRQ);
         // Start with go-bit unset so ROM-based tests can configure
         // wires before the ROM proceeds (matching FPGA behavior).
-        let mci_generic_input_wires = {
-            let mut wire1 = 0u32;
-            if params.flash_boot {
-                wire1 |= 1 << 29;
-            }
-            if params.force_fuse_owner_pk_hash {
-                wire1 |= 1 << 28;
-            }
-            [0, wire1]
-        };
+        let mut mci_generic_input_wires = params.initial_mcu_generic_input_wires;
+        if params.flash_boot {
+            mci_generic_input_wires[1] |= 1 << 29;
+        }
+        if params.force_fuse_owner_pk_hash {
+            mci_generic_input_wires[1] |= 1 << 28;
+        }
         let mci_regs = ext_mci.regs.clone();
         // Give MCI a view of Caliptra's SoC interface registers so the hitless
         // update reset can coordinate through ss_generic_fw_exec_ctrl, matching

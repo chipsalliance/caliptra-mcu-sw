@@ -123,6 +123,8 @@ mod test {
         pub otp_memory: Option<Vec<u8>>,
         /// Enable FIPS zeroization PPD signal for cold boot testing.
         pub fips_zeroization: bool,
+        /// MCU generic input straps to set before boot.
+        pub initial_mcu_generic_input_wires: [u32; 2],
         pub ocp_lock_en: bool,
         /// If true, drive the MCI generic input wire strap that forces the ROM
         /// to use the `CPTRA_SS_OWNER_PK_HASH` fuse as the owner, bypassing DOT.
@@ -182,6 +184,7 @@ mod test {
                 custom_caliptra_fw: None,
                 otp_memory: None,
                 fips_zeroization: false,
+                initial_mcu_generic_input_wires: [0; 2],
                 ocp_lock_en: false,
                 force_fuse_owner_pk_hash: false,
                 custom_mcu_rom: None,
@@ -959,6 +962,7 @@ mod test {
             network_boot: params.network_boot,
             ocp_lock_en: params.ocp_lock_en,
             fips_zeroization: params.fips_zeroization,
+            initial_mcu_generic_input_wires: params.initial_mcu_generic_input_wires,
             force_fuse_owner_pk_hash: params.force_fuse_owner_pk_hash,
             debug_intent: params.debug_intent,
             prod_dbg_unlock_keypairs: params

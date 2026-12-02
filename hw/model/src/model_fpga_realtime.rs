@@ -545,6 +545,15 @@ impl McuHwModel for ModelFpgaRealtime {
         println!("Starting base model");
         let mut base = ModelFpgaSubsystem::new_unbooted(cptra_init)
             .map_err(|e| anyhow::anyhow!("Failed to initialized base model: {e}"))?;
+        for (reg, value) in base
+            .wrapper
+            .regs()
+            .mci_generic_input_wires
+            .iter()
+            .zip(params.initial_mcu_generic_input_wires)
+        {
+            reg.set(value);
+        }
 
         // Overlay test-provided OTP fuse contents (e.g. DOT/recovery fuses) on
         // top of the standard fuses the base model already provisioned. The
@@ -698,20 +707,15 @@ impl McuHwModel for ModelFpgaRealtime {
     where
         Self: Sized,
     {
-        // Notify MCU ROM it can start loading the fuse registers and boot to runtime
-        let gpio1 = 0xc000_0000;
-        // Notify MCU ROM whether or not we are going to flash boot
-        let gpio1 = if self.flash_boot {
-            gpio1 | (1 << 29)
-        } else {
-            gpio1
-        };
-        let mci_generic_input_wires = &[0, gpio1];
+        // Signal boot and select flash or recovery without clearing the input straps.
+        let wires = &self.base.wrapper.regs().mci_generic_input_wires;
+        let gpio1 = (wires[1].get() | 0xc000_0000) & !(1 << 29);
+        let gpio1 = gpio1 | (u32::from(self.flash_boot) << 29);
         println!(
             "Setting: MCI generic input wires: {:08x?}",
-            mci_generic_input_wires
+            [wires[0].get(), gpio1]
         );
-        self.set_mcu_generic_input_wires(mci_generic_input_wires);
+        wires[1].set(gpio1);
 
         let skip_recovery = self.caliptra_firmware.is_none() && !self.flash_boot;
 

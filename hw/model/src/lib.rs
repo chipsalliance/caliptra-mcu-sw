@@ -258,6 +258,9 @@ pub struct InitParams<'a> {
     /// so that MCU ROM detects FIPS zeroization on cold boot.
     pub fips_zeroization: bool,
 
+    /// Initial MCU generic input straps. Leave boot-control bits to the model.
+    pub initial_mcu_generic_input_wires: [u32; 2],
+
     /// Override the default AXI user that the model uses to access the Caliptra SoC interface.
     pub caliptra_soc_axi_user: Option<u32>,
 
@@ -357,6 +360,7 @@ impl Default for InitParams<'_> {
             flash_boot: false,
             network_boot: false,
             fips_zeroization: false,
+            initial_mcu_generic_input_wires: [0; 2],
             caliptra_soc_axi_user: None,
             force_fuse_owner_pk_hash: false,
             active_i3c1: false,
