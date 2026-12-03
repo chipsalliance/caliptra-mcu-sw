@@ -267,6 +267,29 @@ pub fn start_caliptra(
     ))
 }
 
+/// Complete the empty early-SoC-measurement handoff after Core leaves reset.
+#[cfg(hw_rev = "latest")]
+pub fn complete_stash_measurements(cpu: &mut Cpu<CaliptraRootBus>) {
+    let soc_ifc = unsafe {
+        caliptra_registers::soc_ifc::RegisterBlock::new_with_mmio(
+            0x3003_0000 as *mut u32,
+            BusMmio::new(cpu.bus.soc_to_caliptra_bus(MAILBOX_USER)),
+        )
+    };
+    if !soc_ifc.cptra_flow_status().read().ready_for_mb_processing()
+        || soc_ifc.stash_bank_status().read().end_stash()
+    {
+        return;
+    }
+    soc_ifc.stash_end_stash().write(|w| w.end_stash(true));
+    let status = soc_ifc.stash_bank_status().read();
+    assert!(
+        status.end_stash(),
+        "Emulator END_STASH notification did not latch: {:#010x}",
+        u32::from(status)
+    );
+}
+
 fn download_idev_id_csr(
     mailbox: &mut MailboxInternal,
     path: Rc<PathBuf>,
@@ -301,4 +324,36 @@ fn download_idev_id_csr(
 
     // Clear the Idevid CSR requested bit.
     cptra_dbg_manuf_service_reg.modify(DebugManufService::REQ_IDEVID_CSR::CLEAR);
+}
+
+#[cfg(all(test, hw_rev = "latest"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_stash_completes_only_after_core_readiness() {
+        let (mut cpu, soc_bus, _, _) = start_caliptra(StartCaliptraArgs::default()).unwrap();
+        let soc_ifc = unsafe {
+            caliptra_registers::soc_ifc::RegisterBlock::new_with_mmio(
+                0x3003_0000 as *mut u32,
+                BusMmio::new(soc_bus),
+            )
+        };
+        let core_ifc = unsafe {
+            caliptra_registers::soc_ifc::RegisterBlock::new_with_mmio(
+                0x3003_0000 as *mut u32,
+                BusMmio::new(cpu.bus.soc_to_caliptra_bus(MailboxRequester::Caliptra)),
+            )
+        };
+
+        complete_stash_measurements(&mut cpu);
+        assert!(!soc_ifc.stash_bank_status().read().end_stash());
+
+        core_ifc
+            .cptra_flow_status()
+            .write(|w| w.ready_for_mb_processing(true));
+        complete_stash_measurements(&mut cpu);
+        assert!(soc_ifc.stash_bank_status().read().end_stash());
+        assert_eq!(soc_ifc.stash_bank_status().read().slot_locked(), 0);
+    }
 }

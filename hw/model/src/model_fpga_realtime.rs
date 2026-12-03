@@ -451,6 +451,28 @@ impl ModelFpgaRealtime {
 impl McuHwModel for ModelFpgaRealtime {
     fn step(&mut self) {
         self.base.step();
+        // The custom boot path bypasses Core's boot-time end-of-stash helper.
+        // FPGA MCU tests publish no early SoC measurements. Wait for live Core
+        // registers without delaying ROM-only tests.
+        #[cfg(hw_rev = "latest")]
+        if self.base.mmio.caliptra_mmio().is_some()
+            && self
+                .base
+                .soc_ifc()
+                .cptra_flow_status()
+                .read()
+                .ready_for_mb_processing()
+            && !self.base.soc_ifc().stash_bank_status().read().end_stash()
+        {
+            self.base.assert_end_of_stash();
+            let status = self.base.soc_ifc().stash_bank_status().read();
+            assert!(
+                status.end_stash(),
+                "FPGA END_STASH notification did not latch: {:#010x}",
+                u32::from(status)
+            );
+            println!("[fpga-boot] END_STASH latched");
+        }
         self.handle_i3c();
         self.sync_spdm_responder_readiness();
         update_ticks(self.cycle_count() / 100); // notify tests about current time, but reduce effective speed

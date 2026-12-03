@@ -712,6 +712,8 @@ impl McuHwModel for ModelEmulated {
                 }
                 self.caliptra_cpu
                     .step(self.caliptra_trace_fn.as_deref_mut());
+                #[cfg(hw_rev = "latest")]
+                caliptra_mcu_emulator_caliptra::complete_stash_measurements(&mut self.caliptra_cpu);
             }
             if let Some(bmc) = &mut self.bmc {
                 bmc.step();
