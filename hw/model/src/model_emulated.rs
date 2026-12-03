@@ -452,6 +452,7 @@ impl McuHwModel for ModelEmulated {
         let usb_host_controller = usb_periph.host_controller();
         #[cfg(hw_rev = "latest")]
         let usb_combo = caliptra_mcu_emulator_periph::UsbCombo::new_with_irq(
+            &clock,
             pic.register_irq(McuRootBus::USB_IRQ),
             usb_host_controller.clone(),
         );

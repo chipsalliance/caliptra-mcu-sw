@@ -752,6 +752,8 @@ impl MciPeripheral for Mci {
             // Schedule the reset status assertion
             println!("MCI: MCU reset requested");
             self.reset_requested = true;
+            // poll() carries out the reset.
+            self.timer.schedule_poll_in(1);
         }
     }
 
@@ -1325,6 +1327,10 @@ impl MciPeripheral for Mci {
         };
         let cmd = (mask == 0xFFFF_FFFF) && self.fips_zeroization;
         self.fips_zeroization_cmd.set(cmd);
+        if cmd {
+            // The OTP controller zeroizes in its poll().
+            self.timer.schedule_poll_in(1);
+        }
     }
 
     fn read_mci_reg_hw_rev_id(

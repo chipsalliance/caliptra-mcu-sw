@@ -361,12 +361,13 @@ fn test_lpcip_usb_common_rom_reenumerates_after_interrupted_image() -> Result<()
         transport.step(100)?;
         ensure!(Instant::now() < deadline, "disconnect was not observed");
     }
+    // The ROM disables the watchdog after it prints the message.
+    transport.step(1000)?;
     assert_eq!(
         transport.mci_read(0xb0)? & 1,
         0,
         "MCU watchdog disabled in status-only mode"
     );
-    transport.step(1000)?;
     transport.model.lpcip_usb_host_controller.set_vbus(true);
     let reconnect_deadline = Instant::now() + Duration::from_secs(5);
     while !transport.model.lpcip_usb_host_controller.connected() {
