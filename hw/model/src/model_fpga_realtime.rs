@@ -13,6 +13,7 @@ use caliptra_hw_model::{
     CaliptraHwVersion, DeviceLifecycle, HwModel, InitParams as CaliptraInitParams,
     ModelFpgaSubsystem, Output, SecurityState, SubsystemInitParams, XI3CWrapper,
 };
+use caliptra_image_types::FwVerificationPqcKeyType;
 use caliptra_mcu_emulator_registers_generated::network_mbox::NetworkMboxPeripheral;
 use caliptra_mcu_romtime::LifecycleControllerState;
 use caliptra_mcu_romtime::McuBootMilestones;
@@ -47,6 +48,33 @@ const DEFAULT_PRIVATE_READ_LEN: u16 = 256;
 /// Maximum number of step() calls to retry a client-requested private
 /// read before giving up (target may not have data queued yet).
 const CLIENT_READ_MAX_RETRIES: u32 = 5000;
+
+/// Explicit vendor key parameters override `otp_memory`, as on the emulator.
+fn apply_vendor_key_overrides(
+    otp: &mut [u8],
+    vendor_pk_hash: Option<[u8; 48]>,
+    vendor_pqc_type: Option<FwVerificationPqcKeyType>,
+) {
+    use caliptra_mcu_registers_generated::fuses;
+    if let Some(hash) = vendor_pk_hash {
+        let offset = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_offset;
+        for (dst, src) in otp[offset..offset + 48]
+            .chunks_exact_mut(4)
+            .zip(hash.chunks_exact(4))
+        {
+            dst.copy_from_slice(&[src[3], src[2], src[1], src[0]]);
+        }
+    }
+    if let Some(pqc_type) = vendor_pqc_type {
+        // Two-bit one-hot linear value, duplicated three times.
+        let value: u8 = match pqc_type {
+            FwVerificationPqcKeyType::MLDSA => 0x07,
+            FwVerificationPqcKeyType::LMS => 0x3f,
+        };
+        let offset = fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0.byte_offset;
+        otp[offset..offset + 4].copy_from_slice(&[value, 0, 0, 0]);
+    }
+}
 
 struct CaliptraMmio {
     ptr: *mut u32,
@@ -423,6 +451,28 @@ impl ModelFpgaRealtime {
 impl McuHwModel for ModelFpgaRealtime {
     fn step(&mut self) {
         self.base.step();
+        // The custom boot path bypasses Core's boot-time end-of-stash helper.
+        // FPGA MCU tests publish no early SoC measurements. Wait for live Core
+        // registers without delaying ROM-only tests.
+        #[cfg(hw_rev = "latest")]
+        if self.base.mmio.caliptra_mmio().is_some()
+            && self
+                .base
+                .soc_ifc()
+                .cptra_flow_status()
+                .read()
+                .ready_for_mb_processing()
+            && !self.base.soc_ifc().stash_bank_status().read().end_stash()
+        {
+            self.base.assert_end_of_stash();
+            let status = self.base.soc_ifc().stash_bank_status().read();
+            assert!(
+                status.end_stash(),
+                "FPGA END_STASH notification did not latch: {:#010x}",
+                u32::from(status)
+            );
+            println!("[fpga-boot] END_STASH latched");
+        }
         self.handle_i3c();
         self.sync_spdm_responder_readiness();
         update_ticks(self.cycle_count() / 100); // notify tests about current time, but reduce effective speed
@@ -517,6 +567,15 @@ impl McuHwModel for ModelFpgaRealtime {
         println!("Starting base model");
         let mut base = ModelFpgaSubsystem::new_unbooted(cptra_init)
             .map_err(|e| anyhow::anyhow!("Failed to initialized base model: {e}"))?;
+        for (reg, value) in base
+            .wrapper
+            .regs()
+            .mci_generic_input_wires
+            .iter()
+            .zip(params.initial_mcu_generic_input_wires)
+        {
+            reg.set(value);
+        }
 
         // Overlay test-provided OTP fuse contents (e.g. DOT/recovery fuses) on
         // top of the standard fuses the base model already provisioned. The
@@ -552,6 +611,11 @@ impl McuHwModel for ModelFpgaRealtime {
             for (dst, src) in otp_data.iter_mut().zip(otp_memory.iter()) {
                 *dst |= *src;
             }
+            apply_vendor_key_overrides(
+                &mut otp_data,
+                params.vendor_pk_hash,
+                params.vendor_pqc_type,
+            );
             base.otp_slice().copy_from_slice(&otp_data);
             base.set_subsystem_reset(false);
         }
@@ -665,20 +729,15 @@ impl McuHwModel for ModelFpgaRealtime {
     where
         Self: Sized,
     {
-        // Notify MCU ROM it can start loading the fuse registers and boot to runtime
-        let gpio1 = 0xc000_0000;
-        // Notify MCU ROM whether or not we are going to flash boot
-        let gpio1 = if self.flash_boot {
-            gpio1 | (1 << 29)
-        } else {
-            gpio1
-        };
-        let mci_generic_input_wires = &[0, gpio1];
+        // Signal boot and select flash or recovery without clearing the input straps.
+        let wires = &self.base.wrapper.regs().mci_generic_input_wires;
+        let gpio1 = (wires[1].get() | 0xc000_0000) & !(1 << 29);
+        let gpio1 = gpio1 | (u32::from(self.flash_boot) << 29);
         println!(
             "Setting: MCI generic input wires: {:08x?}",
-            mci_generic_input_wires
+            [wires[0].get(), gpio1]
         );
-        self.set_mcu_generic_input_wires(mci_generic_input_wires);
+        wires[1].set(gpio1);
 
         let skip_recovery = self.caliptra_firmware.is_none() && !self.flash_boot;
 

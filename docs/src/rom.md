@@ -144,9 +144,15 @@ sequenceDiagram
 With `CALIPTRA_HW_REV=latest`, enable the common ROM's `usb-recovery` feature,
 select `RomParameters::recovery_interface = RecoveryInterface::Usb`, and provide
 `RomParameters::usb` with the platform's generated Device 0 CSR/SRAM mappings,
-approved USB identity and VBUS power budget. The platform must release USB3320
-reset and supply its clocks. There are no production identity or power defaults.
-Hub topology and Device 1 remain platform responsibilities.
+approved USB identity and VBUS power budget. The platform must release its PHY
+reset and supply the required clocks. There are no production identity or power
+defaults. Hub topology and Device 1 remain platform responsibilities.
+
+The subsystem USB controller does not mandate a particular PHY. Integrators
+choose the PHY, supported controller interface and board-level configuration.
+The supplied reference driver uses ULPI and checks the reference PHY identity;
+a different PHY or interface requires corresponding initialization and driver
+support. Reference platform configurations are not subsystem requirements.
 
 On 2.2, cold and warm boot explicitly select the hardware recovery interface
 before Caliptra boot-go and verify readback, preserving other capability bits.
@@ -411,7 +417,10 @@ The verification process:
 
 ### Vendor PK Hash Volatile Lock
 
-The MCU ROM supports locking the selected vendor public key hash slot (and all higher order slots) to prevent post-ROM manipulation. On 2.1, this uses the legacy one-indexed `VENDOR_PK_HASH_VOLATILE_LOCK` value. On 2.2, ROM writes a production-slot bitmask to that register and also sets `MANUF_PK_HASH_VOLATILE_LOCK` when slot 0 is selected.
+The MCU ROM supports locking the selected vendor public key hash slot (and all higher order slots) to prevent post-ROM manipulation. The lock registers differ by hardware revision:
+
+*   **Caliptra 2.2**: `MANUF_PK_HASH_VOLATILE_LOCK` bit 0 locks slot 0, and `VENDOR_PK_HASH_VOLATILE_LOCK` bit i locks slot i + 1. Both registers are sticky write-one-to-set: once set, a lock bit stays set until the next subsystem reset.
+*   **Caliptra 2.1**: `VENDOR_PK_HASH_VOLATILE_LOCK` holds the 1-based index of the first locked slot. The ROM writes the selected slot index plus one.
 
 On 2.2, a locked slot rejects DAI writes to both its hash and its PQC key type with `AccessError`, without modifying OTP. These locks do not restrict reads or writes outside the locked slot ranges.
 

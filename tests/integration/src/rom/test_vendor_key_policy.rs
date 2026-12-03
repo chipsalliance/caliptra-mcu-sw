@@ -9,8 +9,8 @@ mod test {
     use caliptra_mcu_registers_generated::fuses;
     use caliptra_mcu_romtime::{
         pqc_key_type_entry, vendor_ecc_revocation_entry, vendor_lms_revocation_entry,
-        vendor_mldsa_revocation_entry, write_fuse_value, write_single_fuse_value, FuseLayout,
-        McuBootMilestones, PqcKeyType,
+        vendor_mldsa_revocation_entry, vendor_pk_hash_entry, write_fuse_value,
+        write_single_fuse_value, FuseLayout, PqcKeyType,
     };
 
     use crate::test::{start_runtime_hw_model, TestParams};
@@ -83,61 +83,20 @@ mod test {
         otp
     }
 
-    fn setup_hw_model(valid_mask: u16, slot_configs: &[(usize, SlotConfig)]) -> DefaultHwModel {
-        let otp_memory = build_otp_memory(valid_mask, slot_configs);
-
-        start_runtime_hw_model(TestParams {
-            otp_memory: Some(otp_memory),
+    fn vendor_key_test_params(
+        valid_mask: u16,
+        slot_configs: &[(usize, SlotConfig)],
+    ) -> TestParams<'static> {
+        TestParams {
+            otp_memory: Some(build_otp_memory(valid_mask, slot_configs)),
             rom_only: true,
             vendor_pqc_type: None,
             ..Default::default()
-        })
+        }
     }
 
-    fn wait_for_vendor_pk_lock(hw: &mut DefaultHwModel, expect_locked: bool) -> Result<()> {
-        let expected_lock = if expect_locked {
-            if cfg!(hw_rev = "latest") {
-                0x7fff
-            } else {
-                1
-            }
-        } else {
-            0
-        };
-        let deadline = hw.cycle_count() + 100_000_000;
-        hw.step_until(|hw| {
-            let lock = hw
-                .mcu_manager()
-                .with_otp(|otp| otp.vendor_pk_hash_volatile_lock().read());
-            // A zero lock is conclusive only after ROM's lock-or-skip decision.
-            lock != 0
-                || hw
-                    .mci_boot_milestones()
-                    .contains(McuBootMilestones::COLD_BOOT_FLOW_COMPLETE)
-                || hw.mci_fw_fatal_error().is_some()
-                || hw.cycle_count() >= deadline
-        });
-
-        let milestones = hw.mci_boot_milestones();
-        let fatal_error = hw.mci_fw_fatal_error();
-        let lock = hw
-            .mcu_manager()
-            .with_otp(|otp| otp.vendor_pk_hash_volatile_lock().read());
-        ensure!(
-            (lock != 0 || milestones.contains(McuBootMilestones::COLD_BOOT_FLOW_COMPLETE))
-                && fatal_error.is_none()
-                && lock == expected_lock,
-            "Vendor PK lock decision failed or timed out: expected lock={expected_lock:#x}, \
-             lock={lock:#x}, boot milestones={:#x}, fatal error={fatal_error:?}",
-            u16::from(milestones),
-        );
-        #[cfg(hw_rev = "latest")]
-        assert_eq!(
-            hw.mcu_manager()
-                .with_otp(|otp| otp.manuf_pk_hash_volatile_lock().read()),
-            u32::from(expect_locked),
-        );
-        Ok(())
+    fn setup_hw_model(valid_mask: u16, slot_configs: &[(usize, SlotConfig)]) -> DefaultHwModel {
+        start_runtime_hw_model(vendor_key_test_params(valid_mask, slot_configs))
     }
 
     #[cfg(hw_rev = "latest")]
@@ -323,6 +282,51 @@ mod test {
         Ok(())
     }
 
+    /// Returns (MANUF_PK_HASH_VOLATILE_LOCK, VENDOR_PK_HASH_VOLATILE_LOCK).
+    fn vendor_pk_locks(hw: &mut DefaultHwModel) -> (u32, u32) {
+        #[cfg(hw_capability = "vendor-pk-hash-lock-masks")]
+        let manuf = hw
+            .mcu_manager()
+            .with_otp(|otp| otp.manuf_pk_hash_volatile_lock().read());
+        #[cfg(not(hw_capability = "vendor-pk-hash-lock-masks"))]
+        let manuf = 0;
+        let prod = hw
+            .mcu_manager()
+            .with_otp(|otp| otp.vendor_pk_hash_volatile_lock().read());
+        (manuf, prod)
+    }
+
+    /// Waits for ROM to select `slot` and lock the vendor PK hashes, then
+    /// returns the lock registers.
+    fn wait_for_vendor_pk_lock(hw: &mut DefaultHwModel, slot: usize) -> (u32, u32) {
+        // ROM locks after Caliptra runtime is ready. Poll the registers: on
+        // FPGA, ROM-only boot can step past the log messages before returning.
+        let start = hw.cycle_count();
+        hw.step_until(|hw| {
+            vendor_pk_locks(hw).1 != 0
+                || hw.mci_fw_fatal_error().is_some()
+                || hw.cycle_count() - start > 800_000_000
+        });
+        assert_eq!(hw.mci_fw_fatal_error(), None);
+        let output = hw.output().peek();
+        assert!(output.contains(&format!("[mcu-fuse-write] Selected vendor PK slot {slot}")));
+        assert!(output.contains(&format!(
+            "[mcu-fuse-write] Locking vendor PK hash slots from index {slot}"
+        )));
+        let locks = vendor_pk_locks(hw);
+
+        // The 2.2 lock bits are sticky until reset.
+        #[cfg(hw_capability = "vendor-pk-hash-lock-masks")]
+        {
+            hw.mcu_manager().with_otp(|otp| {
+                otp.manuf_pk_hash_volatile_lock().write(|_| 0);
+                otp.vendor_pk_hash_volatile_lock().write(|_| 0);
+            });
+            assert_eq!(vendor_pk_locks(hw), locks);
+        }
+        locks
+    }
+
     #[test]
     fn test_vendor_pk_lock_applied() -> Result<()> {
         let mut hw = setup_hw_model(
@@ -335,15 +339,64 @@ mod test {
                 },
             )],
         );
-        wait_for_vendor_pk_lock(&mut hw, true)?;
+        let locks = wait_for_vendor_pk_lock(&mut hw, 0);
+        // Slot 0 and all production slots are locked.
+        #[cfg(hw_capability = "vendor-pk-hash-lock-masks")]
+        assert_eq!(locks, (1, 0x7fff));
+        #[cfg(not(hw_capability = "vendor-pk-hash-lock-masks"))]
+        assert_eq!(locks, (0, 1));
         #[cfg(hw_rev = "latest")]
         check_vendor_pk_write_access(&mut hw, true)?;
         Ok(())
     }
 
+    // FPGA boot waits for recovery even on ROM-only tests, so the selected
+    // production slot must match the firmware image Caliptra authenticates.
+    fn provision_firmware_vendor_key(params: &mut TestParams, slot: usize) {
+        let hash: [u8; 48] = match caliptra_mcu_builder::FirmwareBinaries::from_env() {
+            Ok(binaries) => binaries.vendor_pk_hash().unwrap(),
+            Err(_) => crate::test::build_test_binaries(params)
+                .vendor_pk_hash_u8
+                .try_into()
+                .unwrap(),
+        };
+        let otp = params.otp_memory.as_mut().unwrap();
+        let offset = vendor_pk_hash_entry(slot).unwrap().byte_offset;
+        for (dst, src) in otp[offset..offset + hash.len()]
+            .chunks_exact_mut(4)
+            .zip(hash.chunks_exact(4))
+        {
+            dst.copy_from_slice(&[src[3], src[2], src[1], src[0]]);
+        }
+    }
+
+    #[test]
+    fn test_vendor_pk_lock_applied_production_slot() -> Result<()> {
+        // Mark slot 0 invalid and put the image's vendor key hash in slot 1.
+        let mut params = vendor_key_test_params(
+            0x0001,
+            &[(
+                1,
+                SlotConfig {
+                    pqc_type: Some(PqcKeyType::LMS),
+                    ..SlotConfig::default()
+                },
+            )],
+        );
+        provision_firmware_vendor_key(&mut params, 1);
+        let mut hw = start_runtime_hw_model(params);
+        let locks = wait_for_vendor_pk_lock(&mut hw, 1);
+        // Slot 1 and all higher slots are locked; slot 0 is not.
+        #[cfg(hw_capability = "vendor-pk-hash-lock-masks")]
+        assert_eq!(locks, (0, 0x7fff));
+        #[cfg(not(hw_capability = "vendor-pk-hash-lock-masks"))]
+        assert_eq!(locks, (0, 2));
+        Ok(())
+    }
+
     #[test]
     fn test_vendor_pk_lock_not_applied() -> Result<()> {
-        let mut hw = setup_hw_model(
+        let mut params = vendor_key_test_params(
             0x0000,
             &[(
                 0,
@@ -353,11 +406,24 @@ mod test {
                 },
             )],
         );
+        // FPGA boot can finish the ROM lock decision before returning the model.
+        params.initial_mcu_generic_input_wires = [0, 0x1];
+        let mut hw = start_runtime_hw_model(params);
 
-        // Set input wire bit to not lock the pk hashes
-        hw.set_mcu_generic_input_wires(&[0, 0x1]);
-
-        wait_for_vendor_pk_lock(&mut hw, false)?;
+        // Wait for ROM to take the skip-lock path.
+        const SKIPPED: &str = "[mcu-fuse-write] PK Hash provisioning mode detected";
+        if !hw.output().peek().contains(SKIPPED) {
+            hw.output().set_search_term(SKIPPED);
+            let start = hw.cycle_count();
+            hw.step_until(|hw| {
+                hw.output().search_matched()
+                    || hw.mci_fw_fatal_error().is_some()
+                    || hw.cycle_count() - start > 800_000_000
+            });
+        }
+        assert_eq!(hw.mci_fw_fatal_error(), None);
+        assert!(hw.output().peek().contains(SKIPPED));
+        assert_eq!(vendor_pk_locks(&mut hw), (0, 0));
         #[cfg(hw_rev = "latest")]
         check_vendor_pk_write_access(&mut hw, false)?;
         Ok(())
@@ -365,17 +431,31 @@ mod test {
 
     #[test]
     fn test_key_rotation_strap() -> Result<()> {
-        let mut hw = setup_hw_model(
+        let mut params = vendor_key_test_params(
             0x0002,
-            &[(0, SlotConfig::default()), (2, SlotConfig::default())],
+            &[
+                (0, SlotConfig::default()),
+                (
+                    2,
+                    SlotConfig {
+                        pqc_type: Some(PqcKeyType::LMS),
+                        ..SlotConfig::default()
+                    },
+                ),
+            ],
         );
-        // Set input wire bit to jump 1 PK hash slot
-        hw.set_mcu_generic_input_wires(&[0, 0x2]);
+        provision_firmware_vendor_key(&mut params, 2);
+        // Set input wire bit to jump 1 PK hash slot.
+        params.initial_mcu_generic_input_wires = [0, 0x2];
+        let mut hw = start_runtime_hw_model(params);
 
-        // Slot 0 is the first functional slot which we skip
-        // Slot 1 is marked invalid
-        // Slot 2 should be selected
-        hw.step_until_output_contains("[mcu-fuse-write] Selected vendor PK slot 2")?;
+        // Skip the first functional slot (0) and the invalid slot (1).
+        // ROM must select and lock from slot 2, leaving slots 0 and 1 unlocked.
+        let locks = wait_for_vendor_pk_lock(&mut hw, 2);
+        #[cfg(hw_capability = "vendor-pk-hash-lock-masks")]
+        assert_eq!(locks, (0, 0x7ffe));
+        #[cfg(not(hw_capability = "vendor-pk-hash-lock-masks"))]
+        assert_eq!(locks, (0, 3));
         Ok(())
     }
 }

@@ -1578,6 +1578,9 @@ impl Emulator {
         }
 
         if self.cptra_boot_go.get() {
+            #[cfg(hw_rev = "latest")]
+            caliptra_mcu_emulator_caliptra::complete_stash_measurements(&mut self.caliptra_cpu);
+
             let caliptra_action = if self.trace_file.is_some() {
                 let caliptra_trace_fn: &mut dyn FnMut(u32, caliptra_emu_cpu::RvInstr) =
                     &mut |pc, instr| match instr {

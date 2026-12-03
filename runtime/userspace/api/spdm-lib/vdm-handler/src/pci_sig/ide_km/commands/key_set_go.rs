@@ -1,6 +1,6 @@
 // Licensed under the Apache-2.0 license
 
-use caliptra_mcu_spdm_codec::errors::SPDM_INVALID_REQUEST;
+use crate::pci_sig::VDM_INVALID_REQUEST;
 use caliptra_mcu_spdm_codec::{KeySetGoStop, WireReader, WireWriter};
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
@@ -20,7 +20,7 @@ where
 {
     let key_set_go = *reader
         .read::<KeySetGoStop>()
-        .map_err(|_| SPDM_INVALID_REQUEST)?;
+        .map_err(|_| VDM_INVALID_REQUEST)?;
     driver
         .key_set_go(
             key_set_go.stream_id,

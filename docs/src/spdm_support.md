@@ -65,9 +65,12 @@ Other `CAPABILITIES` fields:
 
 ## Algorithms
 
-The responder supports exactly one algorithm per family. In `ALGORITHMS`
-it selects that algorithm if the requester offers it, and selects nothing
-otherwise.
+The responder supports fixed algorithms for each family in the table below and
+selects the matching algorithm from the requester's offer in `ALGORITHMS` (or
+nothing if there is no match). When the requester offers both ML-DSA-87 and
+ECDSA NIST P-384 in SPDM 1.4, the responder prefers ML-DSA-87 unless only
+ECDSA has a provisioned certificate slot. Certificate reads and signing require
+a provisioned chain for the negotiated signing algorithm in the requested slot.
 
 | Family                          | Algorithm            | Condition                                                         |
 | ------------------------------- | -------------------- | ----------------------------------------------------------------- |

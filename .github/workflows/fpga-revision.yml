@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         hw-revision: ["${{ inputs.hw-revision }}"]
-        shard: [0, 1, 2, 3, 4]
+        shard: [0, 1, 2]
 
     env:
       CALIPTRA_HW_REV: ${{ matrix.hw-revision }}
@@ -129,7 +129,7 @@ jobs:
           path: /tmp/openssl.tar
           key: openssl-${{ env.CACHE_BUSTER }}
 
-      - name: Build FPGA test firmware (Shard ${{ matrix.shard }}/5)
+      - name: Build FPGA test firmware (Shard ${{ matrix.shard }}/3)
         run: |
           CALIPTRA_HW_REV=latest cargo xtask switch-version "${{ matrix.hw-revision }}"
           export OPENSSL_NO_VENDOR=true
@@ -145,7 +145,7 @@ jobs:
             --mcu_cfg mcu,0x0,0xB00C0000,2,2,2,test-fpga-flash-ctrl \
             --separate-runtimes \
             --shard-index ${{ matrix.shard }} \
-            --total-shards 5
+            --total-shards 3
           sccache --show-stats
 
       - name: Upload partial FPGA firmware bundle

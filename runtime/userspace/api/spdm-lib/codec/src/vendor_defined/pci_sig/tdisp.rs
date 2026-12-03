@@ -4,7 +4,7 @@
 
 use caliptra_mcu_spdm_traits::McuResult;
 
-use crate::errors::{SPDM_INVALID_REQUEST, SPDM_UNSPECIFIED};
+use crate::errors::{BUFFER_TOO_SMALL, WIRE};
 
 /// TDISP version 1.0 wire value.
 pub const TDISP_VERSION_1_0: u8 = 0x10;
@@ -249,7 +249,7 @@ impl TdispMessageHeader {
     }
 
     pub fn decode(input: &[u8]) -> McuResult<(Self, &[u8])> {
-        let hdr = input.get(..TDISP_HEADER_LEN).ok_or(SPDM_INVALID_REQUEST)?;
+        let hdr = input.get(..TDISP_HEADER_LEN).ok_or(WIRE)?;
         Ok((
             Self {
                 version: hdr[0],
@@ -265,7 +265,7 @@ impl TdispMessageHeader {
     }
 
     pub fn encode(self, out: &mut [u8]) -> McuResult<()> {
-        let out = out.get_mut(..TDISP_HEADER_LEN).ok_or(SPDM_UNSPECIFIED)?;
+        let out = out.get_mut(..TDISP_HEADER_LEN).ok_or(BUFFER_TOO_SMALL)?;
         out[0] = self.version;
         out[1] = self.message_type;
         out[2..4].copy_from_slice(&self.reserved.to_le_bytes());
@@ -285,7 +285,7 @@ pub struct TdispReqCapabilities {
 impl TdispReqCapabilities {
     pub fn decode(input: &[u8]) -> McuResult<Self> {
         if input.len() != TDISP_CAPS_REQ_LEN {
-            return Err(SPDM_INVALID_REQUEST);
+            return Err(WIRE);
         }
         Ok(Self {
             tsm_caps: read_u32(input),
@@ -331,7 +331,7 @@ impl TdispRespCapabilities {
     }
 
     pub fn encode(self, out: &mut [u8]) -> McuResult<()> {
-        let out = out.get_mut(..TDISP_CAPS_RSP_LEN).ok_or(SPDM_UNSPECIFIED)?;
+        let out = out.get_mut(..TDISP_CAPS_RSP_LEN).ok_or(BUFFER_TOO_SMALL)?;
         out[0..4].copy_from_slice(&self.dsm_capabilities.to_le_bytes());
         out[4..20].copy_from_slice(&self.req_msgs_supported);
         out[20..22].copy_from_slice(&self.lock_interface_flags_supported.to_le_bytes());
@@ -365,7 +365,7 @@ pub struct TdispLockInterfaceParam {
 impl TdispLockInterfaceParam {
     pub fn decode(input: &[u8]) -> McuResult<Self> {
         if input.len() != LOCK_INTERFACE_PARAM_LEN {
-            return Err(SPDM_INVALID_REQUEST);
+            return Err(WIRE);
         }
         let mut mmio_reporting_offset = [0u8; 8];
         let mut bind_p2p_addr_mask = [0u8; 8];
@@ -391,7 +391,7 @@ pub struct DeviceInterfaceReportReq {
 impl DeviceInterfaceReportReq {
     pub fn decode(input: &[u8]) -> McuResult<Self> {
         if input.len() != DEVICE_INTERFACE_REPORT_REQ_LEN {
-            return Err(SPDM_INVALID_REQUEST);
+            return Err(WIRE);
         }
         Ok(Self {
             offset: read_u16(&input[0..2]),

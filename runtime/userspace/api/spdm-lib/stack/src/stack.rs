@@ -26,8 +26,8 @@ use zerocopy::FromBytes;
 use crate::build::{alloc_padded, build_error_response, encode_error_response};
 use crate::error::{
     SpdmError, SpdmResult, CALIPTRA_EXTENDED_ERROR_SIZE, SPDM_DECRYPT_ERROR, SPDM_INVALID_REQUEST,
-    SPDM_SESSION_REQUIRED, SPDM_UNEXPECTED_REQUEST, SPDM_UNSPECIFIED, SPDM_UNSUPPORTED_REQUEST,
-    SPDM_VERSION_MISMATCH,
+    SPDM_REQUEST_RESYNCH, SPDM_SESSION_REQUIRED, SPDM_UNEXPECTED_REQUEST, SPDM_UNSPECIFIED,
+    SPDM_UNSUPPORTED_REQUEST, SPDM_VERSION_MISMATCH,
 };
 use crate::key_schedule::SessionKeyType;
 use crate::session::{SessionInfo, SessionManager, SessionState};
@@ -159,10 +159,10 @@ impl<S, L> ConnectionState<S, L> {
     /// * `ct_exponent = 20` (≈ 1 s — `2^20` µs).
     /// * `cap_flags = CERT | CHAL | MEAS_SIG | ALIAS_CERT | KEY_EX |
     ///   ENCRYPT | MAC | CHUNK`, plus SET_CERTIFICATE capabilities when
-    ///   that test feature is enabled. `HANDSHAKE_IN_THE_CLEAR` is
+    ///   the `set-certificate` feature is enabled. `HANDSHAKE_IN_THE_CLEAR` is
     ///   intentionally omitted — FINISH is encrypted with handshake keys.
     /// * `measurement_spec = DMTF`, `meas_hash_algo = SHA_384`,
-    ///   `base_asym_sel = ECDSA_ECC_NIST_P384`,
+    ///   `base_asym_sel = ECDSA_ECC_NIST_P384`, `pqc_asym_sel = ML_DSA_87`,
     ///   `base_hash_sel = SHA_384`.
     /// * `dhe = SECP_384_R1`, `aead = AES_256_GCM`,
     ///   `key_schedule = SPDM`, `other_param_support = OPAQUE_DATA_FMT1`.
@@ -619,6 +619,14 @@ async fn dispatch<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_SESSIONS: usi
         && state.large_msg_ctx.response_in_progress()
     {
         state.large_msg_ctx.reset();
+    }
+    // A failed signing-algorithm negotiation must not fall back to ECC
+    // in post-negotiation handlers.
+    if (state.phase as u8) >= (Phase::AfterAlgorithms as u8)
+        && state.negotiated_base_asym_sel.is_empty()
+        && state.negotiated_pqc_asym_sel.is_empty()
+    {
+        return Err(SPDM_REQUEST_RESYNCH);
     }
     match code {
         ReqRespCode::GET_VERSION => unreachable!(),
