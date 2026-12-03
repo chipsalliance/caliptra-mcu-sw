@@ -5472,7 +5472,6 @@ dependencies = [
  "der 0.7.10",
  "embassy-executor",
  "embassy-sync",
- "sha2",
  "spki 0.7.3",
  "zerocopy",
 ]
