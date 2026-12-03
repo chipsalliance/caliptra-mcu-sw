@@ -1352,6 +1352,7 @@ dependencies = [
  "caliptra-emu-periph",
  "caliptra-hw-model-types",
  "caliptra-mcu-emulator-consts",
+ "caliptra-mcu-hw-revision",
  "caliptra-registers",
  "clap 4.5.51",
  "elf",
