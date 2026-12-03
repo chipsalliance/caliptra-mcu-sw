@@ -32,6 +32,50 @@ use caliptra_mcu_romtime::{
 /// Attached via the `test-rom-hooks` cargo feature.
 struct LoggingRomHooks;
 
+#[cfg(all(hw_rev = "latest", feature = "htg940"))]
+struct HtgRomHooks;
+
+#[cfg(all(hw_rev = "latest", feature = "htg940"))]
+impl RomHooks for HtgRomHooks {
+    fn post_caliptra_boot(&self) {
+        complete_htg_stash_handoff();
+    }
+}
+
+#[cfg(all(hw_rev = "latest", feature = "htg940"))]
+fn complete_htg_stash_handoff() {
+    use caliptra_mcu_registers_generated::soc::{bits, regs::Soc};
+    use tock_registers::interfaces::{Readable, Writeable};
+
+    // This standalone development platform has no early measurement producer.
+    // The post-Caliptra-boot hook runs after Core reset release and mailbox readiness.
+    // Safety: the linker-provided map identifies the live Core SoC register block.
+    let soc = unsafe { &*(MCU_MEMORY_MAP.soc_offset as *const Soc) };
+    let status = soc.stash_bank_status.extract();
+    if status.read(bits::StashBankStatus::SlotLocked) != 0
+        || (status.is_set(bits::StashBankStatus::CptraLock)
+            && !status.is_set(bits::StashBankStatus::EndStash))
+    {
+        caliptra_mcu_romtime::println!(
+            "[htg940] Unexpected stash ownership/status: 0x{:08x}",
+            status.get()
+        );
+        caliptra_mcu_rom_common::fatal_error(caliptra_mcu_error::McuError::new_vendor(0x4854_0001));
+    }
+    if !status.is_set(bits::StashBankStatus::EndStash) {
+        soc.stash_end_stash
+            .write(bits::StashEndStash::EndStash::SET);
+    }
+    if !soc
+        .stash_bank_status
+        .is_set(bits::StashBankStatus::EndStash)
+    {
+        caliptra_mcu_romtime::println!("[htg940] END_STASH readback failed");
+        caliptra_mcu_rom_common::fatal_error(caliptra_mcu_error::McuError::new_vendor(0x4854_0001));
+    }
+    caliptra_mcu_romtime::println!("[htg940] Empty boot-time stash finalized");
+}
+
 /// Offset of `mci_reg_fw_extended_error_info[0]` within the MCI register
 /// block. This register is a writable 32-bit scratch word not touched by
 /// the common ROM on a successful boot, so it is safe to repurpose for
@@ -110,6 +154,8 @@ impl RomHooks for LoggingRomHooks {
     fn post_caliptra_boot(&self) {
         caliptra_mcu_romtime::println!("[mcu-rom-hook] post_caliptra_boot");
         record_hook_bit(9);
+        #[cfg(all(hw_rev = "latest", feature = "htg940"))]
+        complete_htg_stash_handoff();
     }
     fn pre_populate_fuses_to_caliptra(&self) {
         caliptra_mcu_romtime::println!("[mcu-rom-hook] pre_populate_fuses_to_caliptra");
@@ -512,7 +558,14 @@ pub extern "C" fn rom_entry() -> ! {
         hooks: if cfg!(feature = "test-rom-hooks") {
             Some(&hooks)
         } else {
-            None
+            #[cfg(all(hw_rev = "latest", feature = "htg940"))]
+            {
+                Some(&HtgRomHooks)
+            }
+            #[cfg(not(all(hw_rev = "latest", feature = "htg940")))]
+            {
+                None
+            }
         },
 
         #[cfg(feature = "ocp-lock")]
