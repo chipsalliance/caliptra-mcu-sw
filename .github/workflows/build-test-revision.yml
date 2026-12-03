@@ -199,7 +199,7 @@ jobs:
       fail-fast: false
       matrix:
         hw-revision: ["${{ inputs.hw-revision }}"]
-        shard: [0, 1, 2, 3, 4]
+        shard: [0, 1, 2]
 
     env:
       CALIPTRA_HW_REV: ${{ matrix.hw-revision }}
@@ -227,7 +227,7 @@ jobs:
       - name: Make xtask executable
         run: chmod +x /tmp/xtask
 
-      - name: Build ROM and runtime binaries (Shard ${{ matrix.shard }}/5)
+      - name: Build ROM and runtime binaries (Shard ${{ matrix.shard }}/3)
         run: |
           CALIPTRA_HW_REV=latest cargo xtask switch-version "${{ matrix.hw-revision }}"
           /tmp/xtask all-build --platform emulator \
@@ -237,16 +237,16 @@ jobs:
             --network-rom-features "network-boot,test-network-boot-ipv6,test-network-boot-timeouts,test-network-boot-ipv6-dhcp-timeout,test-network-boot-ipv6-tftp-timeouts,test-network-mbox-comm,test-network-rom-dhcp-discover,test-network-rom-lwip-dhcp,test-network-rom-lwip-dhcp6,test-network-rom-lwip-tftp,test-network-rom-lwip-tftpv6" \
             --separate-runtimes \
             --shard-index ${{ matrix.shard }} \
-            --total-shards 5
+            --total-shards 3
 
-      - name: Build release ROM and runtime binaries (Shard ${{ matrix.shard }}/5)
+      - name: Build release ROM and runtime binaries (Shard ${{ matrix.shard }}/3)
         run: |
           /tmp/xtask all-build \
             --output target/all-fw-release-shard-${{ matrix.shard }}.zip \
             --platform emulator --separate-runtimes \
             --profile release \
             --shard-index ${{ matrix.shard }} \
-            --total-shards 5
+            --total-shards 3
 
       - name: Upload partial firmware bundle
         uses: actions/upload-artifact@v4
@@ -278,7 +278,7 @@ jobs:
       - name: Merge firmware bundles
         run: |
           mkdir -p target/merged-all-fw target/merged-all-fw-release
-          for shard in 0 1 2 3 4; do
+          for shard in 0 1 2; do
             shard_dir="staging/firmware-bundle-${{ matrix.hw-revision }}-shard-$shard"
             unzip -o "$shard_dir/all-fw-shard-$shard.zip" -d target/merged-all-fw/
             unzip -o "$shard_dir/all-fw-release-shard-$shard.zip" -d target/merged-all-fw-release/
@@ -435,9 +435,10 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         hw-revision: ["${{ inputs.hw-revision }}"]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4]
 
     env:
       CALIPTRA_HW_REV: ${{ matrix.hw-revision }}
@@ -504,11 +505,11 @@ jobs:
       #   cargo xtask emulator-build
       # Then run the tests with:
       #   cargo xtask test --firmware-bundle target/all-fw.zip --emulator-bundle target/emulators.zip
-      - name: Run tests (shard ${{ matrix.shard }}/8)
+      - name: Run tests (shard ${{ matrix.shard }}/4)
         run: |
           /tmp/xtask test \
             --archive /tmp/nextest-archive.tar.zst \
-            --shard hash:${{ matrix.shard }}/8 \
+            --shard hash:${{ matrix.shard }}/4 \
             --firmware-bundle "${PWD}/target/all-fw.zip" \
             --emulator-bundle "${PWD}/target/emulators.zip" \
             --workspace-remap . \
