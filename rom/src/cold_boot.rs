@@ -1813,6 +1813,18 @@ impl BootFlow for ColdBoot {
         let encrypted_boot = cfg!(feature = "core_test")
             && mci.registers.mci_reg_generic_input_wires[1].get() & ENCRYPTED_BOOT_WIRE_BIT != 0;
 
+        #[cfg(all(hw_rev = "latest", not(feature = "core_test")))]
+        {
+            use caliptra_api::SocManager;
+
+            // ROM measurements use the runtime mailbox, so finish the register-bank
+            // handshake before Core waits for it on the way to runtime readiness.
+            env.soc_manager
+                .soc_ifc()
+                .stash_end_stash()
+                .write(|w| w.end_stash(true));
+        }
+
         // Tell Caliptra to download firmware from the recovery interface.
         // Use RI_DOWNLOAD_ENCRYPTED_FIRMWARE when encrypted boot is requested.
         caliptra_mcu_romtime::println!("[mcu-rom] Sending RI_DOWNLOAD_FIRMWARE command");

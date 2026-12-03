@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod test {
-    use anyhow::Result;
+    use anyhow::{ensure, Result};
 
     use caliptra_mcu_error::McuError;
     use caliptra_mcu_hw_model::{DefaultHwModel, McuHwModel, McuManager};
@@ -97,6 +97,70 @@ mod test {
 
     fn setup_hw_model(valid_mask: u16, slot_configs: &[(usize, SlotConfig)]) -> DefaultHwModel {
         start_runtime_hw_model(vendor_key_test_params(valid_mask, slot_configs))
+    }
+
+    #[cfg(hw_rev = "latest")]
+    fn otp_dai_access(
+        hw: &mut DefaultHwModel,
+        addr: usize,
+        write: Option<u32>,
+    ) -> Result<(u32, u32)> {
+        hw.mcu_manager().with_otp(|otp| {
+            otp.direct_access_address().write(|_| (addr as u32).into());
+            if let Some(value) = write {
+                otp.dai_wdata_rf().direct_access_wdata_0().write(|_| value);
+            }
+            otp.direct_access_cmd().write(|w| {
+                if write.is_some() {
+                    w.wr(true)
+                } else {
+                    w.rd(true)
+                }
+            });
+        });
+        let deadline = hw.cycle_count() + 10_000;
+        hw.step_until(|hw| {
+            hw.mcu_manager()
+                .with_otp(|otp| otp.status().read().dai_idle())
+                || hw.cycle_count() >= deadline
+        });
+        hw.mcu_manager().with_otp(|otp| {
+            let status = otp.status().read();
+            let error = otp.err_code_rf().err_code_0().read().err_code();
+            ensure!(status.dai_idle(), "OTP DAI timed out at {addr:#x}");
+            ensure!(
+                status.dai_error() == (error != 0),
+                "OTP DAI status/error mismatch at {addr:#x}: error={error}",
+            );
+            Ok((error, otp.dai_rdata_rf().direct_access_rdata_0().read()))
+        })
+    }
+
+    #[cfg(hw_rev = "latest")]
+    fn check_vendor_pk_write_access(hw: &mut DefaultHwModel, locked: bool) -> Result<()> {
+        for entry in [
+            fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0,
+            fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0,
+            fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_1,
+            fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_1,
+            fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_15,
+            fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_15,
+        ] {
+            let (error, original) = otp_dai_access(hw, entry.byte_offset, None)?;
+            assert_eq!(error, 0);
+            let value = original | 1;
+            let (error, _) = otp_dai_access(hw, entry.byte_offset, Some(value))?;
+            assert_eq!(error, if locked { 5 } else { 0 }, "{}", entry.name);
+            let (error, actual) = otp_dai_access(hw, entry.byte_offset, None)?;
+            assert_eq!(error, 0);
+            assert_eq!(
+                actual,
+                if locked { original } else { value },
+                "{}",
+                entry.name
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -281,6 +345,8 @@ mod test {
         assert_eq!(locks, (1, 0x7fff));
         #[cfg(not(hw_capability = "vendor-pk-hash-lock-masks"))]
         assert_eq!(locks, (0, 1));
+        #[cfg(hw_rev = "latest")]
+        check_vendor_pk_write_access(&mut hw, true)?;
         Ok(())
     }
 
@@ -358,6 +424,8 @@ mod test {
         assert_eq!(hw.mci_fw_fatal_error(), None);
         assert!(hw.output().peek().contains(SKIPPED));
         assert_eq!(vendor_pk_locks(&mut hw), (0, 0));
+        #[cfg(hw_rev = "latest")]
+        check_vendor_pk_write_access(&mut hw, false)?;
         Ok(())
     }
 

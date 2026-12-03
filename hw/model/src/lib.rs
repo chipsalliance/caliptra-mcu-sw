@@ -448,6 +448,15 @@ pub trait McuHwModel {
         Vec::new()
     }
 
+    /// Latch Core hardware-fatal status bits for ROM response tests, without
+    /// corrupting memory. Models without fault-injection support return an error.
+    fn inject_caliptra_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        bail!(
+            "Caliptra hardware-fatal injection {mask:#x} is unsupported by {}",
+            self.type_name()
+        );
+    }
+
     fn read_dot_flash(&self) -> Vec<u8>;
     fn write_dot_flash(&mut self, data: &[u8]) -> Result<()>;
 

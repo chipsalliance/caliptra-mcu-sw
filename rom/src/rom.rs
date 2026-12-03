@@ -898,7 +898,13 @@ impl Soc {
                 "[mcu-fuse-write] Locking vendor PK hash slots from index {}",
                 selected_index
             );
-            otp.volatile_lock(selected_index as u32);
+            if let Err(err) = otp.volatile_lock(selected_index) {
+                caliptra_mcu_romtime::println!(
+                    "[mcu-rom] Vendor PK lock error: {}",
+                    HexWord(err.into())
+                );
+                fatal_error(err);
+            }
         }
     }
 
