@@ -1,6 +1,7 @@
 // Licensed under the Apache-2.0 license
 
 use crate::error::{CaliptraApiError, CaliptraApiResult, OcpLockError};
+use crate::sha::{hash_all_staged, HashAlgo, HASH_ALL_STAGED_WORK_SIZE};
 pub use caliptra_api::mailbox::{
     HpkeAlgorithms, HpkeHandle, InvokeDpeReq, OcpLockClearKeyCacheReq, OcpLockClearKeyCacheResp,
     OcpLockDeriveMekReq, OcpLockDeriveMekResp, OcpLockEnableMpkReq, OcpLockEnableMpkResp,
@@ -30,7 +31,6 @@ use der::{
     asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, SetOf, UintRef},
     AnyRef, DateTime, Decode, Encode, Sequence, Tag, ValueOrd,
 };
-use sha2::{Digest, Sha384};
 use spki::{AlgorithmIdentifier, SubjectPublicKeyInfo};
 
 const SHA384_HASH_SIZE: usize = 48;
@@ -309,13 +309,22 @@ pub trait OcpLockSigner {
     fn algorithm(&self) -> EndorsementAlgorithm;
 }
 
-struct DigestWriter<'a, D: Digest>(&'a mut D);
-
-impl<'a, D: Digest> der::Writer for DigestWriter<'a, D> {
-    fn write(&mut self, slice: &[u8]) -> der::Result<()> {
-        self.0.update(slice);
-        Ok(())
-    }
+/// SHA-384 of `data` via Caliptra `CM_SHA_*`, staging the mailbox I/O in the
+/// first 416 B of `work`.
+async fn cm_sha384(
+    data: &[u8],
+    work: &mut [u8],
+    digest: &mut [u8; SHA384_HASH_SIZE],
+) -> CaliptraApiResult<()> {
+    let work = work
+        .first_chunk_mut::<HASH_ALL_STAGED_WORK_SIZE>()
+        .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+    hash_all_staged(HashAlgo::Sha384, data, work, digest)
+        .await
+        .map_err(|e| match e {
+            mcu_error::codes::MAILBOX_BUSY => CaliptraApiError::MailboxBusy,
+            _ => CaliptraApiError::InvalidResponse,
+        })
 }
 
 pub struct OcpLock<'a> {
@@ -449,20 +458,29 @@ impl<'a> OcpLock<'a> {
         self.execute(req).await
     }
 
-    #[inline(never)]
-    fn serialize_and_hash_tbs(
-        tbs: &TbsCertificate,
-        digest: &mut [u8; SHA384_HASH_SIZE],
+    /// Encodes and hashes the TBS in `cert_buf`, then signs the digest into it.
+    /// One future, so the caller's TBS locals are held across a single await.
+    async fn hash_and_sign_tbs<S: OcpLockSigner>(
+        tbs: &TbsCertificate<'_>,
+        cert_buf: &mut [u8],
+        signer: &S,
     ) -> CaliptraApiResult<()> {
-        let mut hasher = Sha384::new();
-        let mut writer = DigestWriter(&mut hasher);
-        tbs.encode(&mut writer)?;
-        digest.copy_from_slice(&hasher.finalize());
-        Ok(())
+        // The digest waits in the last 48 B of `cert_buf`, not in the future.
+        let (buf, digest) = cert_buf
+            .split_last_chunk_mut::<SHA384_HASH_SIZE>()
+            .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+        let tbs_len: usize = tbs.encoded_len()?.try_into()?;
+        let (tbs_der, work) = buf
+            .split_at_mut_checked(tbs_len)
+            .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+        cm_sha384(tbs.encode_to_slice(tbs_der)?, work, digest).await?;
+        signer.sign(Self::DPE_LABEL, digest, buf).await
     }
 
     /// Wraps `hpke_handle` with an X.509 certificate signed by the MCU FW DPE
     /// context using the signer's negotiated endorsement algorithm.
+    /// `cert_buf` must hold the TBS plus 464 B (CM_SHA staging and digest) and the signature plus
+    /// the 48 B digest; ML-DSA-87 in place needs 7,276 B.
     pub async fn get_hpke_public_key_x509<S: OcpLockSigner>(
         &self,
         handle: &HpkeHandle,
@@ -589,19 +607,17 @@ impl<'a> OcpLock<'a> {
             extensions: Some([ext_hpke, ext_bc, ext_ku]),
         };
 
-        let mut digest = [0u8; SHA384_HASH_SIZE];
-        Self::serialize_and_hash_tbs(&tbs, &mut digest)?;
-
         let sig_len = signer.signature_size();
-        if cert_buf.len() < sig_len {
+        // The signer gets `cert_buf` minus the digest tail.
+        if cert_buf.len() < sig_len + SHA384_HASH_SIZE {
             return Err(CaliptraApiError::InvalidArgBufferTooSmall);
         }
-        // Pass the full 4-byte-aligned `cert_buf` into `signer.sign` first so
+        // Sign into the 4-byte-aligned `cert_buf` (all but the digest tail) first so
         // ML-DSA-87 can stage `SignWithExportedMldsaResp` (7,228 B) in-place
         // without allocating from the scratch pool, then move the 4,627-byte
         // signature to the tail so `out_buf` at the front can hold the encoded
         // cert.
-        signer.sign(Self::DPE_LABEL, &digest, cert_buf).await?;
+        Self::hash_and_sign_tbs(&tbs, cert_buf, signer).await?;
         let split = cert_buf.len() - sig_len;
         cert_buf.copy_within(0..sig_len, split);
         let (out_buf, sig_buf) = cert_buf.split_at_mut(split);
@@ -739,6 +755,7 @@ impl<'a> OcpLock<'a> {
         Ok(hek_state_list)
     }
 
+    /// `report_buf` stages the CM_SHA I/O before signing, so it must be at least 416 B.
     pub async fn get_ocp_lock_epoch_key_report<S: OcpLockSigner>(
         &self,
         nonce: &[u8; 32],
@@ -803,7 +820,8 @@ impl<'a> OcpLock<'a> {
         let sig_struct_len = sig_struct_encoder.len();
 
         let mut digest = [0u8; SHA384_HASH_SIZE];
-        digest.copy_from_slice(&Sha384::digest(&sig_struct_buf[..sig_struct_len]));
+        // `report_buf` is free until signing, so it stages the CM_SHA mailbox I/O.
+        cm_sha384(&sig_struct_buf[..sig_struct_len], report_buf, &mut digest).await?;
 
         let sig_len = signer.signature_size();
         if report_buf.len() < sig_len {

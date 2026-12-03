@@ -28,7 +28,6 @@ embassy-sync = { workspace = true, optional = true }
 mcu-error = { workspace = true, optional = true }
 caliptra-mcu-libsyscall-caliptra = { workspace = true, optional = true }
 caliptra-mcu-libtock_platform = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
 spki = { workspace = true, optional = true }
 zerocopy = { workspace = true }
 
@@ -59,7 +58,6 @@ ocp-lock = [
     "dep:caliptra-ocp-eat",
     "dep:const-oid",
     "dep:der",
-    "dep:sha2",
     "dep:spki",
 ]
 

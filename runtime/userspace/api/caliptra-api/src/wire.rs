@@ -25,7 +25,6 @@ use crate::slice::copy_bytes;
 /// Maximum payload bytes in any single `Cm*` mailbox request — the
 /// fixed-size `input: [u8; MAX_CMB_DATA_SIZE]` tail field on
 /// `caliptra-api`'s `CmSha*Req` structs.
-#[allow(dead_code)] // only referenced from a `const _: () = assert!(...)` in sha.rs
 pub(crate) const MAX_CMB_DATA_SIZE: usize = 4096;
 
 /// SHA running-context size returned per `CmShaInit` /
