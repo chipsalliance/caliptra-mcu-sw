@@ -399,8 +399,10 @@ impl<'a, M: NetworkMailbox<'a>> ImageProvider for NetworkImageProvider<'a, M> {
             let available = chunk_len - consumed;
             if available == 0 {
                 if self.bytes_received.get() >= self.image_size.get() {
-                    // All network data received and chunk buffer is empty.
-                    break;
+                    caliptra_mcu_romtime::println!(
+                        "[mcu-rom] Network recovery ended before read was complete"
+                    );
+                    return Err(());
                 }
                 // Zero-length chunk (e.g. initial ack from ImageDownloadRequest).
                 // Retry ensure_chunk_data which will request the next real chunk.
@@ -464,8 +466,10 @@ impl<'a, M: NetworkMailbox<'a>> ImageProvider for NetworkImageProviderRef<'a, '_
             let available = chunk_len - consumed;
             if available == 0 {
                 if self.0.bytes_received.get() >= self.0.image_size.get() {
-                    // All network data received and chunk buffer is empty.
-                    break;
+                    caliptra_mcu_romtime::println!(
+                        "[mcu-rom] Network recovery ended before read was complete"
+                    );
+                    return Err(());
                 }
                 // Zero-length chunk (e.g. initial ack from ImageDownloadRequest).
                 // Retry ensure_chunk_data which will request the next real chunk.
@@ -570,6 +574,36 @@ mod tests {
         }
 
         fn poll(&self) {}
+    }
+
+    #[test]
+    fn image_reads_fill_the_request_or_fail_at_eof() {
+        for use_ref in [false, true] {
+            for requested in [4, 5] {
+                let mbox = MockMailbox::default();
+                let mut provider = NetworkImageProvider::new(&mbox, &[]);
+                provider.image_size.set(4);
+                provider.bytes_received.set(4);
+                provider.chunk_len.set(4);
+                provider.chunk_buf_mut()[..4].copy_from_slice(&[1, 2, 3, 4]);
+
+                let check = |provider: &mut dyn ImageProvider| {
+                    let mut data = [0xff; 5];
+                    let expected = if requested == 4 { Ok(()) } else { Err(()) };
+                    assert_eq!(provider.next_bytes(&mut data[..requested]), expected);
+                    assert_eq!(data, [1, 2, 3, 4, 0xff]);
+                    assert_eq!(provider.next_bytes(&mut data[4..]), Err(()));
+                    assert_eq!(provider.next_bytes(&mut []), Ok(()));
+                    assert_eq!(provider.bytes_loaded(), 4);
+                };
+                if use_ref {
+                    check(&mut NetworkImageProviderRef(&provider));
+                } else {
+                    check(&mut provider);
+                }
+                assert_eq!(mbox.sends.get(), 0);
+            }
+        }
     }
 
     #[test]
