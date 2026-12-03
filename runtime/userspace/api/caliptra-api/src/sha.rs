@@ -6,6 +6,8 @@
 //! — never the stack — so calling these from inside an async loop
 //! never inflates the task future with multi-kilobyte mailbox-request
 //! structs.
+//! The crate-private `hash_all_staged` (OCP LOCK) stages them in a caller
+//! buffer instead.
 //!
 //! The 200-byte SHA running-context is held in a caller-supplied buffer
 //! (`B: DerefMut<Target = [u8]>`) so [`HashState`] stays pointer-sized
@@ -239,6 +241,123 @@ pub async fn hash_all<A: ScratchAlloc>(
     sha_finish(alloc, &mut state, out).await
 }
 
+#[cfg(feature = "ocp-lock")]
+pub(crate) use staged::{hash_all_staged, HASH_ALL_STAGED_WORK_SIZE};
+
+/// [`hash_all`] without scratch, for OCP LOCK commands whose large response
+/// already fills the MCU mailbox pool.
+#[cfg(feature = "ocp-lock")]
+mod staged {
+    use super::*;
+
+    /// Bytes of caller buffer that [`hash_all_staged`] stages its mailbox I/O in.
+    pub(crate) const HASH_ALL_STAGED_WORK_SIZE: usize = size_of::<StagedWork>();
+
+    #[repr(C)]
+    #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+    struct StagedWork {
+        req: ShaUpdatePrefix,
+        rsp: ShaCtxResp,
+    }
+
+    impl StagedWork {
+        /// Build the next `chksum | context | input_size` prefix from the last response.
+        fn stage_ctx(&mut self, input_size: usize) {
+            self.req.chksum = U32::new(0);
+            self.req.context = self.rsp.context;
+            self.req.input_size = U32::new(input_size as u32);
+        }
+    }
+
+    /// Like [`hash_all`], but stages each request prefix and response in `work`
+    /// instead of scratch, and sends `data` to the mailbox without copying it.
+    #[inline(never)]
+    pub(crate) async fn hash_all_staged(
+        algo: HashAlgo,
+        data: &[u8],
+        work: &mut [u8; HASH_ALL_STAGED_WORK_SIZE],
+        out: &mut [u8],
+    ) -> McuResult<()> {
+        if out.len() != algo.hash_size() {
+            return Err(INVARIANT);
+        }
+        let work: &mut StagedWork = zerocopy::transmute_mut!(work);
+        let mut chunks = data.chunks(MAX_CMB_DATA_SIZE);
+        let first = chunks.next().unwrap_or_default();
+        let mut init = ShaInitPrefix {
+            chksum: U32::new(0),
+            hash_algorithm: U32::new(algo_code(algo)),
+            input_size: U32::new(first.len() as u32),
+        };
+        let rsp = work.rsp.as_mut_bytes();
+        staged_call(CMD_CM_SHA_INIT, init.as_mut_bytes(), first, rsp).await?;
+        for chunk in chunks {
+            work.stage_ctx(chunk.len());
+            let (req, rsp) = (work.req.as_mut_bytes(), work.rsp.as_mut_bytes());
+            staged_call(CMD_CM_SHA_UPDATE, req, chunk, rsp).await?;
+        }
+        work.stage_ctx(0);
+        let (req, rsp) = (work.req.as_mut_bytes(), work.rsp.as_mut_bytes());
+        let rsp_len = staged_call(CMD_CM_SHA_FINAL, req, &[], rsp).await?;
+        parse_final_rsp(work.rsp.as_bytes(), rsp_len, out)
+    }
+
+    /// Send `prefix` then `payload` as one request; the checksum covers both.
+    async fn staged_call(
+        cmd: u32,
+        prefix: &mut [u8],
+        payload: &[u8],
+        rsp: &mut [u8],
+    ) -> McuResult<usize> {
+        let chksum = staged_checksum(cmd, prefix, payload);
+        *prefix.first_chunk_mut::<4>().ok_or(INVARIANT)? = chksum.to_le_bytes();
+        crate::wire::mbox_execute_slice(cmd, Some(&*prefix), payload, rsp).await
+    }
+
+    /// Mailbox checksum over `prefix` (checksum field still zero) then `payload`.
+    fn staged_checksum(cmd: u32, prefix: &[u8], payload: &[u8]) -> u32 {
+        let payload_sum = payload
+            .iter()
+            .fold(0u32, |sum, b| sum.wrapping_add(u32::from(*b)));
+        crate::wire::calc_checksum(cmd, prefix).wrapping_sub(payload_sum)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        extern crate std;
+        use super::*;
+        use std::vec::Vec;
+
+        #[test]
+        fn staged_checksum_matches_contiguous_request() {
+            let prefix = [0u8, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0];
+            let payload = [0xA5u8, 0x5A, 0xFF];
+            let wire: Vec<u8> = prefix.iter().chain(payload.iter()).copied().collect();
+            assert_eq!(
+                staged_checksum(CMD_CM_SHA_INIT, &prefix, &payload),
+                crate::wire::calc_checksum(CMD_CM_SHA_INIT, &wire)
+            );
+        }
+    }
+}
+
+/// Copy the digest of a `CM_SHA_FINAL` response of `rsp_len` bytes into `out`.
+fn parse_final_rsp(rsp: &[u8], rsp_len: usize, out: &mut [u8]) -> McuResult<()> {
+    let prefix_len = size_of::<ShaFinalRespPrefix>();
+    if rsp_len < prefix_len {
+        return Err(INTERNAL_BUG);
+    }
+    let prefix = ShaFinalRespPrefix::ref_from_bytes(checked_slice(rsp, 0, prefix_len)?)
+        .map_err(|_| INTERNAL_BUG)?;
+    let data_len = prefix.data_len.get() as usize;
+    let hash_end = prefix_len.checked_add(data_len).ok_or(INVARIANT)?;
+    if hash_end > rsp_len || data_len > out.len() {
+        return Err(INVARIANT);
+    }
+    let digest = checked_slice(rsp, prefix_len, data_len)?;
+    copy_bytes(checked_slice_mut(out, 0, data_len)?, digest)
+}
+
 // ---------------------------------------------------------------------------
 // Shared private workhorse — one async state machine for all 3 ops.
 // ---------------------------------------------------------------------------
@@ -287,20 +406,7 @@ async fn sha_call<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
     let rsp_len = execute(cmd, &req, &mut rsp).await?;
 
     if let Some(out) = out {
-        let prefix_len = size_of::<ShaFinalRespPrefix>();
-        if rsp_len < prefix_len {
-            return Err(INTERNAL_BUG);
-        }
-        let prefix = ShaFinalRespPrefix::ref_from_bytes(checked_slice(&rsp, 0, prefix_len)?)
-            .map_err(|_| INTERNAL_BUG)?;
-        let data_len = prefix.data_len.get() as usize;
-        let hash_end = prefix_len.checked_add(data_len).ok_or(INVARIANT)?;
-        if hash_end > rsp_len || data_len > out.len() {
-            return Err(INVARIANT);
-        }
-        let digest = checked_slice(&rsp, prefix_len, data_len)?;
-        let out = checked_slice_mut(out, 0, data_len)?;
-        copy_bytes(out, digest)?;
+        parse_final_rsp(&rsp, rsp_len, out)?;
     } else {
         let parsed = ShaCtxResp::ref_from_bytes(checked_slice(&rsp, 0, size_of::<ShaCtxResp>())?)
             .map_err(|_| INTERNAL_BUG)?;
