@@ -6,8 +6,8 @@ version.workspace = true
 authors.workspace = true
 edition.workspace = true
 
-[features]
-rom-patching = []
+[build-dependencies]
+caliptra-mcu-hw-revision.workspace = true
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
 capsules-core.workspace = true

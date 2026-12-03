@@ -17,6 +17,7 @@ pub enum Capability {
     NumericSvnFloors,
     NamedSocIfcConfig,
     VendorPkHashLockMasks,
+    RomPatching,
 }
 
 impl Capability {
@@ -30,6 +31,7 @@ impl Capability {
         Self::NumericSvnFloors,
         Self::NamedSocIfcConfig,
         Self::VendorPkHashLockMasks,
+        Self::RomPatching,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -43,6 +45,7 @@ impl Capability {
             Self::NumericSvnFloors => "numeric-svn-floors",
             Self::NamedSocIfcConfig => "named-soc-ifc-config",
             Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
+            Self::RomPatching => "rom-patching",
         }
     }
 }
@@ -65,6 +68,7 @@ impl HardwareRevision {
                 Capability::NumericSvnFloors,
                 Capability::NamedSocIfcConfig,
                 Capability::VendorPkHashLockMasks,
+                Capability::RomPatching,
             ],
         }
     }
@@ -211,6 +215,7 @@ mod tests {
                 NumericSvnFloors,
                 NamedSocIfcConfig,
                 VendorPkHashLockMasks,
+                RomPatching,
             ]
         );
         for revision in [HardwareRevision::V2_1, HardwareRevision::Latest] {
@@ -232,6 +237,10 @@ mod tests {
             );
             assert_eq!(
                 revision.supports(VendorPkHashLockMasks),
+                revision == HardwareRevision::Latest
+            );
+            assert_eq!(
+                revision.supports(RomPatching),
                 revision == HardwareRevision::Latest
             );
         }

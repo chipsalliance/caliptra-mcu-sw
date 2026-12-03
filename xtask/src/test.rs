@@ -152,16 +152,10 @@ struct FeatureVariantTest {
 /// `--workspace` nextest run/archive passes no `--features`, so these tests
 /// would otherwise never be compiled in CI. Each entry runs as its own
 /// `cargo nextest run` pass.
-const FEATURE_VARIANT_TESTS: &[FeatureVariantTest] = &[
-    FeatureVariantTest {
-        packages: &["caliptra-mcu-mbox-lib", "caliptra-mcu-spdm-vdm-handler"],
-        features: "caliptra-mcu-mbox-lib/attested-csr,caliptra-mcu-mbox-lib/unsafe-allow-mcu-signing-oracle,caliptra-mcu-spdm-vdm-handler/attested-csr",
-    },
-    FeatureVariantTest {
-        packages: &["caliptra-mcu-tock-veer"],
-        features: "caliptra-mcu-tock-veer/rom-patching",
-    },
-];
+const FEATURE_VARIANT_TESTS: &[FeatureVariantTest] = &[FeatureVariantTest {
+    packages: &["caliptra-mcu-mbox-lib", "caliptra-mcu-spdm-vdm-handler"],
+    features: "caliptra-mcu-mbox-lib/attested-csr,caliptra-mcu-mbox-lib/unsafe-allow-mcu-signing-oracle,caliptra-mcu-spdm-vdm-handler/attested-csr",
+}];
 
 pub(crate) fn feature_variant_tests() -> Result<()> {
     for FeatureVariantTest { packages, features } in FEATURE_VARIANT_TESTS {

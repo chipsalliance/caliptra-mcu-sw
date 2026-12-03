@@ -71,9 +71,6 @@ toml.workspace = true
 
 [features]
 default = ["all-features"]
-# No-op in the app. Defined so the runtime builder can forward
-# `--features rom-patching` to both the kernel and this app.
-rom-patching = []
 disable-lms-sig-verify = ["caliptra-mcu-mbox-lib/disable-lms-sig-verify"]
 # Caliptra MCU features
 # DOT is platform-gated by the runtime builder because FPGA has no Runtime

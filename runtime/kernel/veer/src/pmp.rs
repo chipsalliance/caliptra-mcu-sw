@@ -18,13 +18,14 @@ use rv32i::pmp::{pmpcfg_octet, NAPOTRegionSpec, TORRegionSpec, TORUserPMP, TORUs
 const MPU_REGIONS: usize = 16;
 pub const AVAILABLE_ENTRIES: usize = 64;
 
-/// Number of PMP entries reserved for MCU ROM patching. With `rom-patching`,
-/// the MCU ROM may lock these entries before jumping to Tock, and a locked
-/// entry only clears on an MCU reset, so Tock must neither reset them nor
-/// allocate kernel regions over them. Zero without the feature.
-#[cfg(feature = "rom-patching")]
+/// Number of PMP entries reserved for MCU ROM patching. With the
+/// `rom-patching` hardware capability (Caliptra 2.2), the MCU ROM may lock
+/// these entries before jumping to Tock, and a locked entry only clears on an
+/// MCU reset, so Tock must neither reset them nor allocate kernel regions over
+/// them. Zero on hardware without it (2.1).
+#[cfg(hw_capability = "rom-patching")]
 const ROM_PATCH_ENTRIES: usize = 8;
-#[cfg(not(feature = "rom-patching"))]
+#[cfg(not(hw_capability = "rom-patching"))]
 const ROM_PATCH_ENTRIES: usize = 0;
 
 /// First PMP entry reserved for MCU ROM patching. The reservation takes the
@@ -32,8 +33,9 @@ const ROM_PATCH_ENTRIES: usize = 0;
 /// priority and never override a region Tock configures.
 const ROM_PATCH_FIRST_ENTRY: usize = AVAILABLE_ENTRIES - ROM_PATCH_ENTRIES;
 
-/// PMP entries reserved for MCU ROM patching: 56..64 with `rom-patching`,
-/// empty without it. Must match the entries the MCU ROM arms.
+/// PMP entries reserved for MCU ROM patching: 56..64 with the `rom-patching`
+/// hardware capability, empty without it. Must match the entries the MCU ROM
+/// arms.
 const ROM_PATCH_ENTRY_RANGE: Range<usize> = ROM_PATCH_FIRST_ENTRY..AVAILABLE_ENTRIES;
 
 const MAX_KERNEL_ENTRIES: usize = AVAILABLE_ENTRIES - MPU_REGIONS * 2 - ROM_PATCH_ENTRIES;
@@ -376,20 +378,22 @@ impl fmt::Display for PMPRegionList {
 ///   |             | - TOR regions (Code/Data): 2 entries   |       |   |       |
 ///   |             |   * Entry N:   start address          | OFF   | L | ----- |
 ///   |             |   * Entry N+1: end address            | TOR   | L | R?W?X |
-///   |       R..63 | ROM patching (`rom-patching` only)     |       |   |       |
+///   |       R..63 | ROM patching (Caliptra 2.2 only)       |       |   |       |
 ///   |             | - Locked by MCU ROM, left alone by Tock| NA4   | L | R---- |
 ///   +-------------+----------------------------------------+-------+---+-------+
 ///   ```
 ///
-///   R is `ROM_PATCH_FIRST_ENTRY`: 56 with `rom-patching`, 64 without.
+///   R is `ROM_PATCH_FIRST_ENTRY`: 56 with the `rom-patching` hardware capability (Caliptra 2.2),
+///   64 without it (2.1).
 ///
 /// **Key Design Principles:**
 /// - **1:1 Mapping**: PMPRegionList entries are written directly to PMP registers in order
 /// - **Fixed Layout**: User regions occupy entries 0..(MPU_REGIONS*2-1), kernel regions use the last N entries
 ///   below the ROM patching reservation, (R-N)..(R-1)
-/// - **ROM Patching**: With `rom-patching`, entries 56..63 are reserved for the MCU ROM, which may lock
-///   them before jumping to Tock. Kernel regions move down to end at entry 55 and the kernel budget
-///   shrinks by 8 entries. As the highest-numbered entries, the ROM entries have the lowest priority
+/// - **ROM Patching**: With the `rom-patching` hardware capability (Caliptra 2.2), entries 56..63 are
+///   reserved for the MCU ROM, which may lock them before jumping to Tock. Kernel regions move down to
+///   end at entry 55 and the kernel budget shrinks by 8 entries. As the highest-numbered entries, the
+///   ROM entries have the lowest priority
 /// - **Entry Efficiency**: NAPOT regions use 1 entry, TOR regions use 2 entries
 /// - **Security**: Kernel regions are locked (L=1), user regions are dynamic
 /// - **Boot Override**: Kernel regions at end allow Tock to override entries during boot as needed
@@ -408,8 +412,8 @@ impl VeeRProtectionMMLEPMP {
     // Start user-mode TOR regions at entry 0 (kernel regions are at the end)
     // Entries 0..(MPU_REGIONS*2-1) are used for dynamic user MPU regions (MPU_REGIONS TOR regions × 2 entries each)
     // Entries (R-N)..(R-1) are reserved for kernel regions from PMPRegionList (where N = kernel entries needed
-    // and R = ROM_PATCH_FIRST_ENTRY, which is 64 without `rom-patching`)
-    // Entries in ROM_PATCH_ENTRY_RANGE are reserved for MCU ROM patching (empty without `rom-patching`)
+    // and R = ROM_PATCH_FIRST_ENTRY, which is 64 without the `rom-patching` hardware capability)
+    // Entries in ROM_PATCH_ENTRY_RANGE are reserved for MCU ROM patching (empty without the capability)
     fn tor_regions_offset(&self) -> usize {
         0
     }
@@ -453,7 +457,8 @@ impl VeeRProtectionMMLEPMP {
         // - Entries 0..(MPU_REGIONS*2-1): User MPU regions (using shadow_user_pmpcfgs for dynamic config)
         // - Entries (R-N)..(R-1): Direct mapping from PMPRegionList regions (where N = kernel entries needed
         //   and R = ROM_PATCH_FIRST_ENTRY)
-        // - Entries in ROM_PATCH_ENTRY_RANGE: MCU ROM patching, not written here (empty without `rom-patching`)
+        // - Entries in ROM_PATCH_ENTRY_RANGE: MCU ROM patching, not written here (empty without the
+        //   `rom-patching` hardware capability)
         // - NAPOT regions: Use 1 PMP entry each
         // - TOR regions: Use 2 PMP entries each (start=OFF, end=TOR)
         //
@@ -934,7 +939,8 @@ mod tests {
     }
 
     // A TOR/NAPOT mix that exactly fills MAX_KERNEL_ENTRIES: 4 NAPOT plus TOR
-    // for the rest (14 TOR without `rom-patching`, 10 TOR with it).
+    // for the rest (14 TOR without the `rom-patching` hardware capability, 10
+    // TOR with it).
     fn exact_budget_mix() -> (usize, usize) {
         let tor_count = (MAX_KERNEL_ENTRIES - 4) / 2;
         (tor_count, MAX_KERNEL_ENTRIES - 2 * tor_count)
@@ -995,7 +1001,7 @@ mod tests {
         assert_eq!(list.count(), plan.len());
     }
 
-    #[cfg(feature = "rom-patching")]
+    #[cfg(hw_capability = "rom-patching")]
     #[test]
     fn rom_patching_reserves_entries_56_to_63() {
         // The MCU ROM arms exactly these entries.
@@ -1003,7 +1009,7 @@ mod tests {
         assert_eq!(MAX_KERNEL_ENTRIES, 24);
     }
 
-    #[cfg(not(feature = "rom-patching"))]
+    #[cfg(not(hw_capability = "rom-patching"))]
     #[test]
     fn no_entries_reserved_without_rom_patching() {
         assert_eq!(ROM_PATCH_ENTRY_RANGE, 64..64);

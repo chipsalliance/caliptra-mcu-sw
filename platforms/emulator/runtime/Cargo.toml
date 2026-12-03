@@ -42,8 +42,6 @@ rv32i.workspace = true
 
 [features]
 default = ["all-features"]
-# Reserves PMP entries 56..63 for MCU ROM patching (see the veer `pmp` module).
-rom-patching = ["caliptra-mcu-tock-veer/rom-patching"]
 # Runtime-kernel features are forwarded to the bundled user app. Keep both DOT
 # gates in the default set so an app with DOT commands always has its storage
 # syscall and transport drivers instantiated by the kernel.
