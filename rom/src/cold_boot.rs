@@ -1136,7 +1136,9 @@ impl crate::device_ownership_transfer::DotLockedRecoveryHandler for I3cDotLocked
 /// Enter I3C services mode if enabled in `RomParameters`.
 ///
 /// Runs the I3C mailbox handler loop, processing commands until completion
-/// or timeout. Sets boot status checkpoints on entry and exit.
+/// or timeout. Fails fatally before accessing mailbox SRAM if ownership cannot
+/// be acquired. Releases ownership after the handler returns, including on error.
+/// Sets boot status checkpoints on entry and successful exit.
 #[inline(never)]
 fn enter_i3c_services(
     mci: &caliptra_mcu_romtime::Mci,
@@ -1193,7 +1195,8 @@ fn enter_i3c_services(
         }
     }
     if !lock_acquired {
-        caliptra_mcu_romtime::println!("[mcu-rom-i3c-svc] Warning: could not acquire mailbox lock");
+        caliptra_mcu_romtime::println!("[mcu-rom-i3c-svc] Could not acquire mailbox lock");
+        fatal_error(McuError::ROM_I3C_SERVICES_MBOX_LOCK_ERROR);
     }
 
     let reassembly_buf = unsafe {
@@ -1214,11 +1217,101 @@ fn enter_i3c_services(
         }
     }
 
-    // Release mailbox lock if we acquired it
-    if lock_acquired {
+    // Drop zeroizes the SRAM buffer, so it must run while we still own the mailbox.
+    drop(handler);
+    // Release ownership and start SRAM zeroization on both success and error.
+    mci.registers
+        .mcu_mbox0_csr_mbox_execute
+        .write(MboxExecute::Execute::CLEAR);
+}
+
+#[cfg(test)]
+mod i3c_services_tests {
+    extern crate std;
+
+    use super::*;
+    use caliptra_mcu_registers_generated::{i3c, mci};
+    use caliptra_mcu_romtime::{Mci, StaticRef};
+    use std::boxed::Box;
+
+    #[test]
+    fn mailbox_ownership_failure_is_fatal_but_handler_timeout_is_not() {
+        let layout = std::alloc::Layout::new::<mci::regs::Mci>();
+        // Allocate directly on the heap: the register block includes megabytes of SRAM.
+        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+        if memory.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let lock = unsafe {
+            memory
+                .add(core::mem::offset_of!(
+                    mci::regs::Mci,
+                    mcu_mbox0_csr_mbox_lock
+                ))
+                .cast::<u32>()
+        };
+        unsafe {
+            lock.write(1);
+        }
+        let mci = Mci::new(unsafe { StaticRef::new(memory.cast()) });
+        let i3c = Box::leak(Box::new(unsafe { core::mem::zeroed::<i3c::regs::I3c>() }));
+        let i3c = unsafe { StaticRef::new(i3c) };
+        let sram = mci.registers.mcu_mbox0_csr_mbox_sram.as_ptr().cast::<u32>() as *mut u32;
+        const SENTINEL: u32 = 0xa5a5_5a5a;
+        unsafe {
+            core::slice::from_raw_parts_mut(sram, crate::i3c_mailbox::MAX_REASSEMBLY_WORDS)
+                .fill(SENTINEL);
+        }
         mci.registers
             .mcu_mbox0_csr_mbox_execute
-            .write(MboxExecute::Execute::CLEAR);
+            .write(MboxExecute::Execute::SET);
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            enter_i3c_services(&mci, i3c, I3cServicesModes::DOT_RECOVERY, 0x20, None);
+        }))
+        .expect_err("Mailbox ownership failure must be fatal");
+        assert_eq!(
+            *panic.downcast::<std::string::String>().unwrap(),
+            std::format!(
+                "ROM fatal error: {:#010x}",
+                u32::from(McuError::ROM_I3C_SERVICES_MBOX_LOCK_ERROR)
+            )
+        );
+        assert_eq!(
+            mci.flow_checkpoint(),
+            u16::from(McuRomBootStatus::I3cServicesStarted)
+        );
+        assert!(!mci
+            .registers
+            .mcu_mbox0_csr_mbox_execute
+            .is_set(MboxExecute::Execute));
+        assert!(unsafe {
+            core::slice::from_raw_parts(sram, crate::i3c_mailbox::MAX_REASSEMBLY_WORDS)
+        }
+        .iter()
+        .all(|word| *word == SENTINEL));
+
+        // Model a subsequent successful acquisition with no incoming I3C commands.
+        unsafe {
+            lock.write(0);
+        }
+        mci.registers
+            .mcu_mbox0_csr_mbox_execute
+            .write(MboxExecute::Execute::SET);
+        enter_i3c_services(&mci, i3c, I3cServicesModes::DOT_RECOVERY, 0x20, None);
+        assert_eq!(
+            mci.flow_checkpoint(),
+            u16::from(McuRomBootStatus::I3cServicesReady)
+        );
+        assert!(!mci
+            .registers
+            .mcu_mbox0_csr_mbox_execute
+            .is_set(MboxExecute::Execute));
+        assert!(unsafe {
+            core::slice::from_raw_parts(sram, crate::i3c_mailbox::MAX_REASSEMBLY_WORDS)
+        }
+        .iter()
+        .all(|word| *word == 0));
     }
 }
 
