@@ -326,10 +326,15 @@ impl<'a, M: NetworkMailbox<'a>> NetworkMailboxClient for NetworkImageProvider<'a
                     let payload_start = ImageChunkHeader::SIZE;
                     let payload_end = payload_start + chunk_size;
 
-                    if chunk_size > 0
-                        && chunk_size <= self.chunk_buf_ref().len()
-                        && payload_end <= copy_len
-                    {
+                    if chunk_size > self.chunk_buf_ref().len() || payload_end > copy_len {
+                        caliptra_mcu_romtime::println!(
+                            "[mcu-rom] Invalid network recovery chunk payload length"
+                        );
+                        self.phase.set(Phase::Error);
+                        self.mbox.restore_rx_buffer(rx_buf);
+                        return;
+                    }
+                    if chunk_size > 0 {
                         let buf = self.chunk_buf_mut();
                         unsafe {
                             core::ptr::copy_nonoverlapping(
@@ -510,6 +515,7 @@ mod tests {
         request: RefCell<[u32; 4]>,
         dlen: Cell<usize>,
         sends: Cell<usize>,
+        restores: Cell<usize>,
     }
 
     impl<'a> NetworkMailbox<'a> for MockMailbox<'a> {
@@ -559,7 +565,9 @@ mod tests {
             self.request.borrow().len()
         }
 
-        fn restore_rx_buffer(&self, _: &'static mut [u32]) {}
+        fn restore_rx_buffer(&self, _: &'static mut [u32]) {
+            self.restores.set(self.restores.get() + 1);
+        }
 
         fn enable(&self) {
             unimplemented!()
@@ -574,6 +582,74 @@ mod tests {
         }
 
         fn poll(&self) {}
+    }
+
+    #[test]
+    fn malformed_chunk_responses_fail_without_publishing_stale_data() {
+        for (advertised, supplied) in [(4, 3), (1025, 0)] {
+            let mbox = MockMailbox::default();
+            let provider = NetworkImageProvider::new(&mbox, &[]);
+            provider.phase.set(Phase::WaitImageChunk);
+            provider.chunk_buf_mut().fill(0xa5);
+            provider.bytes_received.set(8);
+            provider.last_seq.set(2);
+            let header = ImageChunkHeader::new(3, 8, advertised);
+            let response = Box::leak(Box::new([0u32; 4]));
+            response.as_mut_bytes()[..ImageChunkHeader::SIZE].copy_from_slice(header.as_bytes());
+            provider.response_received(
+                NetworkMboxTargetStatus {
+                    status: NetworkMboxStatus::CmdComplete,
+                    done: true,
+                },
+                response,
+                ImageChunkHeader::SIZE + supplied,
+            );
+
+            assert_eq!(
+                provider.poll_until_phase_change(Phase::WaitImageChunk),
+                Err(NetworkMboxError::Failed)
+            );
+            assert_eq!(provider.chunk_len.get(), 0);
+            assert_eq!(provider.bytes_received.get(), 8);
+            assert_eq!(provider.last_seq.get(), 2);
+            assert!(provider.chunk_buf_ref().iter().all(|byte| *byte == 0xa5));
+            assert_eq!(mbox.restores.get(), 1);
+        }
+    }
+
+    #[test]
+    fn valid_chunk_responses_and_empty_acknowledgments_are_accepted() {
+        for payload in [&[][..], &[1, 2, 3][..]] {
+            let mbox = MockMailbox::default();
+            let mut provider = NetworkImageProvider::new(&mbox, &[]);
+            provider.phase.set(Phase::WaitImageChunk);
+            provider.image_size.set(payload.len() as u32);
+            let header = ImageChunkHeader::new(1, 0, payload.len() as u32);
+            let response = Box::leak(Box::new([0u32; 4]));
+            let len = header
+                .write_to_buf(payload, response.as_mut_bytes())
+                .unwrap();
+            provider.response_received(
+                NetworkMboxTargetStatus {
+                    status: NetworkMboxStatus::CmdComplete,
+                    done: true,
+                },
+                response,
+                len,
+            );
+
+            assert_eq!(
+                provider.poll_until_phase_change(Phase::WaitImageChunk),
+                Ok(())
+            );
+            assert_eq!(provider.chunk_len.get(), payload.len());
+            assert_eq!(provider.bytes_loaded(), payload.len());
+            assert_eq!(provider.last_seq.get(), 1);
+            let mut data = [0u8; 3];
+            assert_eq!(provider.next_bytes(&mut data[..payload.len()]), Ok(()));
+            assert_eq!(&data[..payload.len()], payload);
+            assert_eq!(mbox.restores.get(), 1);
+        }
     }
 
     #[test]
