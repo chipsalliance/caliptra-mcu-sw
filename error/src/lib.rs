@@ -895,6 +895,11 @@ impl McuError {
             0xF_0000,
             "Machine level exception was encountered during ROM execution"
         ),
+        (
+            GENERIC_PANIC,
+            0xF_0001,
+            "Rust panic was encountered during ROM execution"
+        ),
     ];
 }
 
