@@ -26,11 +26,11 @@ use zerocopy::FromBytes;
 use crate::build::{alloc_padded, build_error_response, encode_error_response};
 use crate::error::{
     SpdmError, SpdmResult, CALIPTRA_EXTENDED_ERROR_SIZE, SPDM_DECRYPT_ERROR, SPDM_INVALID_REQUEST,
-    SPDM_REQUEST_RESYNCH, SPDM_SESSION_REQUIRED, SPDM_UNEXPECTED_REQUEST, SPDM_UNSPECIFIED,
-    SPDM_UNSUPPORTED_REQUEST, SPDM_VERSION_MISMATCH,
+    SPDM_REQUEST_RESYNCH, SPDM_REQUEST_SESSION_TERMINATED, SPDM_SESSION_REQUIRED,
+    SPDM_UNEXPECTED_REQUEST, SPDM_UNSPECIFIED, SPDM_UNSUPPORTED_REQUEST, SPDM_VERSION_MISMATCH,
 };
 use crate::key_schedule::SessionKeyType;
-use crate::session::{SessionInfo, SessionManager, SessionState};
+use crate::session::{SessionInfo, SessionManager, SessionNegotiatedState, SessionState};
 use crate::{
     algorithms, capabilities, certificate, challenge, chunk, digests, end_session, finish,
     key_exchange, measurements, vendor_defined, version,
@@ -394,6 +394,91 @@ impl<Pal: SpdmPal, const MAX_SESSIONS: usize, Vdm: SpdmVdmBackend>
         }
     }
 
+    /// Restore sessions and connection state persisted across a hitless firmware update.
+    ///
+    /// Queries [`SpdmPalSessionStore::restore_sessions`] and
+    /// [`SpdmPalSessionStore::restore_vca`], inserts each valid session into the
+    /// in-memory [`SessionManager`] in [`SessionState::Established`], and
+    /// restores the connection state to [`Phase::AfterAlgorithms`] so existing
+    /// sessions and new session handshakes continue to operate without repeating
+    /// connection negotiation.
+    pub fn restore_retained_sessions(&mut self) -> McuResult<usize> {
+        let mut loaded: [Option<PersistedSession<Pal::Key>>; MAX_SESSIONS] =
+            core::array::from_fn(|_| None);
+        let count = self.pal.restore_sessions(&mut loaded)?;
+        let mut restored = 0usize;
+        let mut conn_info: Option<(SessionNegotiatedState, SpdmPalKeyExAlgo)> = None;
+        for persisted in loaded.into_iter().take(count.min(MAX_SESSIONS)).flatten() {
+            let session_id = persisted.session_id;
+            let Some(version) =
+                SpdmVersion::from_u8(persisted.version).filter(|&v| v >= SpdmVersion::V12)
+            else {
+                let _ = self.pal.remove_session(session_id);
+                continue;
+            };
+            let algo_valid = self.pal.provisioned_slots(persisted.asym_algo) != 0
+                && !(persisted.asym_algo == SpdmPalAsymAlgo::MlDsa87 && version < SpdmVersion::V14)
+                && match persisted.key_ex_algo {
+                    SpdmPalKeyExAlgo::None => false,
+                    SpdmPalKeyExAlgo::Dhe => true,
+                    SpdmPalKeyExAlgo::Kem => version >= SpdmVersion::V14,
+                };
+            if !algo_valid {
+                let _ = self.pal.remove_session(session_id);
+                continue;
+            }
+            let negotiated = SessionNegotiatedState {
+                version,
+                asym_algo: persisted.asym_algo,
+                other_param_sel: OtherParamSupport::from_bits(persisted.other_param_sel)
+                    & self.state.other_param_support,
+                termination_policy: true,
+                restored_from_hfu: true,
+                peer_cap_flags: CapFlags::from_bits(persisted.peer_cap_flags),
+                peer_data_transfer_size: persisted.peer_data_transfer_size,
+                peer_max_spdm_msg_size: persisted.peer_max_spdm_msg_size,
+            };
+            let info = SessionInfo::from_restored(
+                session_id,
+                negotiated,
+                persisted.request_data_secret,
+                persisted.response_data_secret,
+                persisted.request_seq,
+                persisted.response_seq,
+            );
+            if self
+                .sessions
+                .restore_session(info, |s| self.pal.alloc_persistent(s))
+                .is_err()
+            {
+                let _ = self.pal.remove_session(session_id);
+                continue;
+            }
+            if conn_info.is_none() {
+                conn_info = Some((negotiated, persisted.key_ex_algo));
+            }
+            restored += 1;
+        }
+        if let Some((negotiated, key_ex_algo)) = conn_info {
+            let Some(vca) = self.pal.restore_vca().ok().flatten() else {
+                self.sessions.remove_all_and_destroy();
+                let _ = self.pal.clear_sessions();
+                return Err(mcu_error::codes::INVARIANT);
+            };
+            let _ = SavedConnNegotiation::save_and_apply(&mut self.state, negotiated, &self.pal);
+            self.state.negotiated_base_hash_sel = HashAlgos::SHA_384;
+            self.state.negotiated_key_ex_sel = match key_ex_algo {
+                SpdmPalKeyExAlgo::None => caliptra_mcu_spdm_codec::KeyExSel::None,
+                SpdmPalKeyExAlgo::Dhe => caliptra_mcu_spdm_codec::KeyExSel::Dhe,
+                SpdmPalKeyExAlgo::Kem => caliptra_mcu_spdm_codec::KeyExSel::Kem,
+            };
+            self.state.transcript.vca = Some(vca);
+            self.state.transcript.m1 = None;
+            self.state.transcript.l1 = None;
+        }
+        Ok(restored)
+    }
+
     /// Main responder run loop. On each iteration: receive one request, dispatch
     /// it to the matching handler (routing `VENDOR_DEFINED_REQUEST` to the
     /// registered VDM backend), and send back either the handler's response or a
@@ -611,6 +696,7 @@ async fn dispatch<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_SESSIONS: usi
         abort_chunk_reassembly_if_interrupted(state, pal, io, vdm, code).await;
         state.reset_negotiation();
         sessions.remove_all_and_destroy();
+        let _ = pal.clear_sessions();
         return version::handle_get_version(state, pal, io).await;
     }
     abort_chunk_reassembly_if_interrupted(state, pal, io, vdm, code).await;
@@ -695,12 +781,29 @@ async fn abort_chunk_reassembly_if_interrupted<Pal: SpdmPal, Vdm: SpdmVdmBackend
     }
 }
 
+async fn cleanup_terminated_session_large_msg_ctx<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
+    state: &mut ConnectionState<Pal::State, <Pal as SpdmPalAlloc>::LargeBuf>,
+    pal: &Pal,
+    io: &<Pal as SpdmPalIoTransport>::Io<'_>,
+    vdm: &Vdm,
+    session_id: u32,
+) {
+    if state.large_msg_ctx.request_in_progress()
+        && state.large_msg_ctx.request_session_id() == Some(session_id)
+    {
+        chunk::abort_active_streaming_request(state, pal, io, vdm).await;
+        state.large_msg_ctx.reset();
+    } else if state.large_msg_ctx.response_in_progress() {
+        state.large_msg_ctx.reset();
+    }
+}
+
 // ── Secured message handling ────────────────────────────────────────
 
 /// Handle an incoming secured message.
 ///
 /// Parses the session ID, dispatches to the inner handler, and
-/// destroys the session on any error (conservative cleanup).
+/// destroys the session on fatal session errors or persistence failures.
 #[inline(never)]
 async fn handle_secured_request<
     'a,
@@ -727,35 +830,156 @@ async fn handle_secured_request<
         Ok(rsp) => Ok(Some(rsp)),
         Err(e) => {
             if e.is_no_response() {
+                if let Some(session) = sessions.find(session_id) {
+                    if session.negotiated.termination_policy
+                        && session.state == SessionState::Established
+                    {
+                        let (req_seq, rsp_seq) = session.key_schedule.data_seq_numbers();
+                        if pal
+                            .update_seq_numbers(session_id, req_seq, rsp_seq)
+                            .is_err()
+                        {
+                            let _ = pal.remove_session(session_id);
+                            sessions.remove_and_destroy(session_id);
+                            cleanup_terminated_session_large_msg_ctx(
+                                state, pal, io, vdm, session_id,
+                            )
+                            .await;
+                        }
+                    }
+                }
                 return Ok(None);
             }
             let Some(session) = sessions.find_mut(session_id) else {
                 return Ok(None);
             };
+            let session_version = session.negotiated.version;
+            let termination_policy = session.negotiated.termination_policy;
+            let is_established = session.state == SessionState::Established;
             let key_type = match session.state {
                 SessionState::HandshakeInProgress => SessionKeyType::ResponseHandshakeKey,
                 SessionState::Established => SessionKeyType::ResponseDataKey,
             };
             let mut error_rsp = [0u8; SpdmMsgHdrPdu::SIZE + 2 + CALIPTRA_EXTENDED_ERROR_SIZE];
-            let Ok(error_rsp) = encode_error_response(&mut error_rsp, state.version, e) else {
-                return Ok(None);
-            };
-            let rsp = encrypt_secured_spdm_response(
-                pal,
-                io,
-                session,
-                session_id,
-                state.version,
-                key_type,
-                error_rsp,
-            )
-            .await
-            .ok();
-            if e.spec_byte() == SPDM_DECRYPT_ERROR.spec_byte() {
+            let rsp =
+                if let Ok(error_rsp) = encode_error_response(&mut error_rsp, session_version, e) {
+                    encrypt_secured_spdm_response(
+                        pal,
+                        io,
+                        session,
+                        session_id,
+                        session_version,
+                        key_type,
+                        error_rsp,
+                    )
+                    .await
+                    .ok()
+                } else {
+                    None
+                };
+            let should_terminate = rsp.is_none()
+                || matches!(
+                    e.spec_byte(),
+                    b if b == SPDM_DECRYPT_ERROR.spec_byte()
+                        || b == SPDM_REQUEST_RESYNCH.spec_byte()
+                        || b == SPDM_REQUEST_SESSION_TERMINATED.spec_byte()
+                );
+            if should_terminate {
+                if termination_policy && is_established {
+                    let _ = pal.remove_session(session_id);
+                }
                 sessions.remove_and_destroy(session_id);
+                cleanup_terminated_session_large_msg_ctx(state, pal, io, vdm, session_id).await;
+            } else if termination_policy && is_established {
+                let (req_seq, rsp_seq) = session.key_schedule.data_seq_numbers();
+                if pal
+                    .update_seq_numbers(session_id, req_seq, rsp_seq)
+                    .is_err()
+                {
+                    let _ = pal.remove_session(session_id);
+                    sessions.remove_and_destroy(session_id);
+                    cleanup_terminated_session_large_msg_ctx(state, pal, io, vdm, session_id).await;
+                    return Ok(None);
+                }
             }
             Ok(rsp)
         }
+    }
+}
+
+struct SavedConnNegotiation {
+    phase: Phase,
+    version: SpdmVersion,
+    peer_data_transfer_size: u32,
+    peer_max_spdm_msg_size: u32,
+    advertised_cap_flags: CapFlags,
+    peer_cap_flags: CapFlags,
+    other_param_sel: OtherParamSupport,
+    negotiated_base_asym_sel: AsymAlgos,
+    negotiated_pqc_asym_sel: PqcAsymAlgos,
+}
+
+impl SavedConnNegotiation {
+    fn save_and_apply<Pal: SpdmPal>(
+        state: &mut ConnectionState<Pal::State, <Pal as SpdmPalAlloc>::LargeBuf>,
+        negotiated: SessionNegotiatedState,
+        pal: &Pal,
+    ) -> Self {
+        let saved = Self {
+            phase: state.phase,
+            version: state.version,
+            peer_data_transfer_size: state.peer_data_transfer_size,
+            peer_max_spdm_msg_size: state.peer_max_spdm_msg_size,
+            advertised_cap_flags: state.advertised_cap_flags,
+            peer_cap_flags: state.peer_cap_flags,
+            other_param_sel: state.other_param_sel,
+            negotiated_base_asym_sel: state.negotiated_base_asym_sel,
+            negotiated_pqc_asym_sel: state.negotiated_pqc_asym_sel,
+        };
+        if (state.phase as u8) < (Phase::AfterAlgorithms as u8) {
+            state.phase = Phase::AfterAlgorithms;
+        }
+        state.version = negotiated.version;
+        state.other_param_sel = negotiated.other_param_sel & state.other_param_support;
+        if negotiated.peer_data_transfer_size != 0 {
+            state.peer_data_transfer_size = negotiated.peer_data_transfer_size;
+        }
+        if negotiated.peer_max_spdm_msg_size != 0 {
+            state.peer_max_spdm_msg_size = negotiated.peer_max_spdm_msg_size;
+        }
+        if state.advertised_cap_flags == CapFlags::EMPTY || saved.version != negotiated.version {
+            state.advertised_cap_flags = capabilities::effective_advertised_cap_flags(
+                state.cap_flags,
+                negotiated.version,
+                pal,
+            );
+        }
+        if negotiated.peer_cap_flags != CapFlags::EMPTY || saved.phase == Phase::Start {
+            state.peer_cap_flags = negotiated.peer_cap_flags;
+        }
+        match negotiated.asym_algo {
+            SpdmPalAsymAlgo::EccP384 => {
+                state.negotiated_base_asym_sel = AsymAlgos::ECDSA_ECC_NIST_P384;
+                state.negotiated_pqc_asym_sel = PqcAsymAlgos::EMPTY;
+            }
+            SpdmPalAsymAlgo::MlDsa87 => {
+                state.negotiated_base_asym_sel = AsymAlgos::EMPTY;
+                state.negotiated_pqc_asym_sel = PqcAsymAlgos::ML_DSA_87;
+            }
+        }
+        saved
+    }
+
+    fn restore<S, L>(self, state: &mut ConnectionState<S, L>) {
+        state.phase = self.phase;
+        state.version = self.version;
+        state.peer_data_transfer_size = self.peer_data_transfer_size;
+        state.peer_max_spdm_msg_size = self.peer_max_spdm_msg_size;
+        state.advertised_cap_flags = self.advertised_cap_flags;
+        state.peer_cap_flags = self.peer_cap_flags;
+        state.other_param_sel = self.other_param_sel;
+        state.negotiated_base_asym_sel = self.negotiated_base_asym_sel;
+        state.negotiated_pqc_asym_sel = self.negotiated_pqc_asym_sel;
     }
 }
 
@@ -770,7 +994,11 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
     vdm: &Vdm,
 ) -> SpdmResult<PalBytes<'a, Pal>> {
     let req = io.request();
-    let version = state.version;
+    let negotiated = sessions
+        .find(session_id)
+        .ok_or(SPDM_UNSPECIFIED)?
+        .negotiated;
+    let version = negotiated.version;
 
     // ── Parse secured message envelope ──────────────────────────────
     let (hdr, payload) =
@@ -836,6 +1064,16 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
         SpdmMsgHdrPdu::ref_from_prefix(spdm_msg).map_err(|_| SPDM_INVALID_REQUEST)?;
     abort_chunk_reassembly_if_interrupted(state, pal, io, vdm, spdm_hdr.code).await;
     let session_state = sessions.find(session_id).ok_or(SPDM_UNSPECIFIED)?.state;
+    if session_state == SessionState::Established
+        && negotiated.restored_from_hfu
+        && !pal.retain_session(session_id)
+    {
+        return Err(if version >= SpdmVersion::V14 {
+            SPDM_REQUEST_SESSION_TERMINATED
+        } else {
+            SPDM_REQUEST_RESYNCH
+        });
+    }
     let response_key_type = validate_message_allowed_phase(spdm_hdr.code, session_state)?;
 
     // After decoding secure inner SPDM code, ensure stale large-message reassembly/response state is cleared.
@@ -848,7 +1086,7 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
     }
 
     let head = pal.header_size();
-    let (response, spdm_len) = match spdm_hdr.code {
+    match spdm_hdr.code {
         ReqRespCode::FINISH => {
             let session = sessions.find_mut(session_id).ok_or(SPDM_UNSPECIFIED)?;
             let (finish_rsp, finish_rsp_len) =
@@ -865,10 +1103,51 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
             .await?;
             session.key_schedule.destroy_handshake_secrets();
             session.state = SessionState::Established;
+            session.negotiated.termination_policy &= pal.retain_session(session_id);
+            if session.negotiated.termination_policy {
+                let key_ex_algo = match state.negotiated_key_ex_sel {
+                    caliptra_mcu_spdm_codec::KeyExSel::None => SpdmPalKeyExAlgo::None,
+                    caliptra_mcu_spdm_codec::KeyExSel::Dhe => SpdmPalKeyExAlgo::Dhe,
+                    caliptra_mcu_spdm_codec::KeyExSel::Kem => SpdmPalKeyExAlgo::Kem,
+                };
+                let saved = session
+                    .key_schedule
+                    .data_secrets_and_seqs()
+                    .map(
+                        |(req_secret, rsp_secret, req_seq, rsp_seq)| PersistedSession {
+                            session_id,
+                            version: session.negotiated.version.to_u8(),
+                            asym_algo: session.negotiated.asym_algo,
+                            other_param_sel: session.negotiated.other_param_sel.into_bits(),
+                            key_ex_algo,
+                            peer_cap_flags: session.negotiated.peer_cap_flags.into_bits(),
+                            peer_data_transfer_size: session.negotiated.peer_data_transfer_size,
+                            peer_max_spdm_msg_size: session.negotiated.peer_max_spdm_msg_size,
+                            request_data_secret: req_secret.clone(),
+                            response_data_secret: rsp_secret.clone(),
+                            request_seq: req_seq,
+                            response_seq: rsp_seq,
+                        },
+                    )
+                    .and_then(|persisted| pal.save_session(&persisted).ok())
+                    .and_then(|()| {
+                        state
+                            .transcript
+                            .vca
+                            .as_ref()
+                            .and_then(|vca| pal.save_vca(vca).ok())
+                    })
+                    .is_some();
+                if !saved {
+                    session.negotiated.termination_policy = false;
+                    let _ = pal.remove_session(session_id);
+                }
+            }
             return Ok(rsp);
         }
         ReqRespCode::END_SESSION => {
             let session = sessions.find_mut(session_id).ok_or(SPDM_UNSPECIFIED)?;
+            let termination_policy = session.negotiated.termination_policy;
             let end_session_ack = end_session::handle_end_session(version, spdm_msg)?;
             let rsp = encrypt_secured_spdm_response(
                 pal,
@@ -880,27 +1159,37 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
                 &end_session_ack,
             )
             .await?;
+            if termination_policy {
+                let _ = pal.remove_session(session_id);
+            }
             sessions.remove_and_destroy(session_id);
             return Ok(rsp);
         }
-        ReqRespCode::GET_DIGESTS => digests::handle_get_digests(state, pal, io, spdm_msg).await?,
+        _ => {}
+    }
+
+    let saved_conn = SavedConnNegotiation::save_and_apply(state, negotiated, pal);
+
+    let inner_res = match spdm_hdr.code {
+        ReqRespCode::GET_DIGESTS => digests::handle_get_digests(state, pal, io, spdm_msg).await,
         ReqRespCode::GET_CERTIFICATE => {
-            certificate::handle_get_certificate(state, pal, io, spdm_msg).await?
+            certificate::handle_get_certificate(state, pal, io, spdm_msg).await
         }
         ReqRespCode::GET_MEASUREMENTS => {
-            measurements::handle_get_measurements_req(state, pal, io, spdm_msg).await?
+            measurements::handle_get_measurements_req(state, pal, io, spdm_msg).await
         }
         ReqRespCode::VENDOR_DEFINED_REQUEST => {
-            vendor_defined::handle_vendor_defined_request(vdm, state, pal, io, spdm_msg, true)
-                .await?
+            vendor_defined::handle_vendor_defined_request(vdm, state, pal, io, spdm_msg, true).await
         }
-        ReqRespCode::CHUNK_GET => {
-            let chunk_rsp = chunk::handle_chunk_get(state, pal, io, spdm_msg).await?;
-            let spdm_len = chunk_rsp.len().checked_sub(head).ok_or(SPDM_UNSPECIFIED)?;
-            (chunk_rsp, spdm_len)
-        }
+        ReqRespCode::CHUNK_GET => match chunk::handle_chunk_get(state, pal, io, spdm_msg).await {
+            Ok(chunk_rsp) => {
+                let spdm_len = chunk_rsp.len().checked_sub(head).ok_or(SPDM_UNSPECIFIED)?;
+                Ok((chunk_rsp, spdm_len))
+            }
+            Err(e) => Err(e),
+        },
         ReqRespCode::CHUNK_SEND => {
-            let chunk_send_ack = chunk::handle_chunk_send(
+            match chunk::handle_chunk_send(
                 state,
                 sessions,
                 pal,
@@ -910,20 +1199,28 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
                 Some(session_id),
                 session_state == SessionState::Established,
             )
-            .await?;
-            let spdm_len = chunk_send_ack
-                .len()
-                .checked_sub(head)
-                .ok_or(SPDM_UNSPECIFIED)?;
-            (chunk_send_ack, spdm_len)
+            .await
+            {
+                Ok(chunk_send_ack) => {
+                    let spdm_len = chunk_send_ack
+                        .len()
+                        .checked_sub(head)
+                        .ok_or(SPDM_UNSPECIFIED)?;
+                    Ok((chunk_send_ack, spdm_len))
+                }
+                Err(e) => Err(e),
+            }
         }
-        _ => return Err(SPDM_UNSUPPORTED_REQUEST.with_data(spdm_hdr.code.0)),
+        _ => Err(SPDM_UNSUPPORTED_REQUEST.with_data(spdm_hdr.code.0)),
     };
 
+    saved_conn.restore(state);
+
+    let (response, spdm_len) = inner_res?;
     let end = head.checked_add(spdm_len).ok_or(SPDM_UNSPECIFIED)?;
     let spdm_rsp = response.get(head..end).ok_or(SPDM_UNSPECIFIED)?;
     let session = sessions.find_mut(session_id).ok_or(SPDM_UNSPECIFIED)?;
-    encrypt_secured_spdm_response(
+    let rsp = encrypt_secured_spdm_response(
         pal,
         io,
         session,
@@ -932,7 +1229,20 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
         response_key_type,
         spdm_rsp,
     )
-    .await
+    .await?;
+    if session.negotiated.termination_policy && session.state == SessionState::Established {
+        let (req_seq, rsp_seq) = session.key_schedule.data_seq_numbers();
+        if pal
+            .update_seq_numbers(session_id, req_seq, rsp_seq)
+            .is_err()
+        {
+            let _ = pal.remove_session(session_id);
+            sessions.remove_and_destroy(session_id);
+            cleanup_terminated_session_large_msg_ctx(state, pal, io, vdm, session_id).await;
+            return Err(SpdmError::no_response());
+        }
+    }
+    Ok(rsp)
 }
 
 fn validate_message_allowed_phase(

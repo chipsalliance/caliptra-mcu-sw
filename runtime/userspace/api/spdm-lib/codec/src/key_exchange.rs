@@ -27,6 +27,15 @@ pub const KEY_EXCHANGE_RANDOM_DATA_LEN: usize = 32;
 /// Fixed KEY_EXCHANGE_RSP body bytes before `ExchangeData`.
 pub const KEY_EXCHANGE_RSP_FIXED_BODY_SIZE: usize = 6 + KEY_EXCHANGE_RANDOM_DATA_LEN;
 
+/// Session policy bit 0: `TerminationPolicy`.
+///
+/// When clear (`0`), a firmware or configuration update terminates the session.
+/// When set (`1`), the responder may retain the session across a runtime update.
+pub const SESSION_POLICY_TERMINATION_POLICY: u8 = 0x01;
+
+/// Session policy bit 1: `EventAllPolicy`.
+pub const SESSION_POLICY_EVENT_ALL_POLICY: u8 = 0x02;
+
 // ---- Request ---------------------------------------------------------------
 
 /// KEY_EXCHANGE request fixed prefix (after SPDM header, before variable fields).
@@ -57,6 +66,18 @@ impl KeyExchangeReqBodyFixed {
     #[inline]
     pub fn req_session_id_u16(&self) -> u16 {
         u16::from_le_bytes(self.req_session_id)
+    }
+
+    /// Returns `true` when `TerminationPolicy` (bit 0 of `session_policy`) is set.
+    #[inline]
+    pub const fn termination_policy(&self) -> bool {
+        (self.session_policy & SESSION_POLICY_TERMINATION_POLICY) != 0
+    }
+
+    /// Returns `true` when `EventAllPolicy` (bit 1 of `session_policy`) is set.
+    #[inline]
+    pub const fn event_all_policy(&self) -> bool {
+        (self.session_policy & SESSION_POLICY_EVENT_ALL_POLICY) != 0
     }
 }
 

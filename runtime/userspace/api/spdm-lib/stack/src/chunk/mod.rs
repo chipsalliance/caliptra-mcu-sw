@@ -238,6 +238,10 @@ impl<L: core::ops::DerefMut<Target = [u8]>> LargeMessageCtx<L> {
         matches!(self.mode, LargeMessageMode::Request(_)) && self.state.in_use
     }
 
+    pub fn request_session_id(&self) -> Option<u32> {
+        self.state.session_id
+    }
+
     pub(crate) fn active_request(&self) -> Option<&ActiveLargeRequest> {
         match &self.mode {
             LargeMessageMode::Request(active) if self.state.in_use => Some(active),
