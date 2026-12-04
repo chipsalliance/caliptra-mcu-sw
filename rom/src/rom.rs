@@ -145,15 +145,20 @@ mod soc_config_tests {
     use super::*;
     use core::mem::{align_of, size_of};
     use std::boxed::Box;
+    use tock_registers::fields::FieldValue;
 
     fn soc() -> Soc {
-        soc_with_hw_config(0)
+        soc_with_hw_config(None)
     }
 
-    fn soc_with_hw_config(hw_config: u32) -> Soc {
+    fn soc_with_hw_config(
+        hw_config: Option<FieldValue<u32, soc::bits::CptraHwConfig::Register>>,
+    ) -> Soc {
         assert_eq!(align_of::<soc::regs::Soc>(), align_of::<u32>());
         let words = Box::leak(Box::new([0u32; size_of::<soc::regs::Soc>() / 4]));
-        words[core::mem::offset_of!(soc::regs::Soc, cptra_hw_config) / 4] = hw_config;
+        if let Some(hw_config) = hw_config {
+            words[core::mem::offset_of!(soc::regs::Soc, cptra_hw_config) / 4] = hw_config.value;
+        }
         Soc::new(unsafe { StaticRef::new(words.as_ptr().cast()) })
     }
 
@@ -271,7 +276,7 @@ mod soc_config_tests {
             (false, Some(profile), existing),
         ] {
             let hw_config = soc::bits::CptraHwConfig::DualItrngEn.val(u32::from(dual));
-            let soc = soc_with_hw_config(hw_config.value);
+            let soc = soc_with_hw_config(Some(hw_config));
             soc.registers.cptra_i_trng1_entropy_config_0.set(existing.0);
             soc.registers.cptra_i_trng1_entropy_config_1.set(existing.1);
             soc.registers.cptra_i_trng1_entropy_config_2.set(existing.2);
