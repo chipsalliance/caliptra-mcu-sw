@@ -1,0 +1,741 @@
+// Licensed under the Apache-2.0 license
+
+//! The OCP LOCK endorsement certificate, built from fixed DER pieces plus the serial number,
+//! public key and signature. The bytes equal the `der` encoding it replaced (see `tests`).
+
+use super::{
+    EndorsementAlgorithm, HpkeAlgorithms, OcpLock, OcpLockGetHpkePubKeyResp,
+    MLKEM1024_ENCAPS_KEY_SIZE, OCP_LOCK_MAX_HPKE_PUBKEY_LEN,
+};
+use crate::error::{CaliptraApiError, CaliptraApiResult, OcpLockError};
+use core::mem::{offset_of, size_of};
+
+/// The TBS is written after room for the longest outer header (`30 82 LL LL`).
+pub(super) const TBS_START: usize = 4;
+
+pub(super) const PUB_KEY_RESP_LEN: usize = size_of::<OcpLockGetHpkePubKeyResp>();
+const PUB_KEY_LEN_OFF: usize = offset_of!(OcpLockGetHpkePubKeyResp, pub_key_len);
+const PUB_KEY_OFF: usize = offset_of!(OcpLockGetHpkePubKeyResp, pub_key);
+
+const P384_SCALAR_SIZE: usize = OcpLock::<'static>::P384_SCALAR_SIZE;
+const P384_SIGNATURE_SIZE: usize = OcpLock::<'static>::P384_SIGNATURE_SIZE;
+
+/// `[0] EXPLICIT INTEGER` v3.
+const VERSION: [u8; 5] = [0xA0, 0x03, 0x02, 0x01, OcpLock::<'static>::X509_VERSION_3];
+
+/// AlgorithmIdentifier ecdsa-with-SHA384 and id-ml-dsa-87, both without parameters.
+const ALG_ECDSA_SHA384: [u8; 12] = [
+    0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03,
+];
+const ALG_ML_DSA_87: [u8; 13] = [
+    0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+];
+
+/// SubjectPublicKeyInfo algorithms: id-ecPublicKey with secp384r1, ML-KEM-1024
+/// (2.16.840.1.101.3.4.4.3) and the ML-KEM-1024 + ECDH-P384 hybrid (1.3.6.1.5.5.7.6.63).
+const SPKI_EC_P384: [u8; 18] = [
+    0x30, 0x10, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x05, 0x2B, 0x81, 0x04,
+    0x00, 0x22,
+];
+const SPKI_ML_KEM_1024: [u8; 13] = [
+    0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x03,
+];
+const SPKI_HYBRID: [u8; 12] = [
+    0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x3F,
+];
+
+// TODO(clundin): Get issuer from DPE Certify Key
+const ISSUER: [u8; OcpLock::<'static>::ENDORSEMENT_CERT_ISSUER_CN.len() + 13] =
+    cn_name(OcpLock::<'static>::ENDORSEMENT_CERT_ISSUER_CN);
+// TODO(clundin): Use a newer date ?
+/// `VALIDITY_NOT_BEFORE` and `VALIDITY_NOT_AFTER` as two GeneralizedTimes.
+const VALIDITY: [u8; 36] = validity(
+    OcpLock::<'static>::VALIDITY_NOT_BEFORE,
+    OcpLock::<'static>::VALIDITY_NOT_AFTER,
+);
+const SUBJECT: [u8; OcpLock::<'static>::ENDORSEMENT_CERT_CN.len() + 13] =
+    cn_name(OcpLock::<'static>::ENDORSEMENT_CERT_CN);
+
+/// `[3]` extensions: TCG HPKE identifiers (KDF 2, AEAD 2), then critical BasicConstraints {}
+/// and critical KeyUsage keyEncipherment. Byte `EXT_KEM_ID` is the KEM id.
+const EXTENSIONS: [u8; 57] = [
+    0xA3, 0x37, 0x30, 0x35, 0x30, 0x15, 0x06, 0x06, 0x67, 0x81, 0x05, 0x15, 0x01, 0x01, 0x04, 0x0B,
+    0x30, 0x09, 0x02, 0x01, 0x00, 0x02, 0x01, 0x02, 0x02, 0x01, 0x02, 0x30, 0x0C, 0x06, 0x03, 0x55,
+    0x1D, 0x13, 0x01, 0x01, 0xFF, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F,
+    0x01, 0x01, 0xFF, 0x04, 0x04, 0x03, 0x02, 0x00, 0x20,
+];
+const EXT_KEM_ID: usize = 20;
+// The KeyUsage bits above are `KEY_USAGE_KEY_ENCIPHERMENT`.
+const _: () = assert!(
+    OcpLock::<'static>::KEY_USAGE_KEY_ENCIPHERMENT.len() == 1
+        && OcpLock::<'static>::KEY_USAGE_KEY_ENCIPHERMENT[0] == EXTENSIONS[EXTENSIONS.len() - 1]
+);
+
+/// Name with one RDN holding a UTF8String commonName.
+const fn cn_name<const N: usize>(cn: &[u8]) -> [u8; N] {
+    let len = cn.len();
+    assert!(N == len + 13 && len + 11 < 0x80);
+    let hdr = [
+        0x30,
+        (len + 11) as u8,
+        0x31,
+        (len + 9) as u8,
+        0x30,
+        (len + 7) as u8,
+        0x06,
+        0x03,
+        0x55,
+        0x04,
+        0x03,
+        0x0C,
+        len as u8,
+    ];
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = if i < hdr.len() {
+            hdr[i]
+        } else {
+            cn[i - hdr.len()]
+        };
+        i += 1;
+    }
+    out
+}
+
+/// `SEQUENCE { GeneralizedTime, GeneralizedTime }`: `YYYY-MM-DDTHH:MM:SSZ` without '-', 'T', ':'.
+const fn validity(not_before: &str, not_after: &str) -> [u8; 36] {
+    assert!(not_before.len() == 20 && not_after.len() == 20);
+    let parts: [&[u8]; 4] = [
+        &[0x30, 0x22, 0x18, 0x0F],
+        not_before.as_bytes(),
+        &[0x18, 0x0F],
+        not_after.as_bytes(),
+    ];
+    let mut out = [0u8; 36];
+    let (mut p, mut n) = (0, 0);
+    while p < parts.len() {
+        let mut i = 0;
+        while i < parts[p].len() {
+            if !matches!(parts[p][i], b'-' | b'T' | b':') {
+                out[n] = parts[p][i];
+                n += 1;
+            }
+            i += 1;
+        }
+        p += 1;
+    }
+    assert!(n == out.len());
+    out
+}
+
+fn cert_format_error() -> CaliptraApiError {
+    CaliptraApiError::OcpLock(OcpLockError::RUNTIME_HPKE_INVALID_CERT_FORMAT)
+}
+
+fn sig_alg_id(alg: EndorsementAlgorithm) -> &'static [u8] {
+    match alg {
+        EndorsementAlgorithm::EcdsaP384Sha384 => &ALG_ECDSA_SHA384,
+        EndorsementAlgorithm::MlDsa87 => &ALG_ML_DSA_87,
+    }
+}
+
+/// Size of a minimal DER header for `len` content bytes; `DerWriter` writes up to 0xFFFF.
+fn header_len(len: usize) -> usize {
+    match len {
+        0..=0x7F => 2,
+        0x80..=0xFF => 3,
+        0x100..=0xFFFF => 4,
+        _ => 5,
+    }
+}
+
+fn tlv_len(len: usize) -> usize {
+    header_len(len) + len
+}
+
+/// Big-endian unsigned value without redundant leading zeros, as `der::asn1::UintRef` keeps it.
+fn strip_zeros(mut v: &[u8]) -> &[u8] {
+    while let [0, rest @ ..] = v {
+        if rest.is_empty() {
+            break;
+        }
+        v = rest;
+    }
+    v
+}
+
+/// INTEGER content length of `v`: a 0x00 goes first when the top bit is set.
+fn uint_len(v: &[u8]) -> usize {
+    let v = strip_zeros(v);
+    v.len() + usize::from(v.first().is_some_and(|b| *b >= 0x80))
+}
+
+struct DerWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl DerWriter<'_> {
+    fn put(&mut self, bytes: &[u8]) -> CaliptraApiResult<()> {
+        let end = self.pos + bytes.len();
+        self.buf
+            .get_mut(self.pos..end)
+            .ok_or_else(cert_format_error)?
+            .copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+
+    fn header(&mut self, tag: u8, len: usize) -> CaliptraApiResult<()> {
+        let [_, _, hi, lo] = (len as u32).to_be_bytes();
+        match header_len(len) {
+            2 => self.put(&[tag, lo]),
+            3 => self.put(&[tag, 0x81, lo]),
+            4 => self.put(&[tag, 0x82, hi, lo]),
+            _ => Err(cert_format_error()),
+        }
+    }
+
+    fn uint(&mut self, v: &[u8]) -> CaliptraApiResult<()> {
+        let v = strip_zeros(v);
+        let len = uint_len(v);
+        self.header(0x02, len)?;
+        if len > v.len() {
+            self.put(&[0])?;
+        }
+        self.put(v)
+    }
+}
+
+/// Where the GET_HPKE_PUB_KEY response goes: the 4-byte aligned tail of a `buf_len` buffer.
+pub(super) fn pub_key_resp_offset(buf_len: usize) -> CaliptraApiResult<usize> {
+    let off = buf_len
+        .checked_sub(PUB_KEY_RESP_LEN)
+        .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+    Ok(off & !3)
+}
+
+/// Where the signer writes: the 4-byte aligned end of the TBS.
+pub(super) fn sig_offset(tbs_end: usize) -> usize {
+    (tbs_end + 3) & !3
+}
+
+/// Moves the public key from the GET_HPKE_PUB_KEY response at `rsp_off` to its place in the
+/// TBS, then writes the rest of the TBS around it from `TBS_START`. Returns the TBS end.
+pub(super) fn write_tbs(
+    buf: &mut [u8],
+    rsp_off: usize,
+    hpke_alg: &HpkeAlgorithms,
+    sig_alg: EndorsementAlgorithm,
+    serial: &[u8; 20],
+) -> CaliptraApiResult<usize> {
+    let pk_len = buf
+        .get(rsp_off + PUB_KEY_LEN_OFF..)
+        .and_then(|b| b.first_chunk::<4>())
+        .map(|b| u32::from_le_bytes(*b) as usize)
+        .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+    if pk_len > OCP_LOCK_MAX_HPKE_PUBKEY_LEN {
+        return Err(CaliptraApiError::OcpLock(
+            OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
+        ));
+    }
+    let (spki_alg, kem_id): (&[u8], u8) = match *hpke_alg {
+        HpkeAlgorithms::ECDH_P384_HKDF_SHA384_AES_256_GCM => (&SPKI_EC_P384, 0x11),
+        HpkeAlgorithms::ML_KEM_1024_HKDF_SHA384_AES_256_GCM => (&SPKI_ML_KEM_1024, 0x42),
+        HpkeAlgorithms::ML_KEM_1024_ECDH_P384_HKDF_SHA384_AES_256_GCM => {
+            if pk_len < MLKEM1024_ENCAPS_KEY_SIZE + OcpLock::<'static>::P384_PUB_KEY_SIZE {
+                return Err(CaliptraApiError::OcpLock(
+                    OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
+                ));
+            }
+            (&SPKI_HYBRID, 0x51)
+        }
+        _ => {
+            return Err(CaliptraApiError::OcpLock(
+                OcpLockError::RUNTIME_HPKE_UNSUPPORTED_ALGORITHM,
+            ))
+        }
+    };
+    let sig_alg = sig_alg_id(sig_alg);
+    // BIT STRING content: the unused-bits octet, then the key.
+    let key_bits = pk_len + 1;
+    let spki = spki_alg.len() + tlv_len(key_bits);
+    let tbs = VERSION.len()
+        + tlv_len(uint_len(serial))
+        + sig_alg.len()
+        + ISSUER.len()
+        + VALIDITY.len()
+        + SUBJECT.len()
+        + tlv_len(spki)
+        + EXTENSIONS.len();
+    let tbs_end = TBS_START + tlv_len(tbs);
+    let pk_src = rsp_off + PUB_KEY_OFF;
+    if tbs_end > buf.len() || pk_src + pk_len > buf.len() {
+        return Err(CaliptraApiError::InvalidArgBufferTooSmall);
+    }
+    // The key moves first; the TBS then overwrites what is left of the response.
+    let pk_off = tbs_end - EXTENSIONS.len() - pk_len;
+    buf.copy_within(pk_src..pk_src + pk_len, pk_off);
+
+    let mut w = DerWriter {
+        buf,
+        pos: TBS_START,
+    };
+    w.header(0x30, tbs)?;
+    w.put(&VERSION)?;
+    w.uint(serial)?;
+    w.put(sig_alg)?;
+    w.put(&ISSUER)?;
+    w.put(&VALIDITY)?;
+    w.put(&SUBJECT)?;
+    w.header(0x30, spki)?;
+    w.put(spki_alg)?;
+    w.header(0x03, key_bits)?;
+    w.put(&[0])?;
+    w.pos += pk_len;
+    let mut ext = EXTENSIONS;
+    ext[EXT_KEM_ID] = kem_id;
+    w.put(&ext)?;
+    Ok(w.pos)
+}
+
+/// Moves the signature the signer left at `sig_off` behind the TBS, adds signatureAlgorithm and
+/// the outer header, zeroes the rest of `buf` and returns the certificate length.
+pub(super) fn finish_cert(
+    buf: &mut [u8],
+    tbs_end: usize,
+    sig_off: usize,
+    sig_len: usize,
+    alg: EndorsementAlgorithm,
+) -> CaliptraApiResult<usize> {
+    let alg_id = sig_alg_id(alg);
+    let sig_end = sig_off + sig_len;
+    let mut w = DerWriter { buf, pos: tbs_end };
+    match alg {
+        EndorsementAlgorithm::EcdsaP384Sha384 => {
+            // r || s are copied out first: their DER form overlaps where the signer put them.
+            let rs = *w
+                .buf
+                .get(sig_off..sig_end)
+                .and_then(|s| s.first_chunk::<P384_SIGNATURE_SIZE>())
+                .ok_or_else(cert_format_error)?;
+            let (r, s) = rs.split_at(P384_SCALAR_SIZE);
+            let seq = tlv_len(uint_len(r)) + tlv_len(uint_len(s));
+            w.put(alg_id)?;
+            w.header(0x03, 1 + tlv_len(seq))?;
+            w.put(&[0])?;
+            w.header(0x30, seq)?;
+            w.uint(r)?;
+            w.uint(s)?;
+        }
+        EndorsementAlgorithm::MlDsa87 => {
+            let bits = sig_len + 1;
+            let dst = tbs_end + alg_id.len() + header_len(bits) + 1;
+            if sig_end > w.buf.len() || dst + sig_len > w.buf.len() {
+                return Err(cert_format_error());
+            }
+            w.buf.copy_within(sig_off..sig_end, dst);
+            w.put(alg_id)?;
+            w.header(0x03, bits)?;
+            w.put(&[0])?;
+            w.pos += sig_len;
+        }
+    }
+    let end = w.pos;
+    let body = end - TBS_START;
+    let start = TBS_START
+        .checked_sub(header_len(body))
+        .ok_or_else(cert_format_error)?;
+    w.pos = start;
+    w.header(0x30, body)?;
+    let buf = w.buf;
+    buf.copy_within(start..end, 0);
+    let cert_len = end - start;
+    buf.get_mut(cert_len..)
+        .ok_or_else(cert_format_error)?
+        .fill(0);
+    Ok(cert_len)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::ocp_lock::{
+        AttributeTypeAndValue, BasicConstraints, Certificate, EcdsaSignature, Extension,
+        HpkeIdentifiers, TbsCertificate, Validity, ID_ML_DSA_87, SHA384_HASH_SIZE,
+    };
+    use crate::sha::HASH_ALL_STAGED_WORK_SIZE;
+    use const_oid::db::rfc5912::{ECDSA_WITH_SHA_384, ID_EC_PUBLIC_KEY, SECP_384_R_1};
+    use core::str::FromStr;
+    use der::{
+        asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, SetOf, UintRef},
+        AnyRef, DateTime, Decode, Encode, Tag,
+    };
+    use spki::{AlgorithmIdentifier, SubjectPublicKeyInfo};
+    use std::vec::Vec;
+
+    type Ocp = OcpLock<'static>;
+
+    /// The app's buffer (`OCP_LOCK_IN_PLACE_SIGN_RESP_DATA_SIZE` in mcu-mbox-lib).
+    const BUF_LEN: usize = 11_828;
+
+    const ECDH: HpkeAlgorithms = HpkeAlgorithms::ECDH_P384_HKDF_SHA384_AES_256_GCM;
+    const MLKEM: HpkeAlgorithms = HpkeAlgorithms::ML_KEM_1024_HKDF_SHA384_AES_256_GCM;
+    const HYBRID: HpkeAlgorithms = HpkeAlgorithms::ML_KEM_1024_ECDH_P384_HKDF_SHA384_AES_256_GCM;
+    const KEYS: [(HpkeAlgorithms, usize); 3] = [
+        (ECDH, Ocp::P384_PUB_KEY_SIZE),
+        (MLKEM, MLKEM1024_ENCAPS_KEY_SIZE),
+        (HYBRID, OCP_LOCK_MAX_HPKE_PUBKEY_LEN),
+    ];
+    const SIG_ALGS: [EndorsementAlgorithm; 2] = [
+        EndorsementAlgorithm::EcdsaP384Sha384,
+        EndorsementAlgorithm::MlDsa87,
+    ];
+    const SERIAL: [u8; 20] = [0x7F; 20];
+
+    // The previous `get_hpke_public_key_x509` encoding, kept as the reference.
+    const TCG_HPKE_IDENTIFIERS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.23.133.21.1.1");
+    const ID_ALG_ML_KEM_1024: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.4.3");
+    const ID_ALG_HYBRID_MLKEM_1024_ECDH_P384: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.6.63");
+    const ID_CE_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+    const ID_CE_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+
+    fn strip_leading_zeros(mut bytes: &[u8]) -> &[u8] {
+        while !bytes.is_empty() && bytes[0] == 0 {
+            bytes = &bytes[1..];
+        }
+        if bytes.is_empty() {
+            &[0]
+        } else {
+            bytes
+        }
+    }
+
+    fn encode_subject_name<'a>(cn: &[u8], buf: &'a mut [u8]) -> CaliptraApiResult<AnyRef<'a>> {
+        let cn_oid = ObjectIdentifier::new_unwrap("2.5.4.3"); // Common Name
+        let cn_val = AnyRef::new(Tag::Utf8String, cn)?;
+        let atav = AttributeTypeAndValue {
+            oid: cn_oid,
+            value: cn_val,
+        };
+        let rdn = SetOf::try_from([atav])?;
+        let subject_name = [rdn];
+
+        let mut writer = der::SliceWriter::new(buf);
+        writer.encode(&subject_name)?;
+        let len: usize = subject_name.encoded_len()?.try_into()?;
+        let bytes = &buf[..len];
+        Ok(AnyRef::from_der(bytes)?)
+    }
+
+    /// Returns (TBS, certificate) as the `der` encoders produced them.
+    fn der_cert(
+        hpke_algorithm: &HpkeAlgorithms,
+        sig_alg: EndorsementAlgorithm,
+        serial: &[u8; 20],
+        pub_key: &[u8],
+        sig_buf: &[u8],
+    ) -> CaliptraApiResult<(Vec<u8>, Vec<u8>)> {
+        let spki = match *hpke_algorithm {
+            HpkeAlgorithms::ECDH_P384_HKDF_SHA384_AES_256_GCM => SubjectPublicKeyInfo {
+                algorithm: AlgorithmIdentifier {
+                    oid: ID_EC_PUBLIC_KEY,
+                    parameters: Some(AnyRef::from(&SECP_384_R_1)),
+                },
+                subject_public_key: BitStringRef::new(0, pub_key)?,
+            },
+            HpkeAlgorithms::ML_KEM_1024_HKDF_SHA384_AES_256_GCM => SubjectPublicKeyInfo {
+                algorithm: AlgorithmIdentifier {
+                    oid: ID_ALG_ML_KEM_1024,
+                    parameters: None,
+                },
+                subject_public_key: BitStringRef::new(0, pub_key)?,
+            },
+            HpkeAlgorithms::ML_KEM_1024_ECDH_P384_HKDF_SHA384_AES_256_GCM => {
+                if pub_key.len() < MLKEM1024_ENCAPS_KEY_SIZE + Ocp::P384_PUB_KEY_SIZE {
+                    return Err(CaliptraApiError::OcpLock(
+                        OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
+                    ));
+                }
+                SubjectPublicKeyInfo {
+                    algorithm: AlgorithmIdentifier {
+                        oid: ID_ALG_HYBRID_MLKEM_1024_ECDH_P384,
+                        parameters: None,
+                    },
+                    subject_public_key: BitStringRef::new(0, pub_key)?,
+                }
+            }
+            _ => Err(CaliptraApiError::OcpLock(
+                OcpLockError::RUNTIME_HPKE_UNSUPPORTED_ALGORITHM,
+            ))?,
+        };
+
+        let mut subject_der = [0u8; Ocp::SUBJECT_DER_BUF_SIZE];
+        let subject = encode_subject_name(Ocp::ENDORSEMENT_CERT_CN, &mut subject_der)?;
+        let mut issuer_der = [0u8; Ocp::ISSUER_DER_BUF_SIZE];
+        let issuer = encode_subject_name(Ocp::ENDORSEMENT_CERT_ISSUER_CN, &mut issuer_der)?;
+
+        let hpke_idents = HpkeIdentifiers::try_from(hpke_algorithm.clone())?;
+        let mut hpke_idents_der = [0u8; Ocp::HPKE_IDENTS_DER_BUF_SIZE];
+        let mut writer = der::SliceWriter::new(&mut hpke_idents_der);
+        writer.encode(&hpke_idents)?;
+        let hpke_idents_der_len: usize = hpke_idents.encoded_len()?.try_into()?;
+
+        let basic_constraints = BasicConstraints {
+            ca: None,
+            path_len: None,
+        };
+        let mut bc_der = [0u8; Ocp::BASIC_CONSTRAINTS_DER_BUF_SIZE];
+        let mut writer = der::SliceWriter::new(&mut bc_der);
+        writer.encode(&basic_constraints)?;
+        let bc_der_len: usize = basic_constraints.encoded_len()?.try_into()?;
+
+        let key_usage = BitStringRef::new(0, Ocp::KEY_USAGE_KEY_ENCIPHERMENT)?;
+        let mut ku_der = [0u8; Ocp::KEY_USAGE_DER_BUF_SIZE];
+        let mut writer = der::SliceWriter::new(&mut ku_der);
+        writer.encode(&key_usage)?;
+        let ku_der_len: usize = key_usage.encoded_len()?.try_into()?;
+
+        let tbs = TbsCertificate {
+            version: Ocp::X509_VERSION_3,
+            serial_number: UintRef::new(serial)?,
+            signature: AlgorithmIdentifier {
+                oid: sig_alg.signature_oid(),
+                parameters: None,
+            },
+            issuer,
+            validity: Validity {
+                not_before: GeneralizedTime::from_date_time(DateTime::from_str(
+                    Ocp::VALIDITY_NOT_BEFORE,
+                )?),
+                not_after: GeneralizedTime::from_date_time(DateTime::from_str(
+                    Ocp::VALIDITY_NOT_AFTER,
+                )?),
+            },
+            subject,
+            subject_public_key_info: spki,
+            extensions: Some([
+                Extension {
+                    extn_id: TCG_HPKE_IDENTIFIERS,
+                    critical: false,
+                    extn_value: &hpke_idents_der[..hpke_idents_der_len],
+                },
+                Extension {
+                    extn_id: ID_CE_BASIC_CONSTRAINTS,
+                    critical: true,
+                    extn_value: &bc_der[..bc_der_len],
+                },
+                Extension {
+                    extn_id: ID_CE_KEY_USAGE,
+                    critical: true,
+                    extn_value: &ku_der[..ku_der_len],
+                },
+            ]),
+        };
+        let mut tbs_der = std::vec![0u8; BUF_LEN];
+        let tbs_der = tbs.encode_to_slice(&mut tbs_der)?.to_vec();
+
+        let mut sig_der = [0u8; Ocp::SIGNATURE_DER_BUF_SIZE];
+        let cert = match sig_alg {
+            EndorsementAlgorithm::EcdsaP384Sha384 => {
+                let r_stripped = strip_leading_zeros(&sig_buf[..Ocp::P384_SCALAR_SIZE]);
+                let s_stripped =
+                    strip_leading_zeros(&sig_buf[Ocp::P384_SCALAR_SIZE..Ocp::P384_SIGNATURE_SIZE]);
+                let sig = EcdsaSignature {
+                    r: UintRef::new(r_stripped)?,
+                    s: UintRef::new(s_stripped)?,
+                };
+                let mut writer = der::SliceWriter::new(&mut sig_der);
+                writer.encode(&sig)?;
+                let sig_der_len: usize = sig.encoded_len()?.try_into()?;
+                Certificate {
+                    tbs_certificate: tbs,
+                    signature_algorithm: AlgorithmIdentifier {
+                        oid: ECDSA_WITH_SHA_384,
+                        parameters: None,
+                    },
+                    signature: BitStringRef::new(0, &sig_der[..sig_der_len])?,
+                }
+            }
+            EndorsementAlgorithm::MlDsa87 => Certificate {
+                tbs_certificate: tbs,
+                signature_algorithm: AlgorithmIdentifier {
+                    oid: ID_ML_DSA_87,
+                    parameters: None,
+                },
+                signature: BitStringRef::new(0, sig_buf)?,
+            },
+        };
+        let mut cert_der = std::vec![0u8; BUF_LEN];
+        let cert_der = cert.encode_to_slice(&mut cert_der)?.to_vec();
+        Ok((tbs_der, cert_der))
+    }
+
+    /// Drives `write_tbs` and `finish_cert` the way `get_hpke_public_key_x509` does, with stale
+    /// bytes wherever the mailbox, CM_SHA staging and the signer leave them.
+    fn template_cert(
+        hpke_alg: &HpkeAlgorithms,
+        sig_alg: EndorsementAlgorithm,
+        serial: &[u8; 20],
+        pub_key_len: u32,
+        pub_key: &[u8],
+        sig: &[u8],
+        buf: &mut [u8],
+    ) -> CaliptraApiResult<(Vec<u8>, usize)> {
+        buf.fill(0xEE);
+        let rsp_off = pub_key_resp_offset(buf.len())?;
+        let rsp = &mut buf[rsp_off..rsp_off + PUB_KEY_RESP_LEN];
+        rsp.fill(0);
+        rsp[PUB_KEY_LEN_OFF..PUB_KEY_LEN_OFF + 4].copy_from_slice(&pub_key_len.to_le_bytes());
+        rsp[PUB_KEY_OFF..PUB_KEY_OFF + pub_key.len()].copy_from_slice(pub_key);
+        let tbs_end = write_tbs(buf, rsp_off, hpke_alg, sig_alg, serial)?;
+        // The bytes CM_SHA hashes and the signer signs.
+        let tbs = buf[TBS_START..tbs_end].to_vec();
+        let sig_off = sig_offset(tbs_end);
+        buf[tbs_end..].fill(0x5A);
+        buf[sig_off..sig_off + sig.len()].copy_from_slice(sig);
+        let cert_len = finish_cert(buf, tbs_end, sig_off, sig.len(), sig_alg)?;
+        Ok((tbs, cert_len))
+    }
+
+    fn check(
+        hpke_alg: &HpkeAlgorithms,
+        sig_alg: EndorsementAlgorithm,
+        serial: &[u8; 20],
+        pub_key: &[u8],
+        sig: &[u8],
+    ) {
+        let (want_tbs, want_cert) = der_cert(hpke_alg, sig_alg, serial, pub_key, sig).unwrap();
+        let len = pub_key.len() as u32;
+        // The app's buffer, then the smallest one that passes the size checks, where the key
+        // can move over its own response.
+        let tbs_end = TBS_START + want_tbs.len();
+        let min_len = (sig_offset(tbs_end) + sig.len() + SHA384_HASH_SIZE)
+            .max(tbs_end + HASH_ALL_STAGED_WORK_SIZE + SHA384_HASH_SIZE)
+            .max(PUB_KEY_RESP_LEN);
+        for buf_len in [BUF_LEN, min_len] {
+            let mut buf = std::vec![0u8; buf_len];
+            let (tbs, n) =
+                template_cert(hpke_alg, sig_alg, serial, len, pub_key, sig, &mut buf).unwrap();
+            assert_eq!(tbs, want_tbs, "TBS, key {len}, buf {buf_len}");
+            assert_eq!(&buf[..n], &want_cert[..], "cert, key {len}, buf {buf_len}");
+            assert!(buf[n..].iter().all(|b| *b == 0));
+        }
+    }
+
+    fn signature(alg: EndorsementAlgorithm, fill: u8) -> Vec<u8> {
+        match alg {
+            EndorsementAlgorithm::EcdsaP384Sha384 => std::vec![fill; Ocp::P384_SIGNATURE_SIZE],
+            EndorsementAlgorithm::MlDsa87 => std::vec![fill; Ocp::MLDSA87_SIGNATURE_SIZE],
+        }
+    }
+
+    fn pub_key() -> Vec<u8> {
+        (0..OCP_LOCK_MAX_HPKE_PUBKEY_LEN).map(|i| i as u8).collect()
+    }
+
+    /// Every key length the response allows, so each header crosses its 0x80 / 0x100 boundary;
+    /// ECDSA with the shortest, a 48-byte and a padded 49-byte r and s.
+    #[test]
+    fn every_key_length_matches_der() {
+        let key = pub_key();
+        for sig_alg in SIG_ALGS {
+            let sigs: &[u8] = match sig_alg {
+                EndorsementAlgorithm::EcdsaP384Sha384 => &[0x00, 0x11, 0x80],
+                EndorsementAlgorithm::MlDsa87 => &[0xC3],
+            };
+            for fill in sigs {
+                let sig = signature(sig_alg, *fill);
+                for alg in [ECDH, MLKEM] {
+                    for len in 0..=key.len() {
+                        check(&alg, sig_alg, &SERIAL, &key[..len], &sig);
+                    }
+                }
+                check(&HYBRID, sig_alg, &SERIAL, &key, &sig);
+            }
+        }
+    }
+
+    #[test]
+    fn every_serial_shape_matches_der() {
+        let mut serials = std::vec![[0u8; 20], [0xFF; 20]];
+        for zeros in 0..20 {
+            for top in [0x01, 0x7F, 0x80, 0xFF] {
+                let mut serial = [0x5A; 20];
+                serial[..zeros].fill(0);
+                serial[zeros] = top;
+                serials.push(serial);
+            }
+        }
+        let key = pub_key();
+        for (alg, key_len) in KEYS {
+            for sig_alg in SIG_ALGS {
+                let sig = signature(sig_alg, 0x80);
+                for serial in &serials {
+                    check(&alg, sig_alg, serial, &key[..key_len], &sig);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_ecdsa_integer_shape_matches_der() {
+        let mut halves = std::vec![[0u8; 48], [0xFF; 48]];
+        for zeros in 0..48 {
+            for top in [0x01, 0x80] {
+                let mut half = [0x5A; 48];
+                half[..zeros].fill(0);
+                half[zeros] = top;
+                halves.push(half);
+            }
+        }
+        let key = pub_key();
+        let alg = EndorsementAlgorithm::EcdsaP384Sha384;
+        for (hpke_alg, key_len) in KEYS {
+            for half in &halves {
+                for (r, s) in [(half, &halves[2]), (&halves[2], half), (half, half)] {
+                    let sig = [&r[..], &s[..]].concat();
+                    check(&hpke_alg, alg, &SERIAL, &key[..key_len], &sig);
+                }
+            }
+        }
+    }
+
+    /// Expected errors, from the old code's checks.
+    #[test]
+    fn rejects_like_der() {
+        let key = pub_key();
+        let sig = signature(EndorsementAlgorithm::EcdsaP384Sha384, 0x11);
+        let empty = Err(CaliptraApiError::OcpLock(
+            OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
+        ));
+        let unsupported = Err(CaliptraApiError::OcpLock(
+            OcpLockError::RUNTIME_HPKE_UNSUPPORTED_ALGORITHM,
+        ));
+        let run = |alg: &HpkeAlgorithms, len: u32, buf: &mut [u8]| {
+            let sig_alg = EndorsementAlgorithm::EcdsaP384Sha384;
+            let key = &key[..(len as usize).min(key.len())];
+            template_cert(alg, sig_alg, &SERIAL, len, key, &sig, buf).map(|_| ())
+        };
+        let mut buf = std::vec![0u8; BUF_LEN];
+        let too_long = OCP_LOCK_MAX_HPKE_PUBKEY_LEN as u32 + 1;
+        assert_eq!(run(&ECDH, too_long, &mut buf[..]), empty);
+        assert_eq!(run(&HpkeAlgorithms::empty(), too_long, &mut buf[..]), empty);
+        assert_eq!(run(&HYBRID, too_long - 2, &mut buf[..]), empty);
+        assert_eq!(run(&HpkeAlgorithms::empty(), 97, &mut buf[..]), unsupported);
+        assert_eq!(run(&(ECDH | MLKEM), 97, &mut buf[..]), unsupported);
+        assert_eq!(
+            run(&HYBRID, too_long - 1, &mut buf[..PUB_KEY_RESP_LEN]),
+            Err(CaliptraApiError::InvalidArgBufferTooSmall)
+        );
+        assert_eq!(
+            pub_key_resp_offset(PUB_KEY_RESP_LEN - 1),
+            Err(CaliptraApiError::InvalidArgBufferTooSmall)
+        );
+    }
+}
