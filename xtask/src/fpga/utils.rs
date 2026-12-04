@@ -13,22 +13,33 @@ use caliptra_mcu_builder::PROJECT_ROOT;
 
 const BUILDER_IMAGE: &str = "ghcr.io/chipsalliance/caliptra-builder:latest";
 
-/// Check that host system has all the tools that the xtask FPGA flows depends on.
-pub fn check_host_dependencies() -> Result<()> {
+/// Check that the host has a container runtime (`podman` or `docker`).
+pub fn check_container_dependency() -> Result<()> {
     if Container::try_new().is_err() {
         bail!("Neither 'podman' nor 'docker' found on PATH. Please install one of them.");
     }
-    let tools = [
-        (
+    Ok(())
+}
+
+/// Check that the host has `rsync` on PATH for remote file transfers.
+pub fn check_rsync_dependency() -> Result<()> {
+    check_dependencies(
+        None,
+        &[(
             "rsync --version",
             "'rsync' not found on PATH. Please install rsync.",
-        ),
-        (
-            "cargo-nextest --version",
-            "'cargo-nextest' not found on PATH. Please install with `cargo install cargo-nextest`.",
-        ),
-    ];
-    check_dependencies(None, &tools)
+        )],
+    )
+}
+
+/// Check that `cargo-nextest` is available on the host that will run tests.
+pub fn check_nextest_dependency(target_host: Option<&str>) -> Result<()> {
+    let msg = if target_host.is_some() {
+        "'cargo-nextest' not found on FPGA PATH. Please install with `cargo install cargo-nextest` on FPGA."
+    } else {
+        "'cargo-nextest' not found on PATH. Please install with `cargo install cargo-nextest`."
+    };
+    check_dependencies(target_host, &[("cargo-nextest --version", msg)])
 }
 
 /// Check that FPGA  has all the tools that the xtask FPGA flows depends on.
