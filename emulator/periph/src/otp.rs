@@ -72,7 +72,7 @@ pub struct Otp {
     direct_access_buffer_hi: u32,
     direct_access_cmd: ReadWriteRegister<u32, DirectAccessCmd::Register>,
     status: ReadWriteRegister<u32, OtpStatus::Register>,
-    /// DAI error code (3-bit value written to err_code_rf_err_code_0).
+    /// DAI error code, read from the error code register at `DAI_ERR_CODE_INDEX`.
     /// 0 = NoError, 4 = MacroWriteBlankError, 5 = AccessError.
     dai_err_code: u32,
     timer: Timer,
@@ -391,6 +391,12 @@ impl Otp {
 const OTP_ERR_MACRO_WRITE_BLANK: u32 = 4;
 const OTP_ERR_ACCESS: u32 = 5;
 
+/// Index of the error code register of the DAI. The DAI follows the
+/// partitions (`DaiIdx` in the RTL).
+const DAI_ERR_CODE_INDEX: usize = fuses::OTP_PARTITIONS.len();
+// `read_err_code_rf_err_code_24` handles the register at `DAI_ERR_CODE_INDEX`.
+const _: () = assert!(DAI_ERR_CODE_INDEX == 24);
+
 /// Returns true if `byte_addr` falls within a 64-bit access granule region.
 /// Secret partition data, digest fields, and trailing ZER markers use 64-bit
 /// granularity; ordinary non-secret partition data uses 32-bit granularity.
@@ -497,7 +503,7 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
         self.direct_access_buffer_hi
     }
 
-    fn read_err_code_rf_err_code_0(
+    fn read_err_code_rf_err_code_24(
         &mut self,
     ) -> caliptra_emu_bus::ReadWriteRegister<
         u32,
@@ -557,7 +563,6 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
             }
         }
 
-        #[cfg(hw_rev = "latest")]
         if self.direct_access_cmd.reg.get() == 0 {
             return;
         }
@@ -1047,6 +1052,52 @@ mod test {
         );
         assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
         assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
+    }
+
+    /// A failed DAI command reports its error code in the register that
+    /// follows those of the partitions.
+    #[test]
+    fn test_dai_err_code_register() {
+        use caliptra_emu_bus::Bus;
+        use caliptra_emu_types::RvSize;
+        use caliptra_mcu_emulator_registers_generated::otp::OtpBus;
+        use caliptra_mcu_registers_generated::otp_ctrl::regs::OtpCtrl;
+
+        let clock = Clock::new();
+        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let addr = fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32;
+        dai_write(&mut otp, addr, 0xf);
+        // Clearing a set bit fails the blank check.
+        dai_write(&mut otp, addr, 0x1);
+
+        let mut bus = OtpBus {
+            periph: Box::new(otp),
+        };
+        let partition_0 = std::mem::offset_of!(OtpCtrl, err_code_rf_err_code_0) as u32;
+        let dai = partition_0 + 4 * DAI_ERR_CODE_INDEX as u32;
+        assert_eq!(bus.read(RvSize::Word, dai), Ok(OTP_ERR_MACRO_WRITE_BLANK));
+        assert_eq!(bus.read(RvSize::Word, partition_0), Ok(0));
+    }
+
+    /// A DAI error stays until the next command.
+    #[test]
+    fn test_dai_error_is_kept_until_next_command() {
+        let clock = Clock::new();
+        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let addr = fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32;
+        dai_write(&mut otp, addr, 0xf);
+        dai_write(&mut otp, addr, 0x1);
+
+        otp.poll();
+        assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
+        assert_eq!(
+            otp.status.reg.get(),
+            OtpStatus::DaiIdle::SET.value | OtpStatus::DaiError::SET.value
+        );
+
+        assert_eq!(dai_read(&mut otp, addr), 0xf);
+        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
     }
 
     #[test]
