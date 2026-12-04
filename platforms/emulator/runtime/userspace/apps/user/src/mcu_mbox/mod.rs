@@ -103,6 +103,11 @@ const BASE_MCU_MBOX_SCRATCH_REQUIRED: usize = {
             GetOcpLockEndorsementCertReq, GetOcpLockEpochKeyReportReq,
         };
         use caliptra_mcu_mbox_lib::cmd_interface::OCP_LOCK_IN_PLACE_SIGN_RESP_DATA_SIZE;
+        assert!(
+            mcu_caliptra_api::ocp_lock::ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN
+                <= OCP_LOCK_IN_PLACE_SIGN_RESP_DATA_SIZE,
+            "OCP_LOCK_IN_PLACE_SIGN_RESP_DATA_SIZE cannot hold an in-place ML-DSA-87 endorsement certificate"
+        );
         let ocp_lock_signed = BITMAP_SLOT_SIZE
             + slot_bytes(max_usize(
                 core::mem::size_of::<GetOcpLockEndorsementCertReq>(),

@@ -1225,7 +1225,7 @@ pub const DPE_SIGNER_CONTEXT_SIGN_RESP_SIZE: usize =
 /// `CaliptraDpeSigner::sign` stages `SignWithExportedMldsaResp` (7,228 B)
 /// in-place.
 /// The epoch key report uses this layout; the endorsement certificate signs ML-DSA-87 in place
-/// within 9,189 B.
+/// within `mcu_caliptra_api::ocp_lock::ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN` (asserted in the app).
 ///
 /// Public so integrators can size their MCU mailbox scratch pool against
 /// this path.

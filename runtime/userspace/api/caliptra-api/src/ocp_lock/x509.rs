@@ -5,8 +5,9 @@
 
 use super::{
     EndorsementAlgorithm, HpkeAlgorithms, OcpLock, OcpLockGetHpkePubKeyResp,
-    MLKEM1024_ENCAPS_KEY_SIZE, OCP_LOCK_MAX_HPKE_PUBKEY_LEN,
+    MLKEM1024_ENCAPS_KEY_SIZE, OCP_LOCK_MAX_HPKE_PUBKEY_LEN, SHA384_HASH_SIZE,
 };
+use crate::dpe::{DPE_MLDSA87_SIGNATURE_SIZE, SIGN_WITH_EXPORTED_MLDSA_RESP_LEN};
 use crate::error::{CaliptraApiError, CaliptraApiResult, OcpLockError};
 use core::mem::{offset_of, size_of};
 
@@ -138,7 +139,7 @@ fn sig_alg_id(alg: EndorsementAlgorithm) -> &'static [u8] {
 }
 
 /// Size of a minimal DER header for `len` content bytes; `DerWriter` writes up to 0xFFFF.
-fn header_len(len: usize) -> usize {
+const fn header_len(len: usize) -> usize {
     match len {
         0..=0x7F => 2,
         0x80..=0xFF => 3,
@@ -147,9 +148,47 @@ fn header_len(len: usize) -> usize {
     }
 }
 
-fn tlv_len(len: usize) -> usize {
+const fn tlv_len(len: usize) -> usize {
     header_len(len) + len
 }
+
+/// SubjectPublicKeyInfo content length: the algorithm, then the key BIT STRING.
+const fn spki_len(spki_alg_len: usize, pk_len: usize) -> usize {
+    spki_alg_len + tlv_len(pk_len + 1)
+}
+
+/// TBS content length for a serial with `serial_len` INTEGER content bytes.
+const fn tbs_len(serial_len: usize, sig_alg_len: usize, spki: usize) -> usize {
+    VERSION.len()
+        + tlv_len(serial_len)
+        + sig_alg_len
+        + ISSUER.len()
+        + VALIDITY.len()
+        + SUBJECT.len()
+        + tlv_len(spki)
+        + EXTENSIONS.len()
+}
+
+/// `cert_buf` length in-place ML-DSA-87 signing needs for the longest TBS `write_tbs` accepts
+/// (widest SPKI algorithm, longest key, 20 B serial with the top bit set): TBS, signature
+/// headers, DPE staging and digest.
+pub(super) const IN_PLACE_SIGN_LEN: usize = {
+    let mut alg = SPKI_EC_P384.len();
+    if SPKI_ML_KEM_1024.len() > alg {
+        alg = SPKI_ML_KEM_1024.len();
+    }
+    if SPKI_HYBRID.len() > alg {
+        alg = SPKI_HYBRID.len();
+    }
+    let spki = spki_len(alg, OCP_LOCK_MAX_HPKE_PUBKEY_LEN);
+    let tbs_end = TBS_START + tlv_len(tbs_len(20 + 1, ALG_ML_DSA_87.len(), spki));
+    let sig_off = sig_offset(
+        tbs_end,
+        EndorsementAlgorithm::MlDsa87,
+        DPE_MLDSA87_SIGNATURE_SIZE,
+    );
+    sig_off + SIGN_WITH_EXPORTED_MLDSA_RESP_LEN + SHA384_HASH_SIZE
+};
 
 /// Big-endian unsigned value without redundant leading zeros, as `der::asn1::UintRef` keeps it.
 fn strip_zeros(mut v: &[u8]) -> &[u8] {
@@ -215,7 +254,7 @@ pub(super) fn pub_key_resp_offset(buf_len: usize) -> CaliptraApiResult<usize> {
 
 /// Where the signer writes. ML-DSA-87 signs straight into its final place after the
 /// AlgorithmIdentifier, BIT STRING header and unused-bits byte; ECDSA r || s is re-encoded.
-pub(super) fn sig_offset(tbs_end: usize, alg: EndorsementAlgorithm, sig_len: usize) -> usize {
+pub(super) const fn sig_offset(tbs_end: usize, alg: EndorsementAlgorithm, sig_len: usize) -> usize {
     match alg {
         EndorsementAlgorithm::EcdsaP384Sha384 => tbs_end,
         EndorsementAlgorithm::MlDsa87 => {
@@ -264,15 +303,8 @@ pub(super) fn write_tbs(
     let sig_alg = sig_alg_id(sig_alg);
     // BIT STRING content: the unused-bits octet, then the key.
     let key_bits = pk_len + 1;
-    let spki = spki_alg.len() + tlv_len(key_bits);
-    let tbs = VERSION.len()
-        + tlv_len(uint_len(serial))
-        + sig_alg.len()
-        + ISSUER.len()
-        + VALIDITY.len()
-        + SUBJECT.len()
-        + tlv_len(spki)
-        + EXTENSIONS.len();
+    let spki = spki_len(spki_alg.len(), pk_len);
+    let tbs = tbs_len(uint_len(serial), sig_alg.len(), spki);
     let tbs_end = TBS_START + tlv_len(tbs);
     let pk_src = rsp_off + PUB_KEY_OFF;
     if tbs_end > buf.len() || pk_src + pk_len > buf.len() {

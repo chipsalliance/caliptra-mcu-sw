@@ -32,6 +32,10 @@ use spki::{AlgorithmIdentifier, SubjectPublicKeyInfo};
 
 mod x509;
 
+/// Largest `cert_buf` length `get_hpke_public_key_x509` uses when ML-DSA-87 signs in place: the
+/// longest TBS it accepts, the signature headers, the DPE staging and the digest.
+pub const ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN: usize = x509::IN_PLACE_SIGN_LEN;
+
 const SHA384_HASH_SIZE: usize = 48;
 const MAX_HEK_SLOTS: usize = 8;
 const MIN_HEK_SLOTS: usize = 4;
