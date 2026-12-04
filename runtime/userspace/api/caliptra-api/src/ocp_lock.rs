@@ -465,9 +465,9 @@ impl<'a> OcpLock<'a> {
 
     /// Wraps `hpke_handle` with an X.509 certificate signed by the MCU FW DPE
     /// context using the signer's negotiated endorsement algorithm.
-    /// `cert_buf` must hold the 1,684 B GET_HPKE_PUB_KEY response, the TBS plus 464 B (CM_SHA
-    /// staging and digest), and after the TBS the signature plus the 48 B digest; ML-DSA-87
-    /// signs in place when 7,276 B follow the 4-byte aligned end of the TBS.
+    /// `cert_buf` must hold the 1,684 B GET_HPKE_PUB_KEY response, the TBS plus 468 B (offset 4,
+    /// CM_SHA staging and digest), and the signature plus the 48 B digest from the TBS end (18 B
+    /// later for ML-DSA-87); ML-DSA-87 signs in place when 7,294 B follow the TBS.
     pub async fn get_hpke_public_key_x509<S: OcpLockSigner>(
         &self,
         handle: &HpkeHandle,
@@ -501,8 +501,8 @@ impl<'a> OcpLock<'a> {
             self.config.endorsement_cert_serial_number(),
         )?;
         let sig_len = signer.signature_size();
-        // The signer gets the 4-byte aligned rest of `cert_buf` after the TBS, minus the digest.
-        let sig_off = x509::sig_offset(tbs_end);
+        // The signer gets the rest of `cert_buf` from `sig_off`, minus the digest.
+        let sig_off = x509::sig_offset(tbs_end, sig_alg, sig_len);
         if cert_buf.len() < sig_off + sig_len + SHA384_HASH_SIZE {
             return Err(CaliptraApiError::InvalidArgBufferTooSmall);
         }

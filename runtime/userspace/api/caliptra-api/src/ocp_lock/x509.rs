@@ -71,24 +71,18 @@ const _: () = assert!(
         && OcpLock::<'static>::KEY_USAGE_KEY_ENCIPHERMENT[0] == EXTENSIONS[EXTENSIONS.len() - 1]
 );
 
-/// Name with one RDN holding a UTF8String commonName.
+/// `Name` with one RDN holding a UTF8String commonName. Its 13 header bytes are the 2-byte
+/// headers of SEQUENCE, SET, SEQUENCE and UTF8String plus the 5-byte OID 2.5.4.3.
 const fn cn_name<const N: usize>(cn: &[u8]) -> [u8; N] {
     let len = cn.len();
     assert!(N == len + 13 && len + 11 < 0x80);
+    #[rustfmt::skip]
     let hdr = [
-        0x30,
-        (len + 11) as u8,
-        0x31,
-        (len + 9) as u8,
-        0x30,
-        (len + 7) as u8,
-        0x06,
-        0x03,
-        0x55,
-        0x04,
-        0x03,
-        0x0C,
-        len as u8,
+        0x30, (len + 11) as u8,       // Name: SEQUENCE OF RelativeDistinguishedName
+        0x31, (len + 9) as u8,        // RelativeDistinguishedName: SET OF AttributeTypeAndValue
+        0x30, (len + 7) as u8,        // AttributeTypeAndValue: SEQUENCE
+        0x06, 0x03, 0x55, 0x04, 0x03, // type: OID 2.5.4.3 (commonName)
+        0x0C, len as u8,              // value: UTF8String
     ];
     let mut out = [0u8; N];
     let mut i = 0;
@@ -103,30 +97,33 @@ const fn cn_name<const N: usize>(cn: &[u8]) -> [u8; N] {
     out
 }
 
-/// `SEQUENCE { GeneralizedTime, GeneralizedTime }`: `YYYY-MM-DDTHH:MM:SSZ` without '-', 'T', ':'.
+/// `Validity ::= SEQUENCE { notBefore, notAfter }`, both GeneralizedTime:
+/// 2-byte SEQUENCE header (0x30, 34 B) + 2 x (2-byte header + 15 characters) = 36 B.
 const fn validity(not_before: &str, not_after: &str) -> [u8; 36] {
-    assert!(not_before.len() == 20 && not_after.len() == 20);
-    let parts: [&[u8]; 4] = [
-        &[0x30, 0x22, 0x18, 0x0F],
-        not_before.as_bytes(),
-        &[0x18, 0x0F],
-        not_after.as_bytes(),
-    ];
     let mut out = [0u8; 36];
-    let (mut p, mut n) = (0, 0);
-    while p < parts.len() {
-        let mut i = 0;
-        while i < parts[p].len() {
-            if !matches!(parts[p][i], b'-' | b'T' | b':') {
-                out[n] = parts[p][i];
-                n += 1;
-            }
-            i += 1;
-        }
-        p += 1;
-    }
-    assert!(n == out.len());
+    out[0] = 0x30;
+    out[1] = 0x22;
+    generalized_time(&mut out, 2, not_before);
+    generalized_time(&mut out, 2 + 17, not_after);
     out
+}
+
+/// Writes GeneralizedTime (tag 0x18, 15 B) at `out[at..]`: `YYYY-MM-DDTHH:MM:SSZ` becomes
+/// `YYYYMMDDHHMMSSZ`.
+const fn generalized_time(out: &mut [u8; 36], at: usize, time: &str) {
+    let time = time.as_bytes();
+    assert!(time.len() == 20);
+    out[at] = 0x18;
+    out[at + 1] = 0x0F;
+    let (mut i, mut n) = (0, at + 2);
+    while i < time.len() {
+        if !matches!(time[i], b'-' | b'T' | b':') {
+            out[n] = time[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    assert!(n == at + 17);
 }
 
 fn cert_format_error() -> CaliptraApiError {
@@ -216,9 +213,15 @@ pub(super) fn pub_key_resp_offset(buf_len: usize) -> CaliptraApiResult<usize> {
     Ok(off & !3)
 }
 
-/// Where the signer writes: the 4-byte aligned end of the TBS.
-pub(super) fn sig_offset(tbs_end: usize) -> usize {
-    (tbs_end + 3) & !3
+/// Where the signer writes. ML-DSA-87 signs straight into its final place after the
+/// AlgorithmIdentifier, BIT STRING header and unused-bits byte; ECDSA r || s is re-encoded.
+pub(super) fn sig_offset(tbs_end: usize, alg: EndorsementAlgorithm, sig_len: usize) -> usize {
+    match alg {
+        EndorsementAlgorithm::EcdsaP384Sha384 => tbs_end,
+        EndorsementAlgorithm::MlDsa87 => {
+            tbs_end + ALG_ML_DSA_87.len() + header_len(sig_len + 1) + 1
+        }
+    }
 }
 
 /// Moves the public key from the GET_HPKE_PUB_KEY response at `rsp_off` to its place in the
@@ -240,6 +243,7 @@ pub(super) fn write_tbs(
             OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
         ));
     }
+    // The KEM ids are the `kem_id`s of `TryFrom<HpkeAlgorithms> for HpkeIdentifiers`.
     let (spki_alg, kem_id): (&[u8], u8) = match *hpke_alg {
         HpkeAlgorithms::ECDH_P384_HKDF_SHA384_AES_256_GCM => (&SPKI_EC_P384, 0x11),
         HpkeAlgorithms::ML_KEM_1024_HKDF_SHA384_AES_256_GCM => (&SPKI_ML_KEM_1024, 0x42),
@@ -300,8 +304,9 @@ pub(super) fn write_tbs(
     Ok(w.pos)
 }
 
-/// Moves the signature the signer left at `sig_off` behind the TBS, adds signatureAlgorithm and
-/// the outer header, zeroes the rest of `buf` and returns the certificate length.
+/// Writes signatureAlgorithm and the signature BIT STRING around what the signer left at
+/// `sig_off` (see `sig_offset`), then the outer header; zeroes the rest of `buf` and returns
+/// the cert length.
 pub(super) fn finish_cert(
     buf: &mut [u8],
     tbs_end: usize,
@@ -330,12 +335,11 @@ pub(super) fn finish_cert(
             w.uint(s)?;
         }
         EndorsementAlgorithm::MlDsa87 => {
+            // The signature is already in place; only its headers go in front of it.
             let bits = sig_len + 1;
-            let dst = tbs_end + alg_id.len() + header_len(bits) + 1;
-            if sig_end > w.buf.len() || dst + sig_len > w.buf.len() {
+            if sig_off != sig_offset(tbs_end, alg, sig_len) || sig_end > w.buf.len() {
                 return Err(cert_format_error());
             }
-            w.buf.copy_within(sig_off..sig_end, dst);
             w.put(alg_id)?;
             w.header(0x03, bits)?;
             w.put(&[0])?;
@@ -350,7 +354,10 @@ pub(super) fn finish_cert(
     w.pos = start;
     w.header(0x30, body)?;
     let buf = w.buf;
-    buf.copy_within(start..end, 0);
+    // Real certificates have a 4-byte outer header, so `start` is 0 and nothing moves.
+    if start != 0 {
+        buf.copy_within(start..end, 0);
+    }
     let cert_len = end - start;
     buf.get_mut(cert_len..)
         .ok_or_else(cert_format_error)?
@@ -596,7 +603,7 @@ mod tests {
         let tbs_end = write_tbs(buf, rsp_off, hpke_alg, sig_alg, serial)?;
         // The bytes CM_SHA hashes and the signer signs.
         let tbs = buf[TBS_START..tbs_end].to_vec();
-        let sig_off = sig_offset(tbs_end);
+        let sig_off = sig_offset(tbs_end, sig_alg, sig.len());
         buf[tbs_end..].fill(0x5A);
         buf[sig_off..sig_off + sig.len()].copy_from_slice(sig);
         let cert_len = finish_cert(buf, tbs_end, sig_off, sig.len(), sig_alg)?;
@@ -615,7 +622,7 @@ mod tests {
         // The app's buffer, then the smallest one that passes the size checks, where the key
         // can move over its own response.
         let tbs_end = TBS_START + want_tbs.len();
-        let min_len = (sig_offset(tbs_end) + sig.len() + SHA384_HASH_SIZE)
+        let min_len = (sig_offset(tbs_end, sig_alg, sig.len()) + sig.len() + SHA384_HASH_SIZE)
             .max(tbs_end + HASH_ALL_STAGED_WORK_SIZE + SHA384_HASH_SIZE)
             .max(PUB_KEY_RESP_LEN);
         for buf_len in [BUF_LEN, min_len] {
