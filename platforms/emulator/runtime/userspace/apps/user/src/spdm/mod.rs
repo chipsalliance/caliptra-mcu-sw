@@ -542,6 +542,32 @@ async fn spdm_doe_responder() {
             MAX_BUFFERED_SPDM_MSG_SIZE,
         )
     };
+    let sram_store = caliptra_mcu_libsyscall_caliptra::persistent_sram_store::PersistentSramStore::<
+        DefaultSyscalls,
+    >::new(
+        caliptra_mcu_libsyscall_caliptra::persistent_sram_store::SPDM_STATE_STORE_DRIVER_NUM,
+    );
+    const RETAIN_SESSION: bool = cfg!(feature = "spdm-session-retention");
+    let pal = match crate::measurement::reset_boot_kind() {
+        Ok(boot_kind) if sram_store.size().is_ok() => {
+            match caliptra_mcu_spdm_pal::McuSpdmSessionStore::init(
+                sram_store,
+                boot_kind,
+                RETAIN_SESSION,
+            ) {
+                Ok(session_store) => pal.with_session_store(session_store),
+                Err(e) => {
+                    crate::log_error!(
+                        cw,
+                        "SPDM_DOE: session store init failed: 0x{}",
+                        crate::Hex32(u32::from(e))
+                    );
+                    pal
+                }
+            }
+        }
+        _ => pal,
+    };
     #[cfg(feature = "test-doe-spdm-tdisp-ide-validator")]
     let mut stack = SpdmStack::<_, 1, _>::with_vdm_backend(
         pal,
@@ -555,6 +581,14 @@ async fn spdm_doe_responder() {
     #[cfg(not(feature = "test-doe-spdm-tdisp-ide-validator"))]
     let mut stack =
         SpdmStack::<_, 1, _>::with_vdm_backend(pal, caliptra_vdm::AppVdmBackend::disabled());
+
+    if let Err(e) = stack.restore_retained_sessions() {
+        crate::log_error!(
+            cw,
+            "SPDM_DOE: restore retained sessions failed: 0x{}",
+            crate::Hex32(u32::from(e))
+        );
+    }
 
     crate::log_info!(cw, "SPDM_DOE: starting spdm-lib DOE run loop");
     Mci::<DefaultSyscalls>::new()

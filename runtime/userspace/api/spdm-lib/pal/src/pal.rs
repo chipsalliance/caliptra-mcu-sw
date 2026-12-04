@@ -23,9 +23,11 @@ use alloc::boxed::Box;
 use core::cell::UnsafeCell;
 
 use super::measurements::MeasurementProvider;
+use super::session_store::McuSpdmSessionStore;
 use caliptra_mcu_cert_store::{
     EndorsementStorage, NoEndorsementStorage, SharedCertStore, TaskCertStore,
 };
+use mcu_caliptra_api::Cmk;
 
 /// MCU implementation of the SPDM Platform Abstraction Layer.
 ///
@@ -63,6 +65,9 @@ pub struct McuSpdmPal<M: MeasurementProvider, S: EndorsementStorage = NoEndorsem
 
     /// Scratch-backed capacity for a complete buffered request or response.
     pub(crate) large_buffered_msg_capacity: usize,
+
+    /// Optional persistent session store (wired on DOE, `None` on MCTP).
+    pub(crate) session_store: Option<McuSpdmSessionStore>,
 }
 
 impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
@@ -98,7 +103,19 @@ impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
             meas_provider,
             max_inbound_spdm_request_size,
             large_buffered_msg_capacity,
+            session_store: None,
         }
+    }
+
+    /// Attaches a persistent session store (used by the DOE SPDM responder).
+    pub fn with_session_store(mut self, session_store: McuSpdmSessionStore) -> Self {
+        self.session_store = Some(session_store);
+        self
+    }
+
+    /// Returns a reference to the attached persistent session store, if any.
+    pub fn session_store(&self) -> Option<&McuSpdmSessionStore> {
+        self.session_store.as_ref()
     }
 
     /// Returns an exclusive reference to the wrapped transport.
@@ -133,7 +150,54 @@ impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
     }
 }
 
-impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalSessionStore for McuSpdmPal<M, S> {}
+impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalSessionStore for McuSpdmPal<M, S> {
+    fn retain_session(&self, session_id: u32) -> bool {
+        match &self.session_store {
+            Some(store) => store.retain_session(session_id),
+            None => false,
+        }
+    }
+
+    fn save_session(&self, session: &PersistedSession<Cmk>) -> McuResult<()> {
+        match &self.session_store {
+            Some(store) => store.save_session(session),
+            None => Ok(()),
+        }
+    }
+
+    fn update_seq_numbers(
+        &self,
+        session_id: u32,
+        request_seq: u64,
+        response_seq: u64,
+    ) -> McuResult<()> {
+        match &self.session_store {
+            Some(store) => store.update_seq_numbers(session_id, request_seq, response_seq),
+            None => Ok(()),
+        }
+    }
+
+    fn remove_session(&self, session_id: u32) -> McuResult<()> {
+        match &self.session_store {
+            Some(store) => store.remove_session(session_id),
+            None => Ok(()),
+        }
+    }
+
+    fn clear_sessions(&self) -> McuResult<()> {
+        match &self.session_store {
+            Some(store) => store.clear_sessions(),
+            None => Ok(()),
+        }
+    }
+
+    fn restore_sessions(&self, out: &mut [Option<PersistedSession<Cmk>>]) -> McuResult<usize> {
+        match &self.session_store {
+            Some(store) => store.restore_sessions(out),
+            None => Ok(0),
+        }
+    }
+}
 
 impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPal for McuSpdmPal<M, S> {
     fn max_inbound_spdm_request_size(&self) -> usize {
