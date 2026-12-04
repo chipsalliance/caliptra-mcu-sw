@@ -131,6 +131,7 @@ pub struct TestPal {
     pub aead_decrypt_error: Cell<Option<McuErrorCode>>,
     pub last_aead_decrypt_sequence: Cell<Option<u64>>,
     pub persisted_sessions: RefCell<Vec<PersistedSession<u8>>>,
+    pub persisted_vca: RefCell<Option<TestHashState>>,
     pub retain_session: Cell<bool>,
     pub save_session_error: Cell<Option<McuErrorCode>>,
     pub update_seq_error: Cell<Option<McuErrorCode>>,
@@ -182,6 +183,7 @@ impl Default for TestPal {
             aead_decrypt_error: Cell::new(None),
             last_aead_decrypt_sequence: Cell::new(None),
             persisted_sessions: RefCell::new(Vec::new()),
+            persisted_vca: RefCell::new(None),
             retain_session: Cell::new(true),
             save_session_error: Cell::new(None),
             update_seq_error: Cell::new(None),
@@ -743,6 +745,17 @@ impl SpdmPalSessionStore for TestPal {
         } else {
             sessions.push(session.clone());
         }
+        if self.persisted_vca.borrow().is_none() {
+            *self.persisted_vca.borrow_mut() = Some(TestHashState {
+                digest: [0u8; SHA384_DIGEST_SIZE],
+                bytes: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn save_vca(&self, vca: &Self::State) -> McuResult<()> {
+        *self.persisted_vca.borrow_mut() = Some(vca.clone());
         Ok(())
     }
 
@@ -774,6 +787,7 @@ impl SpdmPalSessionStore for TestPal {
 
     fn clear_sessions(&self) -> McuResult<()> {
         self.persisted_sessions.borrow_mut().clear();
+        *self.persisted_vca.borrow_mut() = None;
         Ok(())
     }
 
@@ -787,6 +801,10 @@ impl SpdmPalSessionStore for TestPal {
             *slot = Some(entry.clone());
         }
         Ok(count)
+    }
+
+    fn restore_vca(&self) -> McuResult<Option<Self::State>> {
+        Ok(self.persisted_vca.borrow().clone())
     }
 }
 

@@ -394,21 +394,20 @@ impl<Pal: SpdmPal, const MAX_SESSIONS: usize, Vdm: SpdmVdmBackend>
         }
     }
 
-    /// Restore retained SPDM sessions from persistent storage into the active
-    /// session table (e.g. after a hitless firmware update).
+    /// Restore sessions and connection state persisted across a hitless firmware update.
     ///
-    /// Plaintext connection state remains in [`Phase::Start`] so any new
-    /// plaintext requests must still begin with `GET_VERSION`, while restored
-    /// secured sessions continue operating using their persisted per-session
-    /// negotiated state. Note that the connection's running `VCA` transcript
-    /// hash state is not persisted across HFU, so commands that sign `L1/L2`
-    /// over `VCA` (specifically signed `GET_MEASUREMENTS`) return an error on
-    /// a restored session unless a new `VCA` is established.
+    /// Queries [`SpdmPalSessionStore::restore_sessions`] and
+    /// [`SpdmPalSessionStore::restore_vca`], inserts each valid session into the
+    /// in-memory [`SessionManager`] in [`SessionState::Established`], and
+    /// restores the connection state to [`Phase::AfterAlgorithms`] so existing
+    /// sessions and new session handshakes continue to operate without repeating
+    /// connection negotiation.
     pub fn restore_retained_sessions(&mut self) -> McuResult<usize> {
         let mut loaded: [Option<PersistedSession<Pal::Key>>; MAX_SESSIONS] =
             core::array::from_fn(|_| None);
         let count = self.pal.restore_sessions(&mut loaded)?;
         let mut restored = 0usize;
+        let mut conn_info: Option<(SessionNegotiatedState, SpdmPalKeyExAlgo)> = None;
         for persisted in loaded.into_iter().take(count.min(MAX_SESSIONS)).flatten() {
             let session_id = persisted.session_id;
             let Some(version) =
@@ -417,6 +416,17 @@ impl<Pal: SpdmPal, const MAX_SESSIONS: usize, Vdm: SpdmVdmBackend>
                 let _ = self.pal.remove_session(session_id);
                 continue;
             };
+            let algo_valid = self.pal.provisioned_slots(persisted.asym_algo) != 0
+                && !(persisted.asym_algo == SpdmPalAsymAlgo::MlDsa87 && version < SpdmVersion::V14)
+                && match persisted.key_ex_algo {
+                    SpdmPalKeyExAlgo::None => false,
+                    SpdmPalKeyExAlgo::Dhe => true,
+                    SpdmPalKeyExAlgo::Kem => version >= SpdmVersion::V14,
+                };
+            if !algo_valid {
+                let _ = self.pal.remove_session(session_id);
+                continue;
+            }
             let negotiated = SessionNegotiatedState {
                 version,
                 asym_algo: persisted.asym_algo,
@@ -444,7 +454,27 @@ impl<Pal: SpdmPal, const MAX_SESSIONS: usize, Vdm: SpdmVdmBackend>
                 let _ = self.pal.remove_session(session_id);
                 continue;
             }
+            if conn_info.is_none() {
+                conn_info = Some((negotiated, persisted.key_ex_algo));
+            }
             restored += 1;
+        }
+        if let Some((negotiated, key_ex_algo)) = conn_info {
+            let Some(vca) = self.pal.restore_vca().ok().flatten() else {
+                self.sessions.remove_all_and_destroy();
+                let _ = self.pal.clear_sessions();
+                return Err(mcu_error::codes::INVARIANT);
+            };
+            let _ = SavedConnNegotiation::save_and_apply(&mut self.state, negotiated, &self.pal);
+            self.state.negotiated_base_hash_sel = HashAlgos::SHA_384;
+            self.state.negotiated_key_ex_sel = match key_ex_algo {
+                SpdmPalKeyExAlgo::None => caliptra_mcu_spdm_codec::KeyExSel::None,
+                SpdmPalKeyExAlgo::Dhe => caliptra_mcu_spdm_codec::KeyExSel::Dhe,
+                SpdmPalKeyExAlgo::Kem => caliptra_mcu_spdm_codec::KeyExSel::Kem,
+            };
+            self.state.transcript.vca = Some(vca);
+            self.state.transcript.m1 = None;
+            self.state.transcript.l1 = None;
         }
         Ok(restored)
     }
@@ -1075,6 +1105,11 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
             session.state = SessionState::Established;
             session.negotiated.termination_policy &= pal.retain_session(session_id);
             if session.negotiated.termination_policy {
+                let key_ex_algo = match state.negotiated_key_ex_sel {
+                    caliptra_mcu_spdm_codec::KeyExSel::None => SpdmPalKeyExAlgo::None,
+                    caliptra_mcu_spdm_codec::KeyExSel::Dhe => SpdmPalKeyExAlgo::Dhe,
+                    caliptra_mcu_spdm_codec::KeyExSel::Kem => SpdmPalKeyExAlgo::Kem,
+                };
                 let saved = session
                     .key_schedule
                     .data_secrets_and_seqs()
@@ -1084,6 +1119,7 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
                             version: session.negotiated.version.to_u8(),
                             asym_algo: session.negotiated.asym_algo,
                             other_param_sel: session.negotiated.other_param_sel.into_bits(),
+                            key_ex_algo,
                             peer_cap_flags: session.negotiated.peer_cap_flags.into_bits(),
                             peer_data_transfer_size: session.negotiated.peer_data_transfer_size,
                             peer_max_spdm_msg_size: session.negotiated.peer_max_spdm_msg_size,
@@ -1094,6 +1130,13 @@ async fn handle_secured_inner<'a, Pal: SpdmPal, Vdm: SpdmVdmBackend, const MAX_S
                         },
                     )
                     .and_then(|persisted| pal.save_session(&persisted).ok())
+                    .and_then(|()| {
+                        state
+                            .transcript
+                            .vca
+                            .as_ref()
+                            .and_then(|vca| pal.save_vca(vca).ok())
+                    })
                     .is_some();
                 if !saved {
                     session.negotiated.termination_policy = false;
