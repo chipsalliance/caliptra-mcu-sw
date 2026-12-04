@@ -5,4 +5,4 @@
 # with the dedicated entropy configuration handoff (chipsalliance/caliptra-sw#4448).
 [versions]
 "2.1" = "757b7445b18483d624612f03b195cbff2b415963"
-latest = "01ea1c4fbf3473a7d2261b0a669360305c24ac85"
+latest = "9c4d5473dc0f6e6136f52dc7b61cf1c9b59bf8c2"
