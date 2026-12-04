@@ -31,7 +31,7 @@ fn setup(raw: [u8; 8]) -> SetupPacket {
 }
 
 #[test]
-fn hub_policy_is_applied_before_connecting_without_forcing_vbus() {
+fn hub_is_selected_with_lpm_without_forcing_vbus() {
     let mut params = params();
     params.enable_hub = true;
     let registers = params.registers;
@@ -44,7 +44,7 @@ fn hub_policy_is_applied_before_connecting_without_forcing_vbus() {
     assert!(registers.hub_control.is_set(Control::Enable));
     assert!(!registers.hub_control.is_set(Control::Dcon));
     assert!(!registers.hub_control.is_set(Control::ForceVbus));
-    assert!(!registers.hub_control.is_set(Control::LpmSup));
+    assert!(registers.hub_control.is_set(Control::LpmSup));
     for (attributes, power) in [(1, 2), (49, 50)] {
         assert_eq!(registers.hub_descriptor_high[attributes].get() >> 24, 0xc0);
         assert_eq!(registers.hub_descriptor_high[power].get() & 0xff, 5);
@@ -52,6 +52,7 @@ fn hub_policy_is_applied_before_connecting_without_forcing_vbus() {
     let before = registers.hub_descriptor_high[1].get();
     driver.configure_hub(true).unwrap();
     assert!(registers.hub_control.is_set(Control::Dcon));
+    assert!(registers.hub_control.is_set(Control::LpmSup));
     assert_eq!(registers.hub_descriptor_high[1].get(), before);
 }
 
