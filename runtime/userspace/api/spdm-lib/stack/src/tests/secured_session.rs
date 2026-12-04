@@ -452,11 +452,16 @@ fn session_retention_lifecycle_and_post_hfu_restore() {
         [SpdmVersion::V13.to_u8(), ReqRespCode::FINISH_RSP.0, 0, 0]
     );
     assert_eq!(stack.pal.persisted_sessions.borrow().len(), 1);
+    assert!(stack.pal.persisted_vca.borrow().is_some());
     {
         let p = &stack.pal.persisted_sessions.borrow()[0];
         assert_eq!(p.session_id, session_id_1);
         assert_eq!(p.version, SpdmVersion::V13.to_u8());
         assert_eq!(p.asym_algo, SpdmPalAsymAlgo::EccP384);
+        assert_eq!(
+            p.key_ex_algo,
+            caliptra_mcu_spdm_traits::SpdmPalKeyExAlgo::Dhe
+        );
         assert_eq!(
             p.other_param_sel,
             caliptra_mcu_spdm_codec::OtherParamSupport::OPAQUE_DATA_FMT1.into_bits()
@@ -489,44 +494,26 @@ fn session_retention_lifecycle_and_post_hfu_restore() {
         assert_eq!(p.response_seq, 1);
     }
 
-    // 4. Simulate HFU: construct a brand-new SpdmStack in Phase::Start and restore sessions.
+    // 4. Simulate HFU: construct a brand-new SpdmStack in Phase::Start and restore sessions + VCA.
     let saved_sessions = stack.pal.persisted_sessions.borrow().clone();
+    let saved_vca = stack.pal.persisted_vca.borrow().clone();
     let post_hfu_pal = TestPal {
         measurement_info: &MEAS_INFO,
         measurement_value: &[0xAA, 0xBB, 0xCC, 0xDD],
         persisted_sessions: std::cell::RefCell::new(saved_sessions),
+        persisted_vca: std::cell::RefCell::new(saved_vca),
         ..TestPal::default()
     };
     let mut post_hfu_stack = SpdmStack::<TestPal, 2>::new(post_hfu_pal);
     assert_eq!(post_hfu_stack.state.phase, Phase::Start);
     assert_eq!(post_hfu_stack.restore_retained_sessions().unwrap(), 1);
-    assert_eq!(post_hfu_stack.state.phase, Phase::Start);
+    assert_eq!(post_hfu_stack.state.phase, Phase::AfterAlgorithms);
+    assert!(post_hfu_stack.state.transcript.vca.is_some());
     assert!(post_hfu_stack.sessions.find(session_id_0).is_none());
     assert!(post_hfu_stack.sessions.find(session_id_1).is_some());
 
-    // Plaintext post-negotiation request must be rejected because Phase::Start is preserved.
-    let plaintext_digests = TestIo::message(std::vec![
-        SpdmVersion::V13.to_u8(),
-        ReqRespCode::GET_DIGESTS.0,
-        0,
-        0,
-    ]);
-    let err = block_on(dispatch(
-        &mut post_hfu_stack.state,
-        &mut post_hfu_stack.sessions,
-        &post_hfu_stack.pal,
-        &plaintext_digests,
-        ReqRespCode::GET_DIGESTS,
-        &NoVdmBackend,
-    ))
-    .unwrap_err();
-    assert_eq!(
-        err.spec_byte(),
-        crate::error::SPDM_UNEXPECTED_REQUEST.spec_byte()
-    );
-
-    // Secured signed GET_MEASUREMENTS on the restored session returns ERROR(Unspecified = 0x05)
-    // because the VCA running hash state is not persisted across HFU, while keeping the session alive.
+    // Secured signed GET_MEASUREMENTS on the restored session succeeds because
+    // the connection's VCA running hash state was persisted and restored across HFU.
     let mut signed_meas_req = std::vec![
         SpdmVersion::V13.to_u8(),
         ReqRespCode::GET_MEASUREMENTS.0,
@@ -547,13 +534,8 @@ fn session_retention_lifecycle_and_post_hfu_restore() {
     .unwrap()
     .unwrap();
     assert_eq!(
-        secured_spdm_response(&signed_meas_rsp),
-        [
-            SpdmVersion::V13.to_u8(),
-            ReqRespCode::ERROR.0,
-            crate::error::SPDM_UNSPECIFIED.spec_byte(),
-            0
-        ]
+        secured_spdm_response(&signed_meas_rsp)[1],
+        ReqRespCode::MEASUREMENTS.0
     );
     assert!(post_hfu_stack.sessions.find(session_id_1).is_some());
     {
@@ -592,14 +574,49 @@ fn session_retention_lifecycle_and_post_hfu_restore() {
         ReqRespCode::MEASUREMENTS.0
     );
     assert_eq!(post_hfu_stack.pal.last_aead_decrypt_sequence.get(), Some(2));
-    assert_eq!(post_hfu_stack.state.phase, Phase::Start);
+    assert_eq!(post_hfu_stack.state.phase, Phase::AfterAlgorithms);
     {
         let p = &post_hfu_stack.pal.persisted_sessions.borrow()[0];
         assert_eq!(p.request_seq, 3);
         assert_eq!(p.response_seq, 3);
     }
 
-    // 5. END_SESSION removes the retained session from persistent storage.
+    // 5. Establish a new session after HFU via KEY_EXCHANGE -> FINISH without GET_VERSION,
+    //    keeping the retained pre-HFU session active.
+    let ke_req_2 =
+        build_key_exchange_req(SpdmVersion::V13, 0x3333, SESSION_POLICY_TERMINATION_POLICY);
+    let ke_io_2 = TestIo::message(ke_req_2);
+    let ke_rsp_2 = block_on(dispatch(
+        &mut post_hfu_stack.state,
+        &mut post_hfu_stack.sessions,
+        &post_hfu_stack.pal,
+        &ke_io_2,
+        ReqRespCode::KEY_EXCHANGE,
+        &NoVdmBackend,
+    ))
+    .unwrap();
+    let rsp_session_id_2 = u16::from_le_bytes([ke_rsp_2[4], ke_rsp_2[5]]);
+    let session_id_2 = ((rsp_session_id_2 as u32) << 16) | 0x3333;
+
+    let finish_io_2 = secured_io(session_id_2, &finish_req);
+    let finish_rsp_2 = block_on(handle_secured_request(
+        &mut post_hfu_stack.state,
+        &mut post_hfu_stack.sessions,
+        &post_hfu_stack.pal,
+        &finish_io_2,
+        &NoVdmBackend,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        secured_spdm_response(&finish_rsp_2),
+        [SpdmVersion::V13.to_u8(), ReqRespCode::FINISH_RSP.0, 0, 0]
+    );
+    assert!(post_hfu_stack.sessions.find(session_id_1).is_some());
+    assert!(post_hfu_stack.sessions.find(session_id_2).is_some());
+    assert_eq!(post_hfu_stack.pal.persisted_sessions.borrow().len(), 2);
+
+    // 6. END_SESSION removes the retained session from persistent storage.
     let end_io = secured_io(
         session_id_1,
         &[SpdmVersion::V13.to_u8(), ReqRespCode::END_SESSION.0, 0, 0],
@@ -623,13 +640,16 @@ fn session_retention_lifecycle_and_post_hfu_restore() {
         ]
     );
     assert!(post_hfu_stack.sessions.find(session_id_1).is_none());
-    assert!(post_hfu_stack.pal.persisted_sessions.borrow().is_empty());
+    assert!(post_hfu_stack.sessions.find(session_id_2).is_some());
+    assert_eq!(post_hfu_stack.pal.persisted_sessions.borrow().len(), 1);
 }
 
 #[test]
 fn decrypt_error_and_get_version_remove_persisted_sessions() {
     use caliptra_mcu_spdm_codec::SESSION_POLICY_EVENT_ALL_POLICY;
-    use caliptra_mcu_spdm_traits::{PersistedSession, SpdmPalAsymAlgo, SpdmPalSessionStore};
+    use caliptra_mcu_spdm_traits::{
+        PersistedSession, SpdmPalAsymAlgo, SpdmPalKeyExAlgo, SpdmPalSessionStore,
+    };
 
     let pal = TestPal::default();
     let session_id = 0x0001_2222;
@@ -638,6 +658,7 @@ fn decrypt_error_and_get_version_remove_persisted_sessions() {
         version: SpdmVersion::V13.to_u8(),
         asym_algo: SpdmPalAsymAlgo::EccP384,
         other_param_sel: 0,
+        key_ex_algo: SpdmPalKeyExAlgo::Dhe,
         peer_cap_flags: (caliptra_mcu_spdm_codec::CapFlags::ENCRYPT
             | caliptra_mcu_spdm_codec::CapFlags::MAC)
             .into_bits(),
@@ -681,6 +702,7 @@ fn decrypt_error_and_get_version_remove_persisted_sessions() {
             version: SpdmVersion::V13.to_u8(),
             asym_algo: SpdmPalAsymAlgo::EccP384,
             other_param_sel: 0,
+            key_ex_algo: SpdmPalKeyExAlgo::Dhe,
             peer_cap_flags: caliptra_mcu_spdm_codec::CapFlags::EMPTY.into_bits(),
             peer_data_transfer_size: 1024,
             peer_max_spdm_msg_size: 1024,
@@ -730,6 +752,7 @@ fn decrypt_error_and_get_version_remove_persisted_sessions() {
                 version: ver.to_u8(),
                 asym_algo: SpdmPalAsymAlgo::EccP384,
                 other_param_sel: 0,
+                key_ex_algo: SpdmPalKeyExAlgo::Dhe,
                 peer_cap_flags: caliptra_mcu_spdm_codec::CapFlags::EMPTY.into_bits(),
                 peer_data_transfer_size: 1024,
                 peer_max_spdm_msg_size: 1024,
@@ -785,8 +808,8 @@ fn decrypt_error_and_get_version_remove_persisted_sessions() {
 fn persistence_failure_and_vdm_no_response_keep_store_consistent() {
     use caliptra_mcu_spdm_codec::{CapFlags, KeyExSel, SESSION_POLICY_TERMINATION_POLICY};
     use caliptra_mcu_spdm_traits::{
-        PersistedSession, SpdmPalAsymAlgo, SpdmPalSessionStore, SpdmVdmBackend, VdmRegistry,
-        VdmResponse, VdmResponseBuffer,
+        PersistedSession, SpdmPalAsymAlgo, SpdmPalKeyExAlgo, SpdmPalSessionStore, SpdmVdmBackend,
+        VdmRegistry, VdmResponse, VdmResponseBuffer,
     };
 
     struct NoResponseVdm;
@@ -887,6 +910,7 @@ fn persistence_failure_and_vdm_no_response_keep_store_consistent() {
             version: SpdmVersion::V13.to_u8(),
             asym_algo: SpdmPalAsymAlgo::EccP384,
             other_param_sel: 0,
+            key_ex_algo: SpdmPalKeyExAlgo::Dhe,
             peer_cap_flags: (CapFlags::ENCRYPT | CapFlags::MAC).into_bits(),
             peer_data_transfer_size: 1024,
             peer_max_spdm_msg_size: 1024,
@@ -957,6 +981,7 @@ fn persistence_failure_and_vdm_no_response_keep_store_consistent() {
             version: SpdmVersion::V13.to_u8(),
             asym_algo: SpdmPalAsymAlgo::EccP384,
             other_param_sel: 0,
+            key_ex_algo: SpdmPalKeyExAlgo::Dhe,
             peer_cap_flags: (CapFlags::ENCRYPT | CapFlags::MAC).into_bits(),
             peer_data_transfer_size: 1024,
             peer_max_spdm_msg_size: 1024,

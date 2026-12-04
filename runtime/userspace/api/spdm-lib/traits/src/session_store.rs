@@ -9,6 +9,15 @@
 
 use super::*;
 
+/// Key exchange algorithm negotiated for the SPDM connection.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SpdmPalKeyExAlgo {
+    #[default]
+    None,
+    Dhe,
+    Kem,
+}
+
 /// Snapshot of an established SPDM session for persistence across hitless updates.
 ///
 /// Generic over the platform's opaque key handle `K` ([`SpdmPalSessionCrypto::Key`]).
@@ -32,6 +41,8 @@ pub struct PersistedSession<K: Clone> {
     pub asym_algo: SpdmPalAsymAlgo,
     /// Negotiated `OtherParamsSelection` bitmap (`MULTI_KEY_CONN`, `OPAQUE_DATA_FMT1`, etc.).
     pub other_param_sel: u8,
+    /// Negotiated key exchange algorithm (`Dhe` or `Kem`).
+    pub key_ex_algo: SpdmPalKeyExAlgo,
     /// Opaque handle for `request_data_secret`.
     pub request_data_secret: K,
     /// Opaque handle for `response_data_secret`.
@@ -43,7 +54,7 @@ pub struct PersistedSession<K: Clone> {
 ///
 /// All methods provide default no-op implementations so platforms or test
 /// harnesses that do not persist sessions require no additional boilerplate.
-pub trait SpdmPalSessionStore: SpdmPalSessionCrypto {
+pub trait SpdmPalSessionStore: SpdmPalSessionCrypto + SpdmPalHash {
     /// Responder policy hook for retaining a session (`TerminationPolicy == 1`)
     /// across hitless firmware updates.
     ///
@@ -58,6 +69,11 @@ pub trait SpdmPalSessionStore: SpdmPalSessionCrypto {
 
     /// Persist a newly established session record when `TerminationPolicy == 1`.
     fn save_session(&self, _session: &PersistedSession<Self::Key>) -> McuResult<()> {
+        Ok(())
+    }
+
+    /// Persist the connection's running `VCA` transcript hash state.
+    fn save_vca(&self, _vca: &Self::State) -> McuResult<()> {
         Ok(())
     }
 
@@ -90,5 +106,10 @@ pub trait SpdmPalSessionStore: SpdmPalSessionCrypto {
         _out: &mut [Option<PersistedSession<Self::Key>>],
     ) -> McuResult<usize> {
         Ok(0)
+    }
+
+    /// Restore the connection's running `VCA` transcript hash state, if persisted.
+    fn restore_vca(&self) -> McuResult<Option<Self::State>> {
+        Ok(None)
     }
 }
