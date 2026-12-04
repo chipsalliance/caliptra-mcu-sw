@@ -563,7 +563,6 @@ impl caliptra_mcu_emulator_registers_generated::otp::OtpPeripheral for Otp {
             }
         }
 
-        #[cfg(hw_rev = "latest")]
         if self.direct_access_cmd.reg.get() == 0 {
             return;
         }
@@ -1078,6 +1077,27 @@ mod test {
         let dai = partition_0 + 4 * DAI_ERR_CODE_INDEX as u32;
         assert_eq!(bus.read(RvSize::Word, dai), Ok(OTP_ERR_MACRO_WRITE_BLANK));
         assert_eq!(bus.read(RvSize::Word, partition_0), Ok(0));
+    }
+
+    /// A DAI error stays until the next command.
+    #[test]
+    fn test_dai_error_is_kept_until_next_command() {
+        let clock = Clock::new();
+        let mut otp = Otp::new(&clock, OtpArgs::default()).unwrap();
+        let addr = fuses::VENDOR_TEST_PARTITION_BYTE_OFFSET as u32;
+        dai_write(&mut otp, addr, 0xf);
+        dai_write(&mut otp, addr, 0x1);
+
+        otp.poll();
+        assert_eq!(otp.dai_err_code, OTP_ERR_MACRO_WRITE_BLANK);
+        assert_eq!(
+            otp.status.reg.get(),
+            OtpStatus::DaiIdle::SET.value | OtpStatus::DaiError::SET.value
+        );
+
+        assert_eq!(dai_read(&mut otp, addr), 0xf);
+        assert_eq!(otp.dai_err_code, 0);
+        assert_eq!(otp.status.reg.get(), OtpStatus::DaiIdle::SET.value);
     }
 
     #[test]
