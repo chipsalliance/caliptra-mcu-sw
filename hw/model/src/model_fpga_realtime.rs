@@ -540,6 +540,9 @@ impl McuHwModel for ModelFpgaRealtime {
             cptra_obf_key: params.cptra_obf_key,
             csr_hmac_key: params.csr_hmac_key,
             itrng_nibbles: params.itrng_nibbles,
+            // The standard MCU FPGA fixtures do not request ES1.
+            #[cfg(hw_rev = "latest")]
+            itrng1_nibbles: None,
             etrng_responses: params.etrng_responses,
             trng_mode: Some(caliptra_hw_model::TrngMode::Internal),
             random_sram_puf: params.random_sram_puf,
