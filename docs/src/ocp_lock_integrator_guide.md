@@ -244,6 +244,12 @@ A standard reference implementation is available at [`platforms/common/src/ocp_l
 
 During kernel startup, the board initializes the `OcpLockContext` from the ROM handoff table and injects it into the `OtpComponent`:
 
+Obtain the handoff through `HandoffData::get()`, which validates its marker and
+major version. The Caliptra capsule's `get_ocp_lock_state()` accessor performs
+the same validation and returns an error for an invalid header; its HEK
+metadata syscalls report `ErrorCode::NOSUPPORT` in that case. OCP LOCK state is
+present in handoff version 1.0, so no additional minor-version gate is needed.
+
 ```rust
 #[cfg(feature = "ocp-lock")]
 let ocp_lock_ctx = handoff.as_ref().map(|ho| {
