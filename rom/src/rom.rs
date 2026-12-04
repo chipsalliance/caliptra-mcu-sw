@@ -147,8 +147,13 @@ mod soc_config_tests {
     use std::boxed::Box;
 
     fn soc() -> Soc {
+        soc_with_hw_config(0)
+    }
+
+    fn soc_with_hw_config(hw_config: u32) -> Soc {
         assert_eq!(align_of::<soc::regs::Soc>(), align_of::<u32>());
         let words = Box::leak(Box::new([0u32; size_of::<soc::regs::Soc>() / 4]));
+        words[core::mem::offset_of!(soc::regs::Soc, cptra_hw_config) / 4] = hw_config;
         Soc::new(unsafe { StaticRef::new(words.as_ptr().cast()) })
     }
 
@@ -211,6 +216,84 @@ mod soc_config_tests {
         #[cfg(not(hw_capability = "named-soc-ifc-config"))]
         let configured = soc.registers.ss_strap_generic[3].get();
         assert_eq!(configured, initial | STABLE_OWNER_KEY_ENABLE);
+    }
+
+    #[test]
+    fn routes_es0_configuration_for_selected_core() {
+        let soc = soc();
+        soc.registers.ss_strap_generic[2].set(0xdead_beef);
+        soc.configure_itrng(CptraItrngArgs {
+            bypass_mode: true,
+            window_size: 1024,
+            config0: 0x0310_00fa,
+            config1: 0x0003_0038,
+            #[cfg(hw_capability = "dedicated-itrng-config")]
+            es0_single_bit_lane: Some(CptraItrngLane::Lane2),
+            #[cfg(hw_capability = "dedicated-itrng-config")]
+            es1: None,
+        });
+
+        assert_eq!(
+            soc.registers.cptra_i_trng_entropy_config_0.get(),
+            0x0310_00fa
+        );
+        assert_eq!(
+            soc.registers.cptra_i_trng_entropy_config_1.get(),
+            0x0003_0038
+        );
+        #[cfg(hw_capability = "dedicated-itrng-config")]
+        {
+            assert_eq!(soc.registers.ss_strap_generic[2].get(), 0xdead_beef);
+            assert_eq!(
+                soc.registers.cptra_i_trng_entropy_config_2.get(),
+                0x8005_0400
+            );
+        }
+        #[cfg(not(hw_capability = "dedicated-itrng-config"))]
+        assert_eq!(soc.registers.ss_strap_generic[2].get(), 0x8000_0400);
+    }
+
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    #[test]
+    fn programs_es1_only_with_a_profile_and_dual_hardware() {
+        let profile = CptraItrngEs1Config {
+            low_threshold: 129,
+            high_threshold: 385,
+            repetition_count: 59,
+            alert_threshold: 4,
+            window_size: 512,
+            single_bit_lane: Some(CptraItrngLane::Lane3),
+        };
+        let existing = (0x0180_0080, 0x0002_0029, 0x0001_0200);
+        for (dual, es1, expected) in [
+            (true, Some(profile), (0x0181_0081, 0x0004_003b, 0x0007_0200)),
+            (true, None, existing),
+            (false, Some(profile), existing),
+        ] {
+            let hw_config = soc::bits::CptraHwConfig::DualItrngEn.val(u32::from(dual));
+            let soc = soc_with_hw_config(hw_config.value);
+            soc.registers.cptra_i_trng1_entropy_config_0.set(existing.0);
+            soc.registers.cptra_i_trng1_entropy_config_1.set(existing.1);
+            soc.registers.cptra_i_trng1_entropy_config_2.set(existing.2);
+            soc.configure_itrng(CptraItrngArgs {
+                bypass_mode: false,
+                window_size: 1024,
+                config0: 0x0300_0000,
+                config1: 0x0002_0029,
+                es0_single_bit_lane: None,
+                es1,
+            });
+
+            assert_eq!(soc.registers.cptra_i_trng_entropy_config_2.get(), 1024);
+            assert_eq!(
+                (
+                    soc.registers.cptra_i_trng1_entropy_config_0.get(),
+                    soc.registers.cptra_i_trng1_entropy_config_1.get(),
+                    soc.registers.cptra_i_trng1_entropy_config_2.get(),
+                ),
+                expected
+            );
+        }
     }
 }
 
@@ -976,29 +1059,109 @@ impl Soc {
         notif0.write(mci::bits::Notif0IntrT::NotifCptraMcuResetReqSts::SET);
     }
 
-    /// Configure the Caliptra iTRNG parameters.
+    /// Configure the Caliptra iTRNG before `CPTRA_FUSE_WR_DONE`.
     pub fn configure_itrng(&self, args: CptraItrngArgs) {
-        let bypass_mode = u32::from(args.bypass_mode) << 31;
-        let window_size = u32::from(args.window_size);
-        self.registers.ss_strap_generic[2].set(bypass_mode | window_size);
+        #[cfg(not(hw_capability = "dedicated-itrng-config"))]
+        self.registers.ss_strap_generic[2]
+            .set((u32::from(args.bypass_mode) << 31) | u32::from(args.window_size));
         self.registers
             .cptra_i_trng_entropy_config_0
             .set(args.config0);
         self.registers
             .cptra_i_trng_entropy_config_1
             .set(args.config1);
+        #[cfg(hw_capability = "dedicated-itrng-config")]
+        {
+            use soc::bits::{CptraHwConfig, EntropyConfig0, EntropyConfig1};
+
+            self.registers
+                .cptra_i_trng_entropy_config_2
+                .write(itrng_config2(
+                    args.window_size,
+                    args.es0_single_bit_lane,
+                    args.bypass_mode,
+                ));
+
+            if let Some(es1) = args.es1.filter(|_| {
+                self.registers
+                    .cptra_hw_config
+                    .is_set(CptraHwConfig::DualItrngEn)
+            }) {
+                self.registers.cptra_i_trng1_entropy_config_0.write(
+                    EntropyConfig0::LowThreshold.val(u32::from(es1.low_threshold))
+                        + EntropyConfig0::HighThreshold.val(u32::from(es1.high_threshold)),
+                );
+                self.registers.cptra_i_trng1_entropy_config_1.write(
+                    EntropyConfig1::RepetitionCount.val(u32::from(es1.repetition_count))
+                        + EntropyConfig1::AlertThreshold.val(u32::from(es1.alert_threshold)),
+                );
+                self.registers
+                    .cptra_i_trng1_entropy_config_2
+                    .write(itrng_config2(es1.window_size, es1.single_bit_lane, false));
+            }
+        }
+    }
+}
+
+#[cfg(hw_capability = "dedicated-itrng-config")]
+fn itrng_config2(
+    window_size: u16,
+    single_bit_lane: Option<CptraItrngLane>,
+    bypass_mode: bool,
+) -> tock_registers::fields::FieldValue<u32, soc::bits::EntropyConfig2::Register> {
+    use soc::bits::EntropyConfig2;
+
+    let config = EntropyConfig2::FipsWindowSize.val(u32::from(window_size))
+        + EntropyConfig2::BypassMode.val(u32::from(bypass_mode));
+    match single_bit_lane {
+        Some(lane) => {
+            config + EntropyConfig2::SingleBitMode::SET + EntropyConfig2::RngBitSel.val(lane as u32)
+        }
+        None => config,
     }
 }
 
 /// Caliptra iTRNG configuration parameters.
 ///
-/// See the [spec](https://chipsalliance.github.io/caliptra-web/docs/2.1/firmware/rom_spec.html#entropy-source-configuration-registers)
-/// for more details.
+/// `config0` and `config1` come from the reference ES0 OTP fields.
 pub struct CptraItrngArgs {
     pub bypass_mode: bool,
     pub window_size: u16,
     pub config0: u32,
     pub config1: u32,
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    pub es0_single_bit_lane: Option<CptraItrngLane>,
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    pub es1: Option<CptraItrngEs1Config>,
+}
+
+/// A physical noise-source lane to select in 2.2 single-bit mode.
+#[cfg(hw_capability = "dedicated-itrng-config")]
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub enum CptraItrngLane {
+    Lane0 = 0,
+    Lane1 = 1,
+    Lane2 = 2,
+    Lane3 = 3,
+}
+
+/// Platform-qualified ES1 health-test settings for dual iTRNG.
+///
+/// Zero window or threshold values select Core ROM defaults where applicable.
+/// The adaptive-proportion low threshold must be zero in multi-channel mode.
+/// The window is in symbols (one bit in single-bit mode). Bypass is not
+/// supported with dual iTRNG.
+#[cfg(hw_capability = "dedicated-itrng-config")]
+#[derive(Clone, Copy, Debug)]
+pub struct CptraItrngEs1Config {
+    pub low_threshold: u16,
+    pub high_threshold: u16,
+    pub repetition_count: u16,
+    pub alert_threshold: u16,
+    pub window_size: u16,
+    /// `None` selects multi-channel mode.
+    pub single_bit_lane: Option<CptraItrngLane>,
 }
 
 /// Number of users supported by the MCU MBOX ACL mechanism.
@@ -1375,9 +1538,15 @@ pub struct RomParameters<'a> {
     /// Required to use `Otp::compute_sw_digest` and `Otp::write_sw_digest_and_lock`.
     pub otp_digest_iv: Option<u64>,
     pub otp_digest_const: Option<u128>,
-    /// Caliptra entropy bypass mode. See [spec](https://chipsalliance.github.io/caliptra-web/docs/2.1/firmware/rom_spec.html#entropy-source-configuration-registers)
-    /// for more details.
+    /// Caliptra ES0 characterization bypass. Not valid on dual-iTRNG hardware.
     pub itrng_entropy_bypass_mode: bool,
+    /// Optional 2.2 ES0 lane selection. `None` uses multi-channel mode.
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    pub itrng_es0_single_bit_lane: Option<CptraItrngLane>,
+    /// Optional 2.2 platform profile, used only when dual iTRNG is enabled.
+    /// `None` preserves the ES1 registers; reset-zero values use Core defaults.
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    pub itrng_es1_config: Option<CptraItrngEs1Config>,
     /// Optional bitmask of I3C service modes the ROM may enter.
     /// When `None`, no I3C services are available. When set, the ROM will
     /// enter the I3C mailbox handler for the enabled services when the

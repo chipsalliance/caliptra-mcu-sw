@@ -1483,6 +1483,10 @@ impl BootFlow for ColdBoot {
             window_size: window_size as u16,
             config0,
             config1,
+            #[cfg(hw_capability = "dedicated-itrng-config")]
+            es0_single_bit_lane: params.itrng_es0_single_bit_lane,
+            #[cfg(hw_capability = "dedicated-itrng-config")]
+            es1: params.itrng_es1_config,
         });
 
         caliptra_mcu_romtime::println!("[mcu-rom] Populating fuses");
