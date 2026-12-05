@@ -1,10 +1,14 @@
-# rom-sdk-2.2.0
+# rom-sdk-2.2.0rc1
 
-## Caliptra MCU ROM SDK 2.2.0 Release Notes
+## Caliptra MCU ROM SDK 2.2.0 RC1 Release Notes
 
 Release notes for ROM and `romtime` changes introduced since ROM SDK 2.1.1.
 Hardware-specific 2.2 functionality uses `CALIPTRA_HW_REV=latest`; the 2.1
 hardware and Core selections remain supported.
+
+This prerelease is not a qualified release. The embedded MCU runtime version
+remains 2.2.0; the RC1 suffix identifies the release candidate, not a separate
+numeric firmware version.
 
 ### Features
 
@@ -37,7 +41,7 @@ hardware and Core selections remain supported.
 - Re-enable vendor-lock and ROM ECC integration tests on 2.2 (#2422)
 - Reference ULPI configurations are not subsystem PHY requirements. Recovery validation does not establish USB CV, full high-speed throughput, or L1 suspend/resume compliance.
 
-**Full Changelog**: https://github.com/chipsalliance/caliptra-mcu-sw/compare/rom-sdk-2.1.1...rom-sdk-2.2.0
+**Full Changelog**: https://github.com/chipsalliance/caliptra-mcu-sw/compare/rom-sdk-2.1.1...rom-sdk-2.2.0rc1
 
 # rt-sdk-2.1.2
 
