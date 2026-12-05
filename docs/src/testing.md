@@ -82,4 +82,94 @@ To ensure your test is built by default and included in CI, add the feature name
 
 ## Continuous Integration (CI)
 
+### VCK190 Device 0 kernel USB stress (latest only)
+
+The `test-usb-stress-dev0` runtime exposes the CST1 stress personality from
+the kernel, without loading userspace processes. A 100-microsecond kernel alarm
+services the USB driver; it does not replace the kernel loop with a busy loop.
+The short polling interval allows deferred EP0 status actions to complete
+within the host's SET_ADDRESS recovery window.
+Each ARM-side Rust test first boots the USB OCP recovery ROM and transfers Core
+firmware, the stress-specific SoC manifest, and the stress-enabled MCU runtime
+through the internal ULPI host. Automatic I3C firmware recovery is disabled.
+After confirmed USB recovery and MCU runtime boot, the host signals the kernel
+through MCI generic input wire 0. Generic output wire 1 reports readiness or
+failure. The kernel takes Device 0 out of OCP recovery and initializes CST1;
+the host resets and re-enumerates USB before running stress transfers.
+Device 0 owns the shared hub/PHY and its private USB SRAM.
+
+The internal host serializes command submission by pausing automatic SOFs,
+waiting for idle, executing one command, then restoring SOFs. Without this,
+an automatic SOF can start after software observes idle; the RTL then ignores
+the command write while busy, leaving the previous command's DONE/PID visible.
+This is not handled by replaying transfers: ambiguous transaction failures
+still fail explicitly.
+
+```shell
+CALIPTRA_HW_REV=latest cargo xtask all-build --platform fpga \
+  --rom-features core_test --separate-runtimes \
+  --runtime-features test-usb-stress-dev0 --output target/usb-stress-fw.zip
+```
+
+The standard FPGA CI `nightly-ci` profile selects all ten hardware stress tests
+on latest/2.2. They are not compiled for 2.1. To run only these tests from the
+ARM test archive on VCK190, set `CPTRA_FIRMWARE_BUNDLE` to that bundle, use
+profile `nightly-ci`, and filter with `-E 'test(test_fpga_usb_stress_dev0)'`.
+Alternatively, build the standalone Rust test executable:
+
+```shell
+CALIPTRA_HW_REV=latest \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+  cargo test -p caliptra-mcu-tests-integration --features fpga_realtime \
+  --target aarch64-unknown-linux-gnu --no-run
+```
+
+Copy the executable reported by Cargo and the firmware bundle to VCK190, then
+run the executable there with `CPTRA_FIRMWARE_BUNDLE` set to the bundle's
+absolute path and arguments
+`--nocapture --test-threads=1 test_fpga_usb_stress_dev0`.
+This runner does not require Python, Cargo, or nextest on the board.
+
+Every hardware test includes the CST1 handshake and a fresh USB recovery boot.
+The Rust suite covers the following subset of the standalone stress application:
+
+| Test | VCK190 coverage |
+|---|---|
+| `control` | Echo lengths 0, 1, 31, 63, 64, 65, 255, 512 and 1024; short/ZLP termination; oversized request STALL/recovery |
+| `chapter9` / descriptors | Full/truncated device descriptors; configuration/alternate/endpoint trees; GET_CONFIGURATION; device/interface/EP0 GET_STATUS; strings; qualifier/other-speed descriptors; SET/GET_INTERFACE; invalid descriptor STALL/recovery; post-check loopback |
+| Device states/reset | Default-state enumeration, addressed/configured transitions, deconfiguration, address changes including return to zero, invalid address rejection, reconfiguration clearing alternate/halt/toggles, physical bus reset clearing configuration/control state and DATA0 recovery |
+| Request validation | Invalid recipient/value/index/length matrix; absent endpoints/interfaces/alternates; unsupported remote-wakeup controls, SET_DESCRIPTOR, BOS and bulk SYNCH_FRAME; actual STALL and subsequent EP0/bulk recovery |
+| Control sequencing | Superseding SETUP aborts unacknowledged configuration changes and partial OUT/IN transfers; control stores commit only after status ACK; next SETUP restarts DATA1 |
+| Hub framework | Hub device/configuration/class descriptors, truncation, configuration/status read-back, child port state, invalid descriptor STALL recovery and subsequent child traffic |
+| `bulk` | Source/sink-mode OUT sink only, with short HS packets and device counters |
+| `loopback` | 96 OUT/IN pairs at lengths 0, 1, 7, 31, 63 and 64; payload, DATA0/DATA1 and device counter checks |
+| `halt` / `alternate` | IN/OUT halt, actual STALL, clear-halt/DATA0 recovery, clear of an unhalted IN endpoint, alternate read-back and subsequent traffic |
+| `soak` | Five seconds of 64-byte loopback with payload and device counter checks |
+
+This is a CST1 Chapter 9 subset, not USB-IF compliance certification.
+The device retains legal 512-byte HS endpoint descriptors, but the current
+internal FPGA host has only 64-byte packet buffers. Control transfers span
+multiple EP0 packets; bulk packets remain limited to 64 bytes.
+
+The following cases are not supported or qualified by this suite:
+
+- HS source-mode IN and full-size HS bulk traffic: the peer emits 512-byte
+  source packets, exceeding the host receive buffer.
+- `duplex`, `queued_bulk`, and `queued_control`: the MMIO engine executes one
+  synchronous transaction at a time, without an asynchronous host queue.
+- `cancel`: the internal host has no OS transfer cancellation or pipe APIs.
+- `port_cycle`: Windows/libusbK physical-port cycling is not available here.
+- Device 1: the current VCK190 image does not expose its CSR/SRAM windows.
+- Full-speed enumeration, suspend/resume and remote-wakeup signaling: the current
+  host API does not provide these operations. Remote wakeup is not advertised
+  by CST1; its unsupported control requests are checked for STALL.
+- HS electrical test-mode entry/signaling and USB-IF command-verifier
+  qualification. Hub coverage excludes its interrupt endpoint and exhaustive
+  hub-class behavior.
+
+State tests avoid requiring any particular response where USB defines behavior
+as unspecified. The request matrix is deliberately bounded, not an exhaustive
+enumeration of all setup packets. Remaining cases need a suitable physical host
+or future FPGA host support. No Python application is needed for this Rust suite.
+
 The CI workflow in `.github/workflows/build-test.yml` uses the same `xtask` commands to build and run tests. By maintaining the runtime feature list in `builder/src/features.rs`, you ensure that CI always tests the same set of features as your local default build. The emulator itself no longer uses feature flags; all test features are enabled at runtime using the `--test-feature` flag.
