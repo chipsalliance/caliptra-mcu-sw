@@ -100,6 +100,15 @@ when the slot is zero, accepts an existing matching hash, and fails on a
 different hash or failed readback. This is not physical OTP provisioning and
 must not be used with production hardware or different signing keys.
 
+On latest/2.2, this standalone development variant also owns the empty boot-time
+stash handoff. After Core ROM is mailbox-ready and out of reset, its platform
+hook verifies that no measurement slots are populated, asserts `END_STASH`, and
+verifies `STASH_BANK_STATUS.end_stash` before firmware recovery. Unexpected
+populated slots, inconsistent lock state, or failed readback halt with vendor
+error `0xf8540001`. This is not a general production measurement policy:
+platforms with early measurements must publish and lock their slots before
+finalizing the bank. Ordinary FPGA/2.1 ROM behavior is unchanged.
+
 The HTG variant uses a 3,600,000,000-cycle MCU recovery watchdog budget for GUI
 bring-up (60 seconds at 60 MHz) in production, manufacturing and debug states.
 Core watchdog settings and the ordinary FPGA MCU watchdog budget remain

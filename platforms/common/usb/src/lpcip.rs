@@ -240,6 +240,7 @@ impl LpcipUsbDriver {
 
     fn configure_hub(&self, connected: bool) -> Result<(), UsbError> {
         let control = Control::Enable::SET.value
+            | Control::LpmSup::SET.value
             | Control::ForceNeedclk::SET.value
             | if self.params.self_powered {
                 Control::SelfPowered::SET.value
@@ -280,7 +281,8 @@ impl LpcipUsbDriver {
                 power_register.set((word & !0xff) | u32::from(self.params.max_power_2ma));
             }
         }
-        let mask = Control::Enable::SET.value | Control::Dcon::SET.value;
+        let mask =
+            Control::Enable::SET.value | Control::Dcon::SET.value | Control::LpmSup::SET.value;
         if registers.hub_control.get() & mask != control & mask {
             return Err(UsbError::HubConfigurationMismatch);
         }
