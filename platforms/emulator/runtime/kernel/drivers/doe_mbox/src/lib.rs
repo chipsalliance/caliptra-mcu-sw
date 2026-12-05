@@ -13,7 +13,7 @@ use core::cell::Cell;
 use kernel::debug;
 use kernel::hil::time::{Alarm, AlarmClient, Time};
 use kernel::utilities::cells::{OptionalCell, TakeCell};
-use kernel::utilities::registers::interfaces::{ReadWriteable, Readable, Writeable};
+use kernel::utilities::registers::interfaces::{Readable, Writeable};
 use kernel::utilities::StaticRef;
 use kernel::ErrorCode;
 #[cfg(test)]
@@ -138,7 +138,7 @@ impl<'a, A: Alarm<'a>> EmulatedDoeTransport<'a, A> {
         // Write 1 to clear the RESET_REQ event
         self.registers
             .doe_mbox_event
-            .modify(DoeMboxEvent::ResetReq::SET);
+            .write(DoeMboxEvent::ResetReq::SET);
         // If we are in TxInProgress state, we need to defer the reset
         if self.state.get() == DoeMboxState::TxInProgress {
             self.pending_reset.set(true);
@@ -174,7 +174,7 @@ impl<'a, A: Alarm<'a>> EmulatedDoeTransport<'a, A> {
         // Clear the DATA_READY event, writing 1 to the event register
         self.registers
             .doe_mbox_event
-            .modify(DoeMboxEvent::DataReady::SET);
+            .write(DoeMboxEvent::DataReady::SET);
 
         let doe_buf = match self.doe_data_buf.take() {
             Some(buf) => buf,
