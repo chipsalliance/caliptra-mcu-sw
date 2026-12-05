@@ -22,16 +22,19 @@ use caliptra_mcu_libsyscall_caliptra::mailbox::MailboxError;
 use caliptra_mcu_libsyscall_caliptra::otp::Otp;
 use caliptra_mcu_libtock_platform::ErrorCode;
 use caliptra_ocp_eat::CborEncoder;
-use core::str::FromStr;
 
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-use const_oid::db::rfc5912::{ECDSA_WITH_SHA_384, ID_EC_PUBLIC_KEY, SECP_384_R_1};
-use der::{
-    asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, SetOf, UintRef},
-    AnyRef, DateTime, Decode, Encode, Sequence, Tag, ValueOrd,
-};
+use const_oid::db::rfc5912::ECDSA_WITH_SHA_384;
+use der::asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, UintRef};
+use der::{AnyRef, Sequence, ValueOrd};
 use spki::{AlgorithmIdentifier, SubjectPublicKeyInfo};
+
+mod x509;
+
+/// Largest `cert_buf` length `get_hpke_public_key_x509` uses when ML-DSA-87 signs in place: the
+/// longest TBS it accepts, the signature headers, the DPE staging and the digest.
+pub const ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN: usize = x509::IN_PLACE_SIGN_LEN;
 
 const SHA384_HASH_SIZE: usize = 48;
 const MAX_HEK_SLOTS: usize = 8;
@@ -109,11 +112,6 @@ async fn execute_mailbox_cmd(
     }
 }
 
-const TCG_HPKE_IDENTIFIERS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.23.133.21.1.1");
-
-const ID_ALG_ML_KEM_1024: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.4.3");
-const ID_ALG_HYBRID_MLKEM_1024_ECDH_P384: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.6.63");
 pub const ID_ML_DSA_87: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19");
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -241,20 +239,6 @@ pub struct EcdsaSignature<'a> {
     pub r: der::asn1::UintRef<'a>,
     pub s: der::asn1::UintRef<'a>,
 }
-
-fn strip_leading_zeros(mut bytes: &[u8]) -> &[u8] {
-    while !bytes.is_empty() && bytes[0] == 0 {
-        bytes = &bytes[1..];
-    }
-    if bytes.is_empty() {
-        &[0]
-    } else {
-        bytes
-    }
-}
-
-const ID_CE_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
-const ID_CE_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct BasicConstraints {
@@ -458,213 +442,76 @@ impl<'a> OcpLock<'a> {
         self.execute(req).await
     }
 
-    /// Encodes and hashes the TBS in `cert_buf`, then signs the digest into it.
-    /// One future, so the caller's TBS locals are held across a single await.
+    /// Hashes the TBS at `cert_buf[TBS_START..tbs_end]`, then signs the digest into `cert_buf`
+    /// from `sig_off`, so in-place ML-DSA-87 staging leaves the TBS intact.
     async fn hash_and_sign_tbs<S: OcpLockSigner>(
-        tbs: &TbsCertificate<'_>,
         cert_buf: &mut [u8],
+        tbs_end: usize,
+        sig_off: usize,
         signer: &S,
     ) -> CaliptraApiResult<()> {
         // The digest waits in the last 48 B of `cert_buf`, not in the future.
         let (buf, digest) = cert_buf
             .split_last_chunk_mut::<SHA384_HASH_SIZE>()
             .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
-        let tbs_len: usize = tbs.encoded_len()?.try_into()?;
-        let (tbs_der, work) = buf
-            .split_at_mut_checked(tbs_len)
+        let (tbs, work) = buf
+            .split_at_mut_checked(tbs_end)
             .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
-        cm_sha384(tbs.encode_to_slice(tbs_der)?, work, digest).await?;
-        signer.sign(Self::DPE_LABEL, digest, buf).await
+        let tbs = tbs
+            .get(x509::TBS_START..)
+            .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+        cm_sha384(tbs, work, digest).await?;
+        let sig_buf = buf
+            .get_mut(sig_off..)
+            .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+        signer.sign(Self::DPE_LABEL, digest, sig_buf).await
     }
 
     /// Wraps `hpke_handle` with an X.509 certificate signed by the MCU FW DPE
     /// context using the signer's negotiated endorsement algorithm.
-    /// `cert_buf` must hold the TBS plus 464 B (CM_SHA staging and digest) and the signature plus
-    /// the 48 B digest; ML-DSA-87 in place needs 7,276 B.
+    /// `cert_buf` must hold the 1,684 B GET_HPKE_PUB_KEY response, the TBS plus 468 B (offset 4,
+    /// CM_SHA staging and digest), and the signature plus the 48 B digest from the TBS end (18 B
+    /// later for ML-DSA-87); ML-DSA-87 signs in place when 7,294 B follow the TBS.
     pub async fn get_hpke_public_key_x509<S: OcpLockSigner>(
         &self,
         handle: &HpkeHandle,
         cert_buf: &mut [u8],
         signer: &S,
     ) -> CaliptraApiResult<usize> {
+        // The response goes to the tail of `cert_buf`, so this future does not hold it.
+        let rsp_off = x509::pub_key_resp_offset(cert_buf.len())?;
+        let rsp = cert_buf
+            .get_mut(rsp_off..rsp_off + x509::PUB_KEY_RESP_LEN)
+            .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+        rsp.fill(0);
         let mut req = OcpLockGetHpkePubKeyReq {
             hpke_handle: handle.handle,
             ..Default::default()
         };
+        execute_mailbox_cmd(
+            self.mailbox,
+            OcpLockGetHpkePubKeyReq::ID.into(),
+            req.as_mut_bytes(),
+            rsp,
+        )
+        .await?;
 
-        let resp = self.get_hpke_pub_key(&mut req).await?;
-        let pub_key =
-            resp.pub_key
-                .get(..resp.pub_key_len as usize)
-                .ok_or(CaliptraApiError::OcpLock(
-                    OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
-                ))?;
-
-        let spki = match handle.hpke_algorithm {
-            HpkeAlgorithms::ECDH_P384_HKDF_SHA384_AES_256_GCM => SubjectPublicKeyInfo {
-                algorithm: AlgorithmIdentifier {
-                    oid: ID_EC_PUBLIC_KEY,
-                    parameters: Some(AnyRef::from(&SECP_384_R_1)),
-                },
-                subject_public_key: BitStringRef::new(0, pub_key)?,
-            },
-            HpkeAlgorithms::ML_KEM_1024_HKDF_SHA384_AES_256_GCM => SubjectPublicKeyInfo {
-                algorithm: AlgorithmIdentifier {
-                    oid: ID_ALG_ML_KEM_1024,
-                    parameters: None,
-                },
-                subject_public_key: BitStringRef::new(0, pub_key)?,
-            },
-            HpkeAlgorithms::ML_KEM_1024_ECDH_P384_HKDF_SHA384_AES_256_GCM => {
-                if pub_key.len() < MLKEM1024_ENCAPS_KEY_SIZE + Self::P384_PUB_KEY_SIZE {
-                    return Err(CaliptraApiError::OcpLock(
-                        OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
-                    ));
-                }
-                SubjectPublicKeyInfo {
-                    algorithm: AlgorithmIdentifier {
-                        oid: ID_ALG_HYBRID_MLKEM_1024_ECDH_P384,
-                        parameters: None,
-                    },
-                    subject_public_key: BitStringRef::new(0, pub_key)?,
-                }
-            }
-            _ => Err(CaliptraApiError::OcpLock(
-                OcpLockError::RUNTIME_HPKE_UNSUPPORTED_ALGORITHM,
-            ))?,
-        };
-
-        let mut subject_der = [0u8; Self::SUBJECT_DER_BUF_SIZE];
-        let subject = encode_subject_name(Self::ENDORSEMENT_CERT_CN, &mut subject_der)?;
-
-        let mut issuer_der = [0u8; Self::ISSUER_DER_BUF_SIZE];
-        let issuer = encode_subject_name(Self::ENDORSEMENT_CERT_ISSUER_CN, &mut issuer_der)?;
-
-        let hpke_idents = HpkeIdentifiers::try_from(handle.hpke_algorithm.clone())?;
-
-        let mut hpke_idents_der = [0u8; Self::HPKE_IDENTS_DER_BUF_SIZE];
-        let mut writer = der::SliceWriter::new(&mut hpke_idents_der);
-        writer.encode(&hpke_idents)?;
-        let hpke_idents_der_len: usize = hpke_idents.encoded_len()?.try_into()?;
-        let hpke_idents_der_slice = &hpke_idents_der[..hpke_idents_der_len];
-
-        let basic_constraints = BasicConstraints {
-            ca: None,
-            path_len: None,
-        };
-        let mut bc_der = [0u8; Self::BASIC_CONSTRAINTS_DER_BUF_SIZE];
-        let mut writer = der::SliceWriter::new(&mut bc_der);
-        writer.encode(&basic_constraints)?;
-        let bc_der_len: usize = basic_constraints.encoded_len()?.try_into()?;
-        let bc_der_slice = &bc_der[..bc_der_len];
-
-        let key_usage = BitStringRef::new(0, Self::KEY_USAGE_KEY_ENCIPHERMENT)?; // keyEncipherment (bit 2)
-        let mut ku_der = [0u8; Self::KEY_USAGE_DER_BUF_SIZE];
-        let mut writer = der::SliceWriter::new(&mut ku_der);
-        writer.encode(&key_usage)?;
-        let ku_der_len: usize = key_usage.encoded_len()?.try_into()?;
-        let ku_der_slice = &ku_der[..ku_der_len];
-
-        let ext_hpke = Extension {
-            extn_id: TCG_HPKE_IDENTIFIERS,
-            critical: false,
-            extn_value: hpke_idents_der_slice,
-        };
-
-        let ext_bc = Extension {
-            extn_id: ID_CE_BASIC_CONSTRAINTS,
-            critical: true,
-            extn_value: bc_der_slice,
-        };
-
-        let ext_ku = Extension {
-            extn_id: ID_CE_KEY_USAGE,
-            critical: true,
-            extn_value: ku_der_slice,
-        };
-        let sig_algo_oid = signer.algorithm().signature_oid();
-
-        let tbs = TbsCertificate {
-            version: Self::X509_VERSION_3,
-            serial_number: UintRef::new(self.config.endorsement_cert_serial_number())?,
-            signature: AlgorithmIdentifier {
-                oid: sig_algo_oid,
-                parameters: None,
-            },
-            // TODO(clundin): Get issuer from DPE Certify Key
-            issuer,
-            validity: Validity {
-                // TODO(clundin): Use a newer date ?
-                not_before: GeneralizedTime::from_date_time(DateTime::from_str(
-                    Self::VALIDITY_NOT_BEFORE,
-                )?),
-                not_after: GeneralizedTime::from_date_time(DateTime::from_str(
-                    Self::VALIDITY_NOT_AFTER,
-                )?),
-            },
-            subject,
-            subject_public_key_info: spki,
-            extensions: Some([ext_hpke, ext_bc, ext_ku]),
-        };
-
+        let sig_alg = signer.algorithm();
+        let tbs_end = x509::write_tbs(
+            cert_buf,
+            rsp_off,
+            &handle.hpke_algorithm,
+            sig_alg,
+            self.config.endorsement_cert_serial_number(),
+        )?;
         let sig_len = signer.signature_size();
-        // The signer gets `cert_buf` minus the digest tail.
-        if cert_buf.len() < sig_len + SHA384_HASH_SIZE {
+        // The signer gets the rest of `cert_buf` from `sig_off`, minus the digest.
+        let sig_off = x509::sig_offset(tbs_end, sig_alg, sig_len);
+        if cert_buf.len() < sig_off + sig_len + SHA384_HASH_SIZE {
             return Err(CaliptraApiError::InvalidArgBufferTooSmall);
         }
-        // Sign into the 4-byte-aligned `cert_buf` (all but the digest tail) first so
-        // ML-DSA-87 can stage `SignWithExportedMldsaResp` (7,228 B) in-place
-        // without allocating from the scratch pool, then move the 4,627-byte
-        // signature to the tail so `out_buf` at the front can hold the encoded
-        // cert.
-        Self::hash_and_sign_tbs(&tbs, cert_buf, signer).await?;
-        let split = cert_buf.len() - sig_len;
-        cert_buf.copy_within(0..sig_len, split);
-        let (out_buf, sig_buf) = cert_buf.split_at_mut(split);
-
-        let mut sig_der = [0u8; Self::SIGNATURE_DER_BUF_SIZE];
-        let cert = match signer.algorithm() {
-            EndorsementAlgorithm::EcdsaP384Sha384 => {
-                let r_stripped = strip_leading_zeros(&sig_buf[..Self::P384_SCALAR_SIZE]);
-                let s_stripped = strip_leading_zeros(
-                    &sig_buf[Self::P384_SCALAR_SIZE..Self::P384_SIGNATURE_SIZE],
-                );
-
-                let r = der::asn1::UintRef::new(r_stripped)?;
-                let s = der::asn1::UintRef::new(s_stripped)?;
-
-                let sig = EcdsaSignature { r, s };
-
-                let mut writer = der::SliceWriter::new(&mut sig_der);
-                writer.encode(&sig)?;
-                let sig_der_len = sig.encoded_len()?.try_into()?;
-                let sig_der_slice = &sig_der[..sig_der_len];
-
-                Certificate {
-                    tbs_certificate: tbs,
-                    signature_algorithm: AlgorithmIdentifier {
-                        oid: ECDSA_WITH_SHA_384,
-                        parameters: None,
-                    },
-                    signature: BitStringRef::new(0, sig_der_slice)?,
-                }
-            }
-            EndorsementAlgorithm::MlDsa87 => Certificate {
-                tbs_certificate: tbs,
-                signature_algorithm: AlgorithmIdentifier {
-                    oid: ID_ML_DSA_87,
-                    parameters: None,
-                },
-                signature: BitStringRef::new(0, &sig_buf[..sig_len])?,
-            },
-        };
-
-        let mut writer = der::SliceWriter::new(out_buf);
-        writer.encode(&cert)?;
-
-        let cert_len: usize = cert.encoded_len()?.try_into()?;
-        cert_buf[cert_len..].fill(0);
-        Ok(cert_len)
+        Self::hash_and_sign_tbs(cert_buf, tbs_end, sig_off, signer).await?;
+        x509::finish_cert(cert_buf, tbs_end, sig_off, sig_len, sig_alg)
     }
 
     pub async fn generate_mpk(
@@ -850,23 +697,6 @@ impl<'a> OcpLock<'a> {
 
         Ok(report_len)
     }
-}
-
-fn encode_subject_name<'a>(cn: &[u8], buf: &'a mut [u8]) -> CaliptraApiResult<AnyRef<'a>> {
-    let cn_oid = ObjectIdentifier::new_unwrap("2.5.4.3"); // Common Name
-    let cn_val = AnyRef::new(Tag::Utf8String, cn)?;
-    let atav = AttributeTypeAndValue {
-        oid: cn_oid,
-        value: cn_val,
-    };
-    let rdn = SetOf::try_from([atav])?;
-    let subject_name = [rdn];
-
-    let mut writer = der::SliceWriter::new(buf);
-    writer.encode(&subject_name)?;
-    let len: usize = subject_name.encoded_len()?.try_into()?;
-    let bytes = &buf[..len];
-    Ok(AnyRef::from_der(bytes)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
