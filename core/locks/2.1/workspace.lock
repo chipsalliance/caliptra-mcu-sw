@@ -1157,6 +1157,7 @@ name = "caliptra-mcu-config"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.0",
+ "caliptra-mcu-hw-revision",
  "caliptra-mcu-registers-generated",
 ]
 
