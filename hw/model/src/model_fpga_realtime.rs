@@ -793,26 +793,34 @@ impl McuHwModel for ModelFpgaRealtime {
             // assert FIRMWARE_BOOT_FLOW_COMPLETE since the ROM may stay in a
             // service loop instead of booting the runtime.
             const ROM_ONLY_WAIT_CYCLES: u64 = 800_000_000;
-            let start_cycle = self.cycle_count();
-            self.step_until(|hw| hw.cycle_count() - start_cycle >= ROM_ONLY_WAIT_CYCLES);
+            let start_cycle = self.cycle_count() as u32;
+            self.step_until(|hw| {
+                u64::from((hw.cycle_count() as u32).wrapping_sub(start_cycle))
+                    >= ROM_ONLY_WAIT_CYCLES
+                    || hw.mci_boot_checkpoint()
+                        == caliptra_mcu_romtime::McuRomBootStatus::I3cServicesReady as u16
+                    || hw.mci_fw_fatal_error().is_some()
+            });
             println!(
                 "ROM-only boot wait completed at cycle count {}, flow status {}",
                 self.cycle_count(),
                 u32::from(self.mci_flow_status())
             );
             self.base.recovery_started = false;
-            // Reconfigure the I3C controller (RSTDAA+ENTDAA) so the bus
-            // transitions from recovery state to normal TTI operation.
-            // The RSTDAA strips the target's dynamic address, then ENTDAA
-            // re-assigns it. This ensures the controller and target are in
-            // sync for private write transactions.
-            println!("Resetting I3C controller for TTI mode");
-            {
-                let i3c_ctrl = self.base.i3c_controller().unwrap();
-                let ctrl = i3c_ctrl.controller.lock().unwrap();
-                ctrl.ready.set(false);
+            if self.mci_fw_fatal_error().is_none() {
+                // Reconfigure the I3C controller (RSTDAA+ENTDAA) so the bus
+                // transitions from recovery state to normal TTI operation.
+                // The RSTDAA strips the target's dynamic address, then ENTDAA
+                // re-assigns it. This ensures the controller and target are in
+                // sync for private write transactions.
+                println!("Resetting I3C controller for TTI mode");
+                {
+                    let i3c_ctrl = self.base.i3c_controller().unwrap();
+                    let ctrl = i3c_ctrl.controller.lock().unwrap();
+                    ctrl.ready.set(false);
+                }
+                self.base.i3c_controller().unwrap().configure();
             }
-            self.base.i3c_controller().unwrap().configure();
         }
 
         Ok(())
