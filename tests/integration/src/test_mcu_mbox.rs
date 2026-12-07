@@ -71,6 +71,33 @@ pub mod test {
     type Hkdf384 = Hkdf<Sha384>;
     type Hkdf512 = Hkdf<Sha512>;
 
+    /// Longest wait for the firmware's mailbox service, in emulator ticks.
+    const MAILBOX_READY_TIMEOUT_TICKS: u32 = 5_000_000;
+    /// Emulator ticks between two checks for the firmware's mailbox service.
+    const MAILBOX_READY_POLL_TICKS: u32 = 1_000;
+
+    /// Waits until the firmware reports that its mailbox service is running, for at most
+    /// `MAILBOX_READY_TIMEOUT_TICKS`.
+    fn wait_for_mailbox_ready(mci_ptr: u64) {
+        use caliptra_mcu_romtime::McuBootMilestones;
+        use tock_registers::interfaces::Readable;
+        // SAFETY: `mci_ptr` is the address of the model's MCI register mapping. The test joins
+        // the thread that calls this before it drops the model.
+        let mci = unsafe { caliptra_mcu_romtime::StaticRef::new(mci_ptr as *const mci::regs::Mci) };
+        let mut waited_ticks = 0;
+        while waited_ticks < MAILBOX_READY_TIMEOUT_TICKS
+            && caliptra_mcu_testing_common::is_emulator_running()
+        {
+            let milestones =
+                McuBootMilestones::from((mci.mci_reg_fw_flow_status.get() >> 16) as u16);
+            if milestones.contains(McuBootMilestones::FIRMWARE_MAILBOX_READY) {
+                return;
+            }
+            sleep_emulator_ticks(MAILBOX_READY_POLL_TICKS);
+            waited_ticks += MAILBOX_READY_POLL_TICKS;
+        }
+    }
+
     struct StopEmulatorOnDrop;
 
     impl Drop for StopEmulatorOnDrop {
@@ -82,6 +109,8 @@ pub mod test {
     /// Chunk size for splitting large AES-GCM payloads.
     /// Set to 2048 to ensure total request (headers ~140 bytes + data) fits within 4K SRAM.
     const AES_GCM_CHUNK_SIZE: usize = 2048;
+    /// Emulator ticks between two checks for a mailbox response.
+    const RESPONSE_POLL_TICKS: u32 = 1_000;
 
     #[derive(Clone, Copy)]
     enum McuMboxTestSuite {
@@ -271,8 +300,7 @@ pub mod test {
             if !caliptra_mcu_testing_common::is_emulator_running() {
                 exit(-1);
             }
-            // Wait for firmware to initialize
-            sleep_emulator_ticks(5_000_000);
+            wait_for_mailbox_ready(mci_ptr);
             let mci_base =
                 unsafe { caliptra_mcu_romtime::StaticRef::new(mci_ptr as *const mci::regs::Mci) };
             let mbox_transport = McuMailboxTransport::new(mci_base);
@@ -392,7 +420,7 @@ pub mod test {
                             );
                             return Err(McuMailboxError::Timeout);
                         }
-                        sleep_emulator_ticks(100_000);
+                        sleep_emulator_ticks(RESPONSE_POLL_TICKS);
                     }
                     Err(e) => {
                         if continue_on_error {
@@ -403,7 +431,7 @@ pub mod test {
                                 );
                                 return Err(McuMailboxError::Timeout);
                             }
-                            sleep_emulator_ticks(100_000);
+                            sleep_emulator_ticks(RESPONSE_POLL_TICKS);
                         } else {
                             return Err(e);
                         }

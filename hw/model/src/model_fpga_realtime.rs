@@ -16,7 +16,7 @@ use caliptra_hw_model::{
 use caliptra_image_types::FwVerificationPqcKeyType;
 use caliptra_mcu_emulator_registers_generated::network_mbox::NetworkMboxPeripheral;
 use caliptra_mcu_romtime::LifecycleControllerState;
-use caliptra_mcu_romtime::McuBootMilestones;
+use caliptra_mcu_romtime::{McuBootMilestones, McuRomBootStatus};
 use caliptra_mcu_testing_common::i3c::{
     I3cBusCommand, I3cBusResponse, I3cTcriCommand, I3cTcriResponseXfer, ResponseDescriptor,
 };
@@ -256,7 +256,15 @@ impl ModelFpgaRealtime {
         read_requests: Arc<Mutex<VecDeque<u16>>>,
     ) {
         while running.load(Ordering::Relaxed) {
-            for rx in i3c_rx.try_iter() {
+            // Block for a short time so that this thread does not spin on a core that the
+            // main loop needs.
+            let rx = match i3c_rx.recv_timeout(Duration::from_millis(1)) {
+                Ok(rx) => rx,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                // No client is left to send commands.
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            {
                 match rx.cmd.cmd {
                     I3cTcriCommand::Regular(ref cmd) => {
                         if cmd.rnw() == 1 {
@@ -272,8 +280,9 @@ impl ModelFpgaRealtime {
                             read_requests.lock().unwrap().push_back(len);
                         } else if !rx.cmd.data.is_empty() {
                             // wait for space in the write FIFOs
-                            while controller.cmd_fifo_level() == 0
-                                || controller.write_fifo_level() < 16
+                            while running.load(Ordering::Relaxed)
+                                && (controller.cmd_fifo_level() == 0
+                                    || controller.write_fifo_level() < 16)
                             {
                                 std::thread::sleep(Duration::from_millis(1));
                             }
@@ -792,9 +801,22 @@ impl McuHwModel for ModelFpgaRealtime {
             // ROM-only mode: wait for recovery to deliver firmware, but don't
             // assert FIRMWARE_BOOT_FLOW_COMPLETE since the ROM may stay in a
             // service loop instead of booting the runtime.
+            // A ROM that enters its I3C services loop reports that in the boot checkpoint, and
+            // a ROM that jumps to firmware sets the boot flow milestone. Either ends the wait
+            // early.
             const ROM_ONLY_WAIT_CYCLES: u64 = 800_000_000;
+            let services_ready = [
+                u16::from(McuRomBootStatus::I3cServicesReady),
+                u16::from(McuRomBootStatus::I3cServicesComplete),
+            ];
             let start_cycle = self.cycle_count();
-            self.step_until(|hw| hw.cycle_count() - start_cycle >= ROM_ONLY_WAIT_CYCLES);
+            self.step_until(|hw| {
+                hw.cycle_count() - start_cycle >= ROM_ONLY_WAIT_CYCLES
+                    || services_ready.contains(&hw.mci_boot_checkpoint())
+                    || hw
+                        .mci_boot_milestones()
+                        .contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE)
+            });
             println!(
                 "ROM-only boot wait completed at cycle count {}, flow status {}",
                 self.cycle_count(),
