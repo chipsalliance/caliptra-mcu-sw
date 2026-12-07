@@ -12,7 +12,8 @@
 #![no_std]
 
 use caliptra_mcu_registers_generated::fuses;
-use caliptra_mcu_rom_common::{fatal_error, RomEnv};
+use caliptra_mcu_rom_common::fatal_error;
+use caliptra_mcu_test_harness::RomEnv;
 use tock_registers::interfaces::{Readable, Writeable};
 
 const GO_BIT: u32 = 1 << 0;

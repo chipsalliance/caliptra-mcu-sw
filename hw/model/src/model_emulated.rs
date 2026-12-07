@@ -118,11 +118,6 @@ pub struct ModelEmulated {
     _flash_storage: tempfile::TempDir,
 }
 
-impl ModelEmulated {
-    const SOC_IFC_ADDR: u32 = 0x3003_0000;
-    const SOC_MBOX_ADDR: u32 = 0x3002_0000;
-}
-
 fn hash_slice(slice: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     std::hash::Hash::hash_slice(slice, &mut hasher);
@@ -436,7 +431,7 @@ impl McuHwModel for ModelEmulated {
         // an ACTIVATE_FIRMWARE reset, before Caliptra has completed the command.
         let soc_ifc = unsafe {
             caliptra_registers::soc_ifc::RegisterBlock::new_with_mmio(
-                Self::SOC_IFC_ADDR as *mut u32,
+                <&mut Self as SocManager>::SOC_IFC_ADDR as *mut u32,
                 BusMmio::new(
                     caliptra_cpu
                         .bus
@@ -1065,6 +1060,9 @@ impl McuManager for &mut ModelEmulated {
 }
 
 impl SocManager for &mut ModelEmulated {
+    const SOC_IFC_ADDR: u32 = 0x3003_0000;
+    const SOC_MBOX_ADDR: u32 = 0x3002_0000;
+
     const MAX_WAIT_CYCLES: u32 = 40_000_000; // 100ms @400MHz
 
     type TMmio<'a>
@@ -1084,14 +1082,6 @@ impl SocManager for &mut ModelEmulated {
         // Go through `McuHwModel::output()` rather than the field, stamping the
         // log sink with the current emulator time.
         writeln!(self.output().logger(), "{args}").unwrap()
-    }
-
-    fn soc_ifc_addr(&self) -> u32 {
-        ModelEmulated::SOC_IFC_ADDR
-    }
-
-    fn soc_mbox_addr(&self) -> u32 {
-        ModelEmulated::SOC_MBOX_ADDR
     }
 }
 

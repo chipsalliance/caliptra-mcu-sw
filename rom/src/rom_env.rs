@@ -13,49 +13,34 @@ Abstract:
 --*/
 
 use crate::Soc;
-use caliptra_api::mailbox::SUBSYSTEM_MAILBOX_SIZE_LIMIT;
 use caliptra_api::SocManager;
 use caliptra_mcu_registers_generated::{i3c, lc_ctrl, mci, otp_ctrl, soc};
 use caliptra_mcu_romtime::{Lifecycle, Otp};
-use caliptra_mcu_romtime::{Mci, StaticRef, MAILBOX_MAX_WAIT_CYCLES};
-use caliptra_ureg::RealMmioMut;
+use caliptra_mcu_romtime::{Mci, StaticRef};
 use core::ptr::addr_of;
 
-/// Caliptra's SoC interface at the addresses of the platform memory map that
-/// the ROM is linked with.
-pub struct RomCaliptraSoC;
+/// A Caliptra SoC interface for unit tests, which do not access registers.
+#[cfg(test)]
+pub(crate) type TestSoC = caliptra_mcu_romtime::CaliptraSoC<0, 0>;
 
-impl SocManager for RomCaliptraSoC {
-    const MAX_WAIT_CYCLES: u32 = MAILBOX_MAX_WAIT_CYCLES;
-
-    /// The MCU only talks to a Caliptra in subsystem mode, where the mailbox is
-    /// 16 KiB. Larger requests have to use the external mailbox (AXI staging).
-    const MAILBOX_SIZE_LIMIT: usize = SUBSYSTEM_MAILBOX_SIZE_LIMIT;
-
-    type TMmio<'a> = RealMmioMut<'a>;
-
-    fn mmio_mut(&mut self) -> Self::TMmio<'_> {
-        RealMmioMut::default()
-    }
-
-    /// Provides a delay function to be invoked when polling mailbox status.
-    fn delay(&mut self) {
-        core::hint::spin_loop();
-    }
-
-    fn soc_ifc_addr(&self) -> u32 {
-        // Safety: MCU_MEMORY_MAP fields are linker-provided constants.
-        unsafe { crate::MCU_MEMORY_MAP.soc_offset }
-    }
-
-    fn soc_mbox_addr(&self) -> u32 {
-        // Safety: MCU_MEMORY_MAP fields are linker-provided constants.
-        unsafe { crate::MCU_MEMORY_MAP.mbox_offset }
+/// The MCI peripheral at the address of the platform memory map.
+///
+/// For code that has no [`RomEnv`] at hand, such as fatal error handlers.
+pub fn rom_mci() -> Mci {
+    // Safety: MCU_MEMORY_MAP fields are linker-provided constants.
+    unsafe {
+        Mci::new(StaticRef::new(
+            crate::MCU_MEMORY_MAP.mci_offset as *const mci::regs::Mci,
+        ))
     }
 }
 
-/// ROM Environment containing all peripherals and managers
-pub struct RomEnv {
+/// ROM Environment containing all peripherals and managers.
+///
+/// `S` is the platform's Caliptra SoC interface. Its register addresses are
+/// compile-time constants of the platform, so the platform names the type,
+/// usually as an alias of [`caliptra_mcu_romtime::CaliptraSoC`].
+pub struct RomEnv<S: SocManager> {
     pub mci: Mci,
     pub soc: Soc,
     pub lc: Lifecycle,
@@ -64,11 +49,11 @@ pub struct RomEnv {
     pub i3c_base: StaticRef<i3c::regs::I3c>,
     pub i3c1: crate::i3c::I3c,
     pub i3c1_base: StaticRef<i3c::regs::I3c>,
-    pub soc_manager: RomCaliptraSoC,
+    pub soc_manager: S,
     pub straps: StaticRef<caliptra_mcu_config::McuStraps>,
 }
 
-impl RomEnv {
+impl<S: SocManager + Default> RomEnv<S> {
     /// Create a new ROM environment with all peripherals initialized
     pub fn new() -> Self {
         // Get straps
@@ -107,14 +92,14 @@ impl RomEnv {
                 i3c_base,
                 i3c1,
                 i3c1_base,
-                soc_manager: RomCaliptraSoC,
+                soc_manager: S::default(),
                 straps,
             }
         }
     }
 }
 
-impl Default for RomEnv {
+impl<S: SocManager + Default> Default for RomEnv<S> {
     fn default() -> Self {
         Self::new()
     }

@@ -2242,7 +2242,6 @@ dependencies = [
  "caliptra-mcu-registers-generated",
  "caliptra-mcu-romtime",
  "caliptra-mcu-usb-common",
- "caliptra-ureg",
  "constant_time_eq 0.4.2",
  "riscv-csr",
  "rv32i",

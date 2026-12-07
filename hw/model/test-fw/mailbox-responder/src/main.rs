@@ -6,8 +6,8 @@
 #![no_std]
 
 use caliptra_mcu_registers_generated::mci;
-use caliptra_mcu_rom_common::RomEnv;
 use caliptra_mcu_romtime::McuBootMilestones;
+use caliptra_mcu_test_harness::RomEnv;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
 fn run() -> ! {
