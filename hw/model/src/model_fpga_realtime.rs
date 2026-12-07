@@ -49,6 +49,9 @@ const DEFAULT_PRIVATE_READ_LEN: u16 = 256;
 /// read before giving up (target may not have data queued yet).
 const CLIENT_READ_MAX_RETRIES: u32 = 5000;
 
+/// How long the model's teardown waits for the threads spawned with the emulator state.
+const HELPER_THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Explicit vendor key parameters override `otp_memory`, as on the emulator.
 fn apply_vendor_key_overrides(
     otp: &mut [u8],
@@ -1057,6 +1060,9 @@ impl SocManager for &mut ModelFpgaRealtime {
 
 impl Drop for ModelFpgaRealtime {
     fn drop(&mut self) {
+        // Ask the threads that use this model's registers to stop.
+        self.state.stop();
+
         self.close_openocd();
 
         // ensure that we put the I3C target into a state where we will reset it properly
@@ -1073,6 +1079,16 @@ impl Drop for ModelFpgaRealtime {
             .store(false, Ordering::Relaxed);
         if let Some(handle) = self.i3c_handle.take() {
             handle.join().expect("Failed to join I3C thread");
+        }
+
+        // Dropping the base model puts the subsystem in reset and resets the AXI bus. A
+        // register access by another thread during either reset can hang the board, so
+        // wait for the threads that hold pointers to the registers.
+        let still_running = self
+            .state
+            .wait_for_spawned_threads(HELPER_THREAD_EXIT_TIMEOUT);
+        for location in still_running {
+            println!("Thread spawned at {location} is still running at model teardown");
         }
     }
 }
