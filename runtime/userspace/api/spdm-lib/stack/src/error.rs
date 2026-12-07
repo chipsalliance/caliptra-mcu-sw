@@ -192,6 +192,9 @@ pub const SPDM_RESPONSE_NOT_READY: SpdmError = SpdmError::new(0x42);
 pub const SPDM_REQUEST_RESYNCH: SpdmError = SpdmError::new(0x43);
 /// `OperationFailed` — requested operation failed in the responder.
 pub const SPDM_OPERATION_FAILED: SpdmError = SpdmError::new(0x44);
+/// `RequestSessionTerminated` — responder policy terminated the session
+/// when `TerminationPolicy == 1`.
+pub const SPDM_REQUEST_SESSION_TERMINATED: SpdmError = SpdmError::new(0x46);
 /// `LargeResponse` — response exceeds the single-frame size; requester
 /// must use chunked reads.
 pub const SPDM_LARGE_RESPONSE: SpdmError = SpdmError::new(0x0F);

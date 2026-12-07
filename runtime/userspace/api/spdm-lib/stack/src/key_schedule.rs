@@ -123,6 +123,39 @@ impl<K: Clone> KeySchedule<K> {
         self.master_ctx.shared_secret = Some(secret);
     }
 
+    /// Construct an established `KeySchedule` from restored data-phase traffic secrets
+    /// and sequence numbers.
+    pub fn from_restored_data_keys(
+        version_str: &'static [u8],
+        request_data_secret: K,
+        response_data_secret: K,
+        request_seq: u64,
+        response_seq: u64,
+    ) -> Self {
+        let mut ks = Self::new(version_str);
+        ks.data_ctx.request_data_secret = Some(request_data_secret);
+        ks.data_ctx.response_data_secret = Some(response_data_secret);
+        ks.data_ctx.request_seq = request_seq;
+        ks.data_ctx.response_seq = response_seq;
+        ks
+    }
+
+    /// Return the active data-phase traffic secrets and sequence numbers, if derived.
+    pub fn data_secrets_and_seqs(&self) -> Option<(&K, &K, u64, u64)> {
+        Some((
+            self.data_ctx.request_data_secret.as_ref()?,
+            self.data_ctx.response_data_secret.as_ref()?,
+            self.data_ctx.request_seq,
+            self.data_ctx.response_seq,
+        ))
+    }
+
+    /// Return the current data-phase `(request_seq, response_seq)`.
+    #[inline]
+    pub fn data_seq_numbers(&self) -> (u64, u64) {
+        (self.data_ctx.request_seq, self.data_ctx.response_seq)
+    }
+
     // ── Handshake keys ──────────────────────────────────────────────
 
     /// Derive handshake keys from the shared secret and TH1' hash.
@@ -307,6 +340,9 @@ impl<K: Clone> KeySchedule<K> {
         ciphertext: &mut [u8],
     ) -> McuResult<(usize, [u8; 16])> {
         let (key, seq) = self.aead_key_and_seq(key_type)?;
+        if *seq == u64::MAX {
+            return Err(mcu_error::codes::INVARIANT);
+        }
         let result = pal
             .aead_encrypt(io, key, spdm_version, *seq, aad, plaintext, ciphertext)
             .await?;
@@ -329,6 +365,9 @@ impl<K: Clone> KeySchedule<K> {
         plaintext: &mut [u8],
     ) -> McuResult<usize> {
         let (key, seq) = self.aead_key_and_seq(key_type)?;
+        if *seq == u64::MAX {
+            return Err(mcu_error::codes::INVARIANT);
+        }
         let result = pal
             .aead_decrypt(io, key, spdm_version, *seq, aad, ciphertext, tag, plaintext)
             .await?;
