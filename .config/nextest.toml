@@ -55,6 +55,11 @@ store-failure-output = true
 
 [profile.nightly-ci]
 inherits = "nightly"
+# nextest releases before profile inheritance ignore `inherits`, so the settings of
+# `nightly` that the FPGA run depends on are repeated here.
+failure-output = "immediate-final"
+fail-fast = false
+slow-timeout = { period = "5m", terminate-after = 6 }
 retries = 2
 # Tests that program OTP with LifecycleControllerState::Dev as the initial
 # state hang the FPGA at "Taking subsystem out of reset" (confirmed locally
@@ -124,6 +129,11 @@ default-filter = """
 #     poisoned-lock cascade in Drop) when run after the lifecycle tests;
 #     tracked upstream. Still runs on the emulator profile.
 
+[profile.nightly-ci.junit]
+path = "/tmp/junit.xml"
+store-success-output = false
+store-failure-output = true
+
 [[profile.nightly-ci.overrides]]
 filter = "package(caliptra-mcu-tests-integration) and test(test_firmware_update_streaming_fpga)"
 # FPGA PLDM firmware-update streaming transfers are slow and now also cover
@@ -148,10 +158,19 @@ default-filter = """
 
 [profile.nightly-ci-spdm]
 inherits = "nightly"
+# Repeated from `nightly` for nextest releases that ignore `inherits`.
+failure-output = "immediate-final"
+fail-fast = false
+slow-timeout = { period = "5m", terminate-after = 6 }
 default-filter = """
 (package(caliptra-mcu-tests-integration) and test(test_mctp_spdm_attestation_pcr_quote)) |
 (package(caliptra-mcu-tests-integration) and test(test_mctp_spdm_responder_conformance))
 """
+
+[profile.nightly-ci-spdm.junit]
+path = "/tmp/junit.xml"
+store-success-output = false
+store-failure-output = true
 
 [[profile.nightly-ci-spdm.overrides]]
 filter = "package(caliptra-mcu-tests-integration) and test(test_mctp_spdm_responder_conformance)"
