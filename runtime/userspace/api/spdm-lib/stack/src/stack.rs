@@ -279,6 +279,20 @@ impl<S, L> ConnectionState<S, L> {
     /// partially-accumulated VCA/M1/L1 context, so it must not be carried into
     /// the post-resync negotiation.
     pub(crate) fn out_of_order(&mut self) -> SpdmError {
+        // One line per latch event (later requests short-circuit in dispatch), so
+        // a requester stuck in RequestResynch shows which phase set the latch.
+        #[cfg(feature = "debug-trace")]
+        {
+            use core::fmt::Write;
+            let mut console = caliptra_mcu_libtock_console::Console::<
+                caliptra_mcu_libsyscall_caliptra::DefaultSyscalls,
+            >::writer();
+            let _ = writeln!(
+                console,
+                "SPDM: out-of-order request in phase {}, RequestResynch latched",
+                self.phase as u8
+            );
+        }
         self.resync_required = true;
         self.transcript.reset();
         SPDM_REQUEST_RESYNCH

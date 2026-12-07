@@ -24,7 +24,7 @@ use crate::error::{
     SpdmResult, SPDM_DATA_TOO_LARGE, SPDM_INVALID_REQUEST, SPDM_UNSPECIFIED,
     SPDM_UNSUPPORTED_REQUEST,
 };
-use crate::stack::ConnectionState;
+use crate::stack::{ConnectionState, Phase};
 
 /// Decodes a VENDOR_DEFINED request, dispatches it to `vdm`, and frames the
 /// VENDOR_DEFINED_RESPONSE.
@@ -41,6 +41,13 @@ pub(crate) async fn handle_vendor_defined_request<'a, Pal: SpdmPal, V: SpdmVdmBa
     spdm_msg: &[u8],
     secure_session: bool,
 ) -> SpdmResult<(PalBytes<'a, Pal>, usize)> {
+    // Same rule as a VENDOR_DEFINED_REQUEST carried by CHUNK_SEND: it needs
+    // NEGOTIATE_ALGORITHMS first, so arriving before it is out of order (DSP0274
+    // section 17, General ordering rules). Inside a session the phase is always
+    // past algorithms, so this only fires on the plaintext path.
+    if (state.phase as u8) < (Phase::AfterAlgorithms as u8) {
+        return Err(state.out_of_order());
+    }
     let (hdr, body) = SpdmMsgHdrPdu::ref_from_prefix(spdm_msg).map_err(|_| SPDM_INVALID_REQUEST)?;
     let version = SpdmVersion::from_u8(hdr.version).unwrap_or(state.version);
 

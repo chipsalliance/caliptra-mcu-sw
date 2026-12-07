@@ -366,3 +366,30 @@ fn set_certificate_before_algorithms_returns_request_resynch_and_latches() {
     assert_eq!(err.spec_byte(), 0x43);
     assert!(state.resync_required);
 }
+
+// Section 17: an inline VENDOR_DEFINED_REQUEST before NEGOTIATE_ALGORITHMS is
+// out of order, like one carried by CHUNK_SEND, and latches the connection.
+#[test]
+fn vendor_defined_before_algorithms_returns_request_resynch_and_latches() {
+    let pal = TestPal::default();
+    let mut state = ConnectionState::<TestHashState, Vec<u8>>::default();
+    let mut sessions = crate::session::SessionManager::new();
+    state.phase = Phase::AfterCapabilities;
+
+    let io = TestIo::message(vec![
+        SpdmVersion::V12.to_u8(),
+        ReqRespCode::VENDOR_DEFINED_REQUEST.0,
+        0,
+        0,
+    ]);
+    let err = dispatch_code(
+        &mut state,
+        &mut sessions,
+        &pal,
+        ReqRespCode::VENDOR_DEFINED_REQUEST,
+        &io,
+    )
+    .unwrap_err();
+    assert_eq!(err.spec_byte(), 0x43);
+    assert!(state.resync_required);
+}
