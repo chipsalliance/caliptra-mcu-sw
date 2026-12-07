@@ -41,6 +41,39 @@ const SPDM_READINESS_POLL_CYCLES: u64 = 10_000_000;
 /// carry a pending-read length in bytes 1-2.
 const MCTP_MDB: u8 = 0xAE;
 
+/// Extends the 32 bit cycle counter of the FPGA wrapper to 64 bits.
+///
+/// The hardware counter wraps every 2^32 core clock cycles (240 s at 17.9 MHz, 72 s at 60 MHz)
+/// and restarts from zero while the subsystem is held in reset. `update` must be called at
+/// least once every 2^28 cycles to see each wrap.
+#[derive(Default)]
+struct CycleCounter {
+    last_raw: u32,
+    /// Cycles since the subsystem last left reset.
+    since_reset: u64,
+    /// Cycles counted since the model was created, across subsystem resets.
+    total: u64,
+}
+
+impl CycleCounter {
+    fn update(&mut self, raw: u32) {
+        // A wrap takes the counter from the top sixteenth of its range to the bottom
+        // sixteenth. Any other step backwards is a restart after a subsystem reset.
+        const WRAP_FROM: u32 = 0xf000_0000;
+        const WRAP_TO: u32 = 0x1000_0000;
+        let last = self.last_raw;
+        self.last_raw = raw;
+        if raw >= last || (last >= WRAP_FROM && raw < WRAP_TO) {
+            let delta = u64::from(raw.wrapping_sub(last));
+            self.since_reset += delta;
+            self.total += delta;
+        } else {
+            self.since_reset = u64::from(raw);
+            self.total += u64::from(raw);
+        }
+    }
+}
+
 /// Default private-read length used when the client requests a read
 /// but the IBI did not carry a length (non-MCTP flows).
 const DEFAULT_PRIVATE_READ_LEN: u16 = 256;
@@ -117,6 +150,8 @@ pub struct ModelFpgaRealtime {
     i3c_ibi_reads_pending: u32,
     flash_boot: bool,
     check_booted_to_runtime: bool,
+    /// Extension of the 32 bit hardware cycle counter.
+    cycles: CycleCounter,
     caliptra_firmware: Option<Vec<u8>>,
     soc_manifest: Option<Vec<u8>>,
     mcu_firmware: Option<Vec<u8>>,
@@ -135,7 +170,11 @@ impl ModelFpgaRealtime {
     }
 
     fn sync_spdm_responder_readiness(&mut self) {
-        let cycle = self.cycle_count();
+        // Use the count that keeps running across subsystem resets, so that polling does not
+        // pause after a reset.
+        self.cycles
+            .update(self.base.wrapper.regs().cycle_count.get());
+        let cycle = self.cycles.total;
         if cycle < self.next_spdm_readiness_poll_cycle {
             return;
         }
@@ -475,7 +514,12 @@ impl McuHwModel for ModelFpgaRealtime {
         }
         self.handle_i3c();
         self.sync_spdm_responder_readiness();
-        update_ticks(self.cycle_count() / 100); // notify tests about current time, but reduce effective speed
+        // Notify tests about the current time, but reduce effective speed. The tick count
+        // never goes backwards: it keeps counting across wraps of the hardware cycle counter
+        // and across subsystem resets.
+        self.cycles
+            .update(self.base.wrapper.regs().cycle_count.get());
+        update_ticks(self.cycles.total / 100);
     }
 
     fn new_unbooted(params: InitParams) -> Result<Self>
@@ -701,6 +745,7 @@ impl McuHwModel for ModelFpgaRealtime {
             i3c_ibi_reads_pending: 0,
             flash_boot: params.flash_boot,
             check_booted_to_runtime: params.check_booted_to_runtime,
+            cycles: CycleCounter::default(),
             caliptra_firmware: Some(params.caliptra_firmware.to_vec()).filter(|f| !f.is_empty()),
             soc_manifest: Some(params.soc_manifest.to_vec()).filter(|f| !f.is_empty()),
             mcu_firmware: Some(params.mcu_firmware.to_vec()).filter(|f| !f.is_empty()),
@@ -881,8 +926,11 @@ impl McuHwModel for ModelFpgaRealtime {
         todo!()
     }
 
+    /// Returns the core clock cycles since the subsystem last left reset.
     fn cycle_count(&mut self) -> u64 {
-        self.base.wrapper.regs().cycle_count.get() as u64
+        self.cycles
+            .update(self.base.wrapper.regs().cycle_count.get());
+        self.cycles.since_reset
     }
 
     fn save_otp_memory(&self, path: &Path) -> Result<()> {
@@ -1078,6 +1126,41 @@ impl Drop for ModelFpgaRealtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cycle_counter_counts_across_wrap() {
+        let mut counter = CycleCounter::default();
+        counter.update(0xffff_ff00);
+        assert_eq!(counter.since_reset, 0xffff_ff00);
+        counter.update(0x0000_0100);
+        assert_eq!(counter.since_reset, 0x1_0000_0100);
+        assert_eq!(counter.total, 0x1_0000_0100);
+        counter.update(0x0000_0200);
+        assert_eq!(counter.since_reset, 0x1_0000_0200);
+    }
+
+    #[test]
+    fn test_cycle_counter_restarts_after_reset() {
+        let mut counter = CycleCounter::default();
+        counter.update(500_000_000);
+        // The subsystem was reset and has run for 1000 cycles since.
+        counter.update(1_000);
+        assert_eq!(counter.since_reset, 1_000);
+        assert_eq!(counter.total, 500_001_000);
+        counter.update(3_000);
+        assert_eq!(counter.since_reset, 3_000);
+        assert_eq!(counter.total, 500_003_000);
+    }
+
+    #[test]
+    fn test_cycle_counter_reset_near_top_of_range() {
+        let mut counter = CycleCounter::default();
+        counter.update(0xf800_0000);
+        // A step back that does not end in the bottom sixteenth is a reset.
+        counter.update(0x2000_0000);
+        assert_eq!(counter.since_reset, 0x2000_0000);
+        assert_eq!(counter.total, 0xf800_0000 + 0x2000_0000);
+    }
     use crate::new;
 
     #[ignore] // temporarily while we debug the FPGA tests
