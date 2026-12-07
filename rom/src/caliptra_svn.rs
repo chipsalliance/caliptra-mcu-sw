@@ -31,7 +31,10 @@ pub(crate) const CALIPTRA_SVN_BITS: u32 = 128;
 /// boot); the SoC manifest SVN is not exposed by `FW_INFO`. No OTP
 /// writes. Caller must have verified `CPTRA_CORE_ANTI_ROLLBACK_DISABLE`
 /// is not set.
-pub(crate) fn check_caliptra_owned_svns(env: &mut RomEnv, manifest: &McuComponentSvnManifest) {
+pub(crate) fn check_caliptra_owned_svns<S: SocManager>(
+    env: &mut RomEnv<S>,
+    manifest: &McuComponentSvnManifest,
+) {
     if manifest.caliptra_runtime_min_svn == 0 {
         return;
     }
@@ -48,7 +51,10 @@ pub(crate) fn check_caliptra_owned_svns(env: &mut RomEnv, manifest: &McuComponen
 
 /// Apply the header's Caliptra-owned SVN burns. Caller must have run
 /// [`check_caliptra_owned_svns`] first; only OTP HW errors fatal here.
-pub(crate) fn burn_caliptra_owned_svns(env: &mut RomEnv, manifest: &McuComponentSvnManifest) {
+pub(crate) fn burn_caliptra_owned_svns<S: SocManager>(
+    env: &mut RomEnv<S>,
+    manifest: &McuComponentSvnManifest,
+) {
     if manifest.caliptra_runtime_min_svn > 0 {
         burn_svn(
             &env.otp,

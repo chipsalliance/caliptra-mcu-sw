@@ -13,8 +13,8 @@ use caliptra_mcu_registers_generated::i3c::bits::{
     RecIntfRegW1cAccess,
     RecoveryStatus::DevRecStatus,
 };
-use caliptra_mcu_rom_common::RomEnv;
 use caliptra_mcu_romtime::McuRomBootStatus;
+use caliptra_mcu_test_harness::RomEnv;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
 const BYPASS_CFG_AXI_DIRECT: u32 = 0x1;

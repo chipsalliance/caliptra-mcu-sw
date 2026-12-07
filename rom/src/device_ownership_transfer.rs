@@ -289,8 +289,8 @@ impl DotBlob {
 /// * `Ok(OwnerPkHash)` - The determined owner's public key hash on success.
 /// * `Err(McuError)` - If any step of the DOT flow fails.
 #[inline(never)]
-pub fn dot_flow(
-    env: &mut RomEnv,
+pub fn dot_flow<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     blob: &DotBlob,
     stable_key_type: CmStableKeyType,
@@ -329,8 +329,8 @@ pub fn dot_flow(
 /// # Returns
 /// * `Ok(DotEffectiveKey)` - The derived effective key handle (CMK) on success.
 /// * `Err(McuError)` - If key derivation fails.
-pub fn derive_stable_key_flow(
-    env: &mut RomEnv,
+pub fn derive_stable_key_flow<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     key_type: CmStableKeyType,
 ) -> McuResult<DotEffectiveKey> {
@@ -341,8 +341,8 @@ pub fn derive_stable_key_flow(
 }
 
 /// Calls Caliptra to derive the DOT Effective Key using the stable key derivation command.
-fn cm_derive_stable_key(
-    env: &mut RomEnv,
+fn cm_derive_stable_key<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     key_type: CmStableKeyType,
 ) -> McuResult<DotEffectiveKey> {
@@ -509,8 +509,8 @@ pub fn verify_dot_blob(
 /// # Returns
 /// * `Ok(Option<OwnerPkHash>)` - The determined owner's public key hash.
 /// * `Err(McuError)` - If owner determination fails.
-fn dot_determine_owner(
-    env: &mut RomEnv,
+fn dot_determine_owner<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     blob: &DotBlob,
 ) -> McuResult<Option<OwnerPkHash>> {
@@ -562,7 +562,11 @@ fn dot_determine_owner(
 /// # Returns
 /// * `Ok(())` - If fuse burning succeeds or no transition is needed.
 /// * `Err(McuError)` - If fuse burning fails.
-fn burn_dot_fuses(env: &mut RomEnv, dot_fuses: &DotFuses, blob: &DotBlob) -> McuResult<()> {
+fn burn_dot_fuses<S: SocManager>(
+    env: &mut RomEnv<S>,
+    dot_fuses: &DotFuses,
+    blob: &DotBlob,
+) -> McuResult<()> {
     caliptra_mcu_romtime::println!("[mcu-rom-dot] Checking for DOT fuse burn requirements");
     env.mci
         .set_flow_checkpoint(McuRomBootStatus::DeviceOwnershipBurnFuses.into());
@@ -1126,8 +1130,8 @@ pub(crate) fn verify_and_write_recovery_blob(
 ///
 /// After this function returns successfully, the caller should request a
 /// subsystem reset so the next boot will find a valid DOT blob.
-pub fn dot_recovery_flow(
-    env: &mut RomEnv,
+pub fn dot_recovery_flow<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     recovery_handler: &dyn DotRecoveryHandler,
     dot_flash: &dyn FlashStorage,
@@ -1170,8 +1174,8 @@ pub fn dot_recovery_flow(
 /// 7. Write a new empty DOT blob (no CAK/LAK) HMAC'd with the new EVEN-state key
 ///
 /// After success, the caller should trigger a warm reset.
-pub fn dot_override_challenge_flow(
-    env: &mut RomEnv,
+pub fn dot_override_challenge_flow<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     transport: &dyn RecoveryTransport,
     dot_flash: &dyn FlashStorage,
@@ -1303,8 +1307,8 @@ pub fn dot_override_challenge_flow(
 /// and zeroed LAK, sealed with the current DOT effective key so that the
 /// device can proceed through the normal DOT flow on next boot and recover
 /// via a DOT recovery operation.
-pub fn write_recovery_dot_blob(
-    env: &mut RomEnv,
+pub fn write_recovery_dot_blob<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     dot_flash: Option<&dyn crate::flash::hil::FlashStorage>,
 ) -> McuResult<()> {
@@ -1324,8 +1328,8 @@ pub fn write_recovery_dot_blob(
 ///
 /// This is used by manifest DOT commands (LOCK, DISABLE, ROTATE) to persist
 /// ownership credentials alongside the fuse burn.
-fn create_and_seal_dot_blob(
-    env: &mut RomEnv,
+fn create_and_seal_dot_blob<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     cak: &OwnerPkHash,
     lak: &LakPkHash,
@@ -1478,8 +1482,8 @@ impl FwManifestDotSection {
 /// # Returns
 /// * `Ok(())` on success (including when all commands are no-ops).
 /// * `Err(McuError)` on an unrecoverable error (unsupported version, OTP failure).
-pub fn process_fw_manifest_dot_commands(
-    env: &mut RomEnv,
+pub fn process_fw_manifest_dot_commands<S: SocManager>(
+    env: &mut RomEnv<S>,
     section: &FwManifestDotSection,
     dot_flash: Option<&dyn crate::flash::hil::FlashStorage>,
 ) -> McuResult<()> {
@@ -1623,14 +1627,14 @@ pub enum DotLockedRecoveryErrorPolicy {
 /// each recovery mechanism in the integrator-chosen order.  If a handler
 /// succeeds it should write the DOT blob to flash and return `Ok(())`;
 /// the caller will then trigger a warm reset.
-pub trait DotLockedRecoveryHandler {
+pub trait DotLockedRecoveryHandler<S: SocManager> {
     /// Return whether this handler provides DOT recovery over I3C.
     fn supports_i3c_dot_recovery(&self) -> bool {
         false
     }
 
     /// Attempt to recover from DOT locked state.
-    fn attempt(&self, env: &mut RomEnv, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()>;
+    fn attempt(&self, env: &mut RomEnv<S>, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()>;
 }
 
 /// Shared context passed to every [`DotLockedRecoveryHandler`].
@@ -1641,21 +1645,21 @@ pub struct DotLockedRecoveryContext<'a> {
 }
 
 /// A [`DotLockedRecoveryHandler`] paired with its error-handling policy.
-pub struct DotLockedRecoveryEntry<'a> {
-    pub handler: &'a dyn DotLockedRecoveryHandler,
+pub struct DotLockedRecoveryEntry<'a, S: SocManager> {
+    pub handler: &'a dyn DotLockedRecoveryHandler<S>,
     pub policy: DotLockedRecoveryErrorPolicy,
 }
 
 /// Manages a sequence of [`DotLockedRecoveryEntry`]s, iterating through them
 /// according to each entry's error policy.
-pub struct DotLockedRecoveryManager<'a> {
-    entries: &'a [DotLockedRecoveryEntry<'a>],
+pub struct DotLockedRecoveryManager<'a, S: SocManager> {
+    entries: &'a [DotLockedRecoveryEntry<'a, S>],
     current: usize,
     retries: u8,
 }
 
-impl<'a> DotLockedRecoveryManager<'a> {
-    pub fn new(entries: &'a [DotLockedRecoveryEntry<'a>]) -> Self {
+impl<'a, S: SocManager> DotLockedRecoveryManager<'a, S> {
+    pub fn new(entries: &'a [DotLockedRecoveryEntry<'a, S>]) -> Self {
         Self {
             entries,
             current: 0,
@@ -1666,7 +1670,11 @@ impl<'a> DotLockedRecoveryManager<'a> {
     /// Run through the handler chain.  Stops and returns `Ok(())` on the
     /// first successful handler.  Returns the last error if all are
     /// exhausted.
-    pub fn run(&mut self, env: &mut RomEnv, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
+    pub fn run(
+        &mut self,
+        env: &mut RomEnv<S>,
+        ctx: &DotLockedRecoveryContext<'_>,
+    ) -> McuResult<()> {
         let mut last_err = McuError::ROM_COLD_BOOT_DOT_NO_RECOVERY_HANDLERS;
         while self.current < self.entries.len() {
             let entry = &self.entries[self.current];
@@ -1704,8 +1712,8 @@ pub struct BackupBlobRecoveryHandler<'a> {
     pub recovery_handler: &'a dyn DotRecoveryHandler,
 }
 
-impl DotLockedRecoveryHandler for BackupBlobRecoveryHandler<'_> {
-    fn attempt(&self, env: &mut RomEnv, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
+impl<S: SocManager> DotLockedRecoveryHandler<S> for BackupBlobRecoveryHandler<'_> {
+    fn attempt(&self, env: &mut RomEnv<S>, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
         caliptra_mcu_romtime::println!("[mcu-rom-dot] Attempting backup-blob recovery");
         dot_recovery_flow(
             env,
@@ -1724,8 +1732,8 @@ pub struct OverrideChallengeRecoveryHandler<'a> {
     pub wdt_timeout: u64,
 }
 
-impl DotLockedRecoveryHandler for OverrideChallengeRecoveryHandler<'_> {
-    fn attempt(&self, env: &mut RomEnv, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
+impl<S: SocManager> DotLockedRecoveryHandler<S> for OverrideChallengeRecoveryHandler<'_> {
+    fn attempt(&self, env: &mut RomEnv<S>, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
         if self.wdt_timeout > 0 {
             env.mci.configure_wdt(self.wdt_timeout, 1);
         }

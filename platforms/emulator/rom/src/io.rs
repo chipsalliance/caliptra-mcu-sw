@@ -1,6 +1,6 @@
 // Licensed under the Apache-2.0 license.
 
-use caliptra_mcu_rom_common::{FatalErrorHandler, RomEnv};
+use caliptra_mcu_rom_common::{rom_mci, FatalErrorHandler};
 use caliptra_mcu_romtime::{Exit, HexWord};
 use core::fmt::Write;
 
@@ -28,7 +28,7 @@ pub(crate) static mut FATAL_ERROR_HANDLER: EmulatorFatalErrorHandler = EmulatorF
 impl FatalErrorHandler for EmulatorFatalErrorHandler {
     fn fatal_error(&mut self, code: u32) -> ! {
         let _ = writeln!(EmulatorWriter {}, "MCU fatal error: {}", HexWord(code));
-        RomEnv::new().mci.set_fw_fatal_error(code);
+        rom_mci().set_fw_fatal_error(code);
         exit_emulator(code);
     }
 }

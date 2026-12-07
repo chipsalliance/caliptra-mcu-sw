@@ -13,20 +13,19 @@ use caliptra_api::{
 use caliptra_ureg::{MmioMut, RealMmioMut};
 use zerocopy::{transmute, FromBytes, IntoBytes};
 
-/// Maximum number of polls of the mailbox status before a command times out.
-pub const MAILBOX_MAX_WAIT_CYCLES: u32 = 400_000;
-
 /// Caliptra's SoC interface at addresses that are fixed at compile time.
 ///
 /// The addresses of the SoC interface and mailbox register blocks are part of
 /// the type, so a platform names its instance once with a type alias.
 #[derive(Default)]
-pub struct CaliptraSoC<const SOC_IFC_ADDR: u32, const SOC_MBOX_ADDR: u32>;
+pub struct CaliptraSoC<const IFC_ADDR: u32, const MBOX_ADDR: u32>;
 
-impl<const SOC_IFC_ADDR: u32, const SOC_MBOX_ADDR: u32> SocManager
-    for CaliptraSoC<SOC_IFC_ADDR, SOC_MBOX_ADDR>
-{
-    const MAX_WAIT_CYCLES: u32 = MAILBOX_MAX_WAIT_CYCLES;
+impl<const IFC_ADDR: u32, const MBOX_ADDR: u32> SocManager for CaliptraSoC<IFC_ADDR, MBOX_ADDR> {
+    const SOC_IFC_ADDR: u32 = IFC_ADDR;
+    const SOC_MBOX_ADDR: u32 = MBOX_ADDR;
+
+    /// Maximum number of wait cycles.
+    const MAX_WAIT_CYCLES: u32 = 400_000;
 
     /// The MCU only talks to a Caliptra in subsystem mode, where the mailbox is
     /// 16 KiB. Larger requests have to use the external mailbox (AXI staging).
@@ -41,14 +40,6 @@ impl<const SOC_IFC_ADDR: u32, const SOC_MBOX_ADDR: u32> SocManager
     /// Provides a delay function to be invoked when polling mailbox status.
     fn delay(&mut self) {
         core::hint::spin_loop();
-    }
-
-    fn soc_ifc_addr(&self) -> u32 {
-        SOC_IFC_ADDR
-    }
-
-    fn soc_mbox_addr(&self) -> u32 {
-        SOC_MBOX_ADDR
     }
 }
 

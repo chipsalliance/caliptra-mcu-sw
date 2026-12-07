@@ -1,5 +1,6 @@
 // Licensed under the Apache-2.0 license
 
+use caliptra_api::SocManager;
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::i3c;
 use caliptra_mcu_registers_generated::i3c::bits::{InterruptStatus, Status, TtiResetControl};
@@ -71,8 +72,8 @@ enum DispatchResult {
 /// Holds split borrows of individual ROM environment fields rather than
 /// `&mut RomEnv`, so that `enter_i3c_services` can independently borrow
 /// `&Mci` for boot-status checkpoints without creating a duplicate handle.
-pub struct DotContext<'a> {
-    pub soc_manager: &'a mut crate::RomCaliptraSoC,
+pub struct DotContext<'a, S: SocManager> {
+    pub soc_manager: &'a mut S,
     pub mci: &'a caliptra_mcu_romtime::Mci,
     pub otp: &'a caliptra_mcu_romtime::otp::Otp,
     pub dot_fuses: &'a crate::DotFuses,
@@ -94,14 +95,14 @@ enum OverrideState {
 ///
 /// The I3C peripheral must already be configured (via `I3c::configure()`)
 /// before constructing this handler.
-pub struct I3cMailboxHandler<'a> {
+pub struct I3cMailboxHandler<'a, S: SocManager> {
     registers: StaticRef<i3c::regs::I3c>,
     services: crate::I3cServicesModes,
     /// I3C target address for PEC computation. Uses the dynamic address
     /// assigned by the controller (via ENTDAA/SETDASA), falling back to
     /// the static address if no dynamic address has been assigned.
     pec_addr: u8,
-    dot_ctx: Option<DotContext<'a>>,
+    dot_ctx: Option<DotContext<'a, S>>,
     override_state: OverrideState,
     /// Word-aligned reassembly buffer (backed by MCI mailbox SRAM).
     reassembly_buf: &'a mut [u32; MAX_REASSEMBLY_WORDS],
@@ -112,12 +113,12 @@ pub struct I3cMailboxHandler<'a> {
     reassembly_next_seq: u8,
 }
 
-impl<'a> I3cMailboxHandler<'a> {
+impl<'a, S: SocManager> I3cMailboxHandler<'a, S> {
     pub fn new(
         registers: StaticRef<i3c::regs::I3c>,
         services: crate::I3cServicesModes,
         target_addr: u8,
-        dot_ctx: Option<DotContext<'a>>,
+        dot_ctx: Option<DotContext<'a, S>>,
         reassembly_buf: &'a mut [u32; MAX_REASSEMBLY_WORDS],
     ) -> Self {
         use caliptra_mcu_registers_generated::i3c::bits::StbyCrDeviceAddr;
@@ -776,7 +777,7 @@ impl<'a> I3cMailboxHandler<'a> {
     }
 }
 
-impl Drop for I3cMailboxHandler<'_> {
+impl<S: SocManager> Drop for I3cMailboxHandler<'_, S> {
     fn drop(&mut self) {
         self.zeroize_reassembly();
         self.override_state.zeroize();

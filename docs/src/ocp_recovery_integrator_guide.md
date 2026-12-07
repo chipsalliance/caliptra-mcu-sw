@@ -113,7 +113,7 @@ let mut entries = [ImageProviderEntry {
 }];
 let manager = ImageProviderManager::new(&mut entries);
 
-caliptra_mcu_rom_common::rom_start(RomParameters {
+caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
     image_provider_manager: Some(manager),
     ..Default::default()
 })?;

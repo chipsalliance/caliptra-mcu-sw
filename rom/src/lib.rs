@@ -151,7 +151,7 @@ fn fatal_error_raw(code: u32) -> ! {
         handler.fatal_error(code);
     } else {
         // If no handler is set, just set the MCI fatal error code and loop forever
-        RomEnv::new().mci.set_fw_fatal_error(code);
+        rom_mci().set_fw_fatal_error(code);
         loop {}
     }
 }

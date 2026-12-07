@@ -16,6 +16,7 @@ Abstract:
 
 use crate::fuses::{DefaultVendorKeyPolicy, VendorKeyPolicy};
 use crate::hil::FlashStorage;
+use caliptra_api::SocManager;
 
 use crate::fatal_error;
 use crate::ColdBoot;
@@ -309,7 +310,7 @@ pub const MCU_SRAM_DEFAULT_PROTECTED_REGION_BLOCKS: u32 = 8; // 32 kB / 4 kB chu
 /// Trait for different boot flows (cold boot, warm reset, firmware update)
 pub trait BootFlow {
     /// Execute the boot flow
-    fn run(env: &mut RomEnv, params: RomParameters) -> !;
+    fn run<S: SocManager>(env: &mut RomEnv<S>, params: RomParameters<'_, S>) -> !;
 }
 
 /// An entropy source provided by the integrator, used for initializing the CFI counters.
@@ -1386,6 +1387,7 @@ impl RecoveryInterface {
 #[cfg(all(test, hw_capability = "recovery-interface-select"))]
 mod recovery_interface_tests {
     use super::*;
+    use crate::rom_env::TestSoC;
     use tock_registers::registers::InMemoryRegister;
 
     struct LockedCapabilities(u32);
@@ -1409,7 +1411,7 @@ mod recovery_interface_tests {
     #[test]
     fn default_parameters_select_i3c_instead_of_the_usb_reset_default() {
         let capabilities = InMemoryRegister::new(0);
-        RomParameters::default()
+        RomParameters::<TestSoC>::default()
             .recovery_interface
             .configure(&capabilities)
             .unwrap();
@@ -1441,7 +1443,7 @@ mod recovery_interface_tests {
 }
 
 #[derive(Default)]
-pub struct RomParameters<'a> {
+pub struct RomParameters<'a, S: SocManager> {
     /// Select Caliptra Core's recovery register backend before boot-go on cold
     /// and warm boot.
     /// Defaults to I3C, including flash and AXI-bypass boot. USB platforms must
@@ -1496,7 +1498,7 @@ pub struct RomParameters<'a> {
     /// respecting each entry's error policy. The first handler that succeeds
     /// triggers a warm reset. If empty, no locked-state recovery is attempted.
     pub dot_locked_recovery_handlers:
-        &'a [crate::device_ownership_transfer::DotLockedRecoveryEntry<'a>],
+        &'a [crate::device_ownership_transfer::DotLockedRecoveryEntry<'a, S>],
     /// Enables DOT-aware recovery reset handling. When enabled, DOT blob
     /// authentication failures publish DEVICE_STATUS=0x94000E before reporting
     /// `FW_ERROR_FATAL`. A subsequent cold boot with RESET_CTRL=0x10 forces the
@@ -1594,7 +1596,7 @@ pub struct RomParameters<'a> {
     pub i3c1_timings: Option<crate::I3cTimings>,
 }
 
-fn initialize_cfi_state(params: &mut RomParameters) {
+fn initialize_cfi_state<S: SocManager>(params: &mut RomParameters<'_, S>) {
     match &mut params.cfi_entropy_source {
         None => {
             if cfg!(feature = "cfi") {
@@ -1613,7 +1615,7 @@ fn initialize_cfi_state(params: &mut RomParameters) {
     }
 }
 
-pub fn rom_start(mut params: RomParameters) {
+pub fn rom_start<S: SocManager + Default>(mut params: RomParameters<'_, S>) {
     caliptra_mcu_romtime::println!("[mcu-rom] Hello from ROM");
     #[cfg(feature = "ocp-lock")]
     caliptra_mcu_romtime::println!("[mcu-rom] OCP LOCK feature enabled");
@@ -1684,8 +1686,8 @@ pub struct AxiUsers {
     pub dma_user: Option<u32>,
 }
 
-impl From<&RomParameters<'_>> for AxiUsers {
-    fn from(params: &RomParameters) -> Self {
+impl<S: SocManager> From<&RomParameters<'_, S>> for AxiUsers {
+    fn from(params: &RomParameters<'_, S>) -> Self {
         AxiUsers {
             mbox_users: params
                 .cptra_mbox_axi_users
@@ -1781,6 +1783,7 @@ mod owner_pk_hash_tests {
 
 #[cfg(test)]
 mod axi_user_tests {
+    use crate::rom_env::TestSoC;
     extern crate std;
 
     use super::*;
@@ -1811,7 +1814,7 @@ mod axi_user_tests {
     fn default_dma_user_matches_sram_config_not_mcu_lsu() {
         for sram_config_user in [0x7e00, MCU_LSU_USER, 0, 1, u32::MAX] {
             let (soc, mci) = registers(sram_config_user);
-            let params = RomParameters {
+            let params = RomParameters::<TestSoC> {
                 cptra_mbox_axi_users: [MCU_LSU_USER, 0, 0, 0, 0],
                 cptra_fuse_axi_user: MCU_LSU_USER,
                 cptra_trng_axi_user: MCU_LSU_USER,
@@ -1842,7 +1845,7 @@ mod axi_user_tests {
     fn explicit_dma_user_overrides_sram_config_including_zero() {
         for dma_user in [0, MCU_LSU_USER, u32::MAX] {
             let (soc, mci) = registers(0x7e00);
-            let params = RomParameters {
+            let params = RomParameters::<TestSoC> {
                 cptra_dma_axi_user: Some(dma_user),
                 ..Default::default()
             };
