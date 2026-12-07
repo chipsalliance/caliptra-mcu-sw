@@ -11,8 +11,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/check-doc-only.yml
+
   caliptra-sw-mcu-rom-smoke-test:
-    if: ${{ vars.RUN_FPGA_CI != 'false' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docs-only != 'true' && vars.RUN_FPGA_CI != 'false' }}
     name: Smoke Test 2.1 (Optional)
     uses: chipsalliance/caliptra-sw/.github/workflows/fpga-subsystem.yml@main
     with:
@@ -25,7 +32,8 @@ jobs:
       extra-features: itrng,ocp-lock
 
   caliptra-sw-mcu-rom-smoke-test-2-2:
-    if: ${{ vars.RUN_FPGA_CI != 'false' }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docs-only != 'true' && vars.RUN_FPGA_CI != 'false' }}
     name: Smoke Test 2.2 (Optional)
     uses: chipsalliance/caliptra-sw/.github/workflows/fpga-subsystem.yml@caliptra-2.2-dev
     with:

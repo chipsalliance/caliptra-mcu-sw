@@ -99,4 +99,48 @@ To ensure your test is built by default and included in CI, add the feature name
 | `test_fpga_usb_stress_dev0_hub_framework` | Hub descriptors, status and downstream-port requests |
 | `test_fpga_usb_stress_dev0_vbus_reconnect` | VBUS loss/restoration and host-reset-driven reconnection without MCU reset |
 
+### Documentation-only classification
+
+The reusable `.github/workflows/check-doc-only.yml` workflow exposes a
+`docs-only` string output. Each PR workflow calls it once and shares its output
+through `needs`:
+
+```yaml
+jobs:
+  changes:
+    uses: ./.github/workflows/check-doc-only.yml
+
+  test:
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Run code checks here"
+```
+
+Callers must permit `contents: read` and `pull-requests: read`. Separate caller
+workflows each execute their own classification.
+
+Only the root `README.md`, `CHANGELOG.md`, `SECURITY.md`, and `.md` files under
+`docs/src/` qualify. Both paths of a rename must qualify. Git tree modes must
+identify ordinary, non-executable files, not symlinks or submodules.
+Documentation configuration, JavaScript, images, and Markdown elsewhere do not
+qualify.
+
+Non-PR events, empty/incomplete file lists, changes reaching the API's 3,000-file
+limit, truncated trees, and PR commits changing since the triggering event
+produce `false`. API errors fail the job without publishing a successful
+classification. Scheduled and manual callers therefore do not skip code tests.
+
+For documentation-only PRs, both revision precheckins and host precheckins still
+run, including their build prerequisites and result aggregation. Other code
+builds, emulator tests, coverage, FPGA tests, bitstream builds, audits, size
+analysis, and automatic backports are skipped. Required emulator and FPGA
+aggregate checks are skipped only when classification succeeds with `true`;
+classification failures are not accepted as intentional skips.
+
+The Deploy docs workflow is unchanged: it builds and deploys on pushes to
+`main` and manual runs, not on PRs. Documentation checks within precheckin
+remain unchanged for both documentation-only and code PRs.
+
 The CI workflow in `.github/workflows/build-test.yml` uses the same `xtask` commands to build and run tests. By maintaining the runtime feature list in `builder/src/features.rs`, you ensure that CI always tests the same set of features as your local default build. The emulator itself no longer uses feature flags; all test features are enabled at runtime using the `--test-feature` flag.
