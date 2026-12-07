@@ -126,9 +126,9 @@ pub struct ConnectionState<S, L> {
     /// subsequent request on this connection is answered with
     /// `ERROR(RequestResynch, 0x43)` until a `GET_VERSION` is received and
     /// successfully processed - `GET_VERSION` clears the latch by way of
-    /// [`Self::reset_negotiation`]. The latch lives inside `ConnectionState`,
-    /// which is per-connection, so a resync on one transport cannot leak into
-    /// another connection's state.
+    /// [`Self::reset_negotiation`]. The latch lives in this `ConnectionState`,
+    /// so it covers every request the owning [`SpdmStack`] serves; another
+    /// stack instance keeps its own latch.
     pub resync_required: bool,
     /// Negotiated SPDM version. Defaults to the minimum supported
     /// version (V1.2) and is overwritten on a successful

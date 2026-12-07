@@ -6,8 +6,8 @@
 //! out of order, the responder answers with `ERROR(RequestResynch, 0x43)` and
 //! must return the same error for **every** subsequent request until a
 //! `GET_VERSION` is received and processed (which resets the connection and
-//! clears the latch). The latch is per-connection, so a resync on one connection
-//! must not affect another.
+//! clears the latch). The latch lives in the stack's `ConnectionState`, so a
+//! resync on one stack instance must not affect another.
 
 extern crate std;
 
@@ -131,10 +131,9 @@ fn get_version_clears_the_latch() {
     assert_ne!(rsp[1], ReqRespCode::ERROR.0);
 }
 
-// Section 17 isolation: latching resync on one connection must not affect
-// another. Each ConnectionState is per-connection (per MboxTransportId), so the
-// latch is physically independent - mutating one leaves the other untouched, and
-// the other can still be driven normally.
+// Section 17 isolation: latching resync on one stack instance must not affect
+// another. Each SpdmStack owns its own ConnectionState, so a latch set through
+// one leaves the other untouched, and the other can still be driven normally.
 #[test]
 fn resync_latch_is_isolated_per_connection() {
     let pal = TestPal::default();
