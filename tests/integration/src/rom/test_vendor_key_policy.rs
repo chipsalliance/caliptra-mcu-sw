@@ -126,7 +126,7 @@ mod test {
         });
         hw.mcu_manager().with_otp(|otp| {
             let status = otp.status().read();
-            let error = otp.err_code_rf().err_code_0().read().err_code();
+            let error = otp.err_code_rf().err_code_24().read().err_code();
             ensure!(status.dai_idle(), "OTP DAI timed out at {addr:#x}");
             ensure!(
                 status.dai_error() == (error != 0),
