@@ -81,6 +81,7 @@ all-features = [
   "flash-boot",
   "firmware-update",
   "doe",
+  "spdm-session-retention",
   "userspace-log",
   "mctp-vdm-service",
 ]
@@ -143,6 +144,12 @@ ocp-lock = [
     "caliptra-mcu-spdm-vdm-handler/ocp-lock",
 ]
 doe = ["spdm"]
+# Responder policy for retaining SPDM sessions across Hitless Firmware Updates
+# when the Requester negotiates TerminationPolicy == 1 in KEY_EXCHANGE_REQ.
+spdm-session-retention = [
+  "doe",
+  "caliptra-mcu-spdm-pal/spdm-session-retention",
+]
 userspace-log = [
   "dep:defmt",
   "caliptra-mcu-mbox-lib/release",
