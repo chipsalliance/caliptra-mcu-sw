@@ -5,16 +5,19 @@
 use crate::pci_sig::VDM_BUFFER_TOO_SMALL;
 use caliptra_mcu_spdm_traits::McuResult;
 
-use crate::pci_sig::tdisp::{TdispHandlerResult, TdispResponder};
+use crate::pci_sig::tdisp::{TdispHandlerResult, TdispResponder, TdispSlot};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     TdispMessageHeader, TDISP_ERROR_INVALID_INTERFACE, TDISP_HEADER_LEN,
 };
 
-pub(crate) fn handle<D>(
-    tdisp: &TdispResponder<D>,
+pub(crate) fn handle<D, S>(
+    tdisp: &TdispResponder<D, S>,
     req_hdr: TdispMessageHeader,
     out: &mut [u8],
-) -> McuResult<TdispHandlerResult> {
+) -> McuResult<TdispHandlerResult>
+where
+    S: AsRef<[TdispSlot]>,
+{
     if !tdisp.state.init_interface(req_hdr.interface_id) {
         return Ok(TdispHandlerResult::Error(TDISP_ERROR_INVALID_INTERFACE, 0));
     }
