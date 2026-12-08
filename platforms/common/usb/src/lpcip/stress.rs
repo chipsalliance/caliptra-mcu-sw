@@ -20,6 +20,7 @@ enum ControlAction {
     Mode(u8),
     Halt { input: bool, halted: bool },
     Store(usize),
+    SourceLength(usize),
 }
 
 enum Response {
@@ -59,6 +60,9 @@ pub struct UsbStressDriver {
     in_length: usize,
     loopback_pending: bool,
     counters: [u32; 4],
+    sink_data: [u8; BULK_MAX],
+    sink_length: usize,
+    source_length: usize,
 }
 
 impl UsbStressDriver {
@@ -76,6 +80,9 @@ impl UsbStressDriver {
             in_length: 0,
             loopback_pending: false,
             counters: [0; 4],
+            sink_data: [0; BULK_MAX],
+            sink_length: 0,
+            source_length: BULK_MAX,
         }
     }
 
@@ -123,6 +130,8 @@ impl UsbStressDriver {
         self.armed = [false; 2];
         self.loopback_pending = false;
         self.counters = [0; 4];
+        self.sink_length = 0;
+        self.source_length = BULK_MAX;
         self.stored_length = 0;
     }
 
@@ -249,6 +258,13 @@ impl UsbStressDriver {
                 .ok_or(UsbError::InvalidPacketMemory)?;
             self.counters[0] = self.counters[0].wrapping_add(received as u32);
             self.counters[2] = self.counters[2].wrapping_add(1);
+            for offset in (0..received).step_by(4) {
+                let word = self.driver.read_word((BULK_OUT_BUFFER + offset) / 4)?;
+                let count = (received - offset).min(4);
+                self.sink_data[offset..offset + count]
+                    .copy_from_slice(&word.to_le_bytes()[..count]);
+            }
+            self.sink_length = received;
             self.driver.params.registers.dev0_csr_intstat.set(4);
             if self.mode == 1 {
                 for index in 0..received.div_ceil(4) {
@@ -266,7 +282,7 @@ impl UsbStressDriver {
                 for index in 0..packet / 4 {
                     self.driver.write_word(BULK_IN_BUFFER / 4 + index, 0)?;
                 }
-                self.arm_bulk(true, packet)?;
+                self.arm_bulk(true, packet.min(self.source_length))?;
             } else if self.loopback_pending {
                 self.arm_bulk(true, self.in_length)?;
             } else {
@@ -334,6 +350,10 @@ impl UsbStressDriver {
             ControlAction::Store(length) => {
                 self.stored[..length].copy_from_slice(&self.data[..length]);
                 self.stored_length = length;
+            }
+            ControlAction::SourceLength(length) => {
+                self.reset_bulk()?;
+                self.source_length = length;
             }
         }
         self.poll_bulk()?;
@@ -503,6 +523,21 @@ impl UsbStressDriver {
                     self.data[i * 4..i * 4 + 4].copy_from_slice(&counter.to_le_bytes());
                 }
                 return Ok(Response::Read(16));
+            }
+            (0xc0, 0x60) if configured && value == 0 && index == 0 => {
+                self.data[..self.sink_length].copy_from_slice(&self.sink_data[..self.sink_length]);
+                return Ok(Response::Read(self.sink_length));
+            }
+            (0x40, 0x61)
+                if configured
+                    && self.alternate == 0
+                    && index == 0
+                    && length == 0
+                    && value <= BULK_MAX as u16 =>
+            {
+                return Ok(Response::Status(ControlAction::SourceLength(
+                    value as usize,
+                )));
             }
             _ => {}
         }
@@ -691,12 +726,28 @@ impl UsbStressDriver {
         }
         let command = self.driver.params.registers.dev0_csr_devcmdstat.get();
         if command & DevcmdstatT::VbusDebounced::SET.value == 0 {
+            if !self.driver.connected {
+                return Ok(UsbPoll::Idle);
+            }
             self.driver.cancel()?;
             self.reset_bulk()?;
             self.driver.command(false, 0);
-            self.driver.initialized = false;
+            if self.driver.params.enable_hub {
+                self.driver.configure_hub(false)?;
+            }
+            self.driver.connected = false;
+            self.driver.address = 0;
+            self.driver.configuration = 0;
             self.reset_session();
             return Ok(UsbPoll::Disconnected);
+        }
+        if !self.driver.connected {
+            self.driver.command(true, 0);
+            if self.driver.params.enable_hub {
+                self.driver.configure_hub(true)?;
+            }
+            self.driver.connected = true;
+            return Ok(UsbPoll::BusReset);
         }
         if command & DevcmdstatT::DresC::SET.value != 0 {
             self.driver.cancel()?;

@@ -513,17 +513,91 @@ fn test_fpga_usb_stress_dev0_sink() -> Result<()> {
     fixture.select_bulk(0)?;
     let mut data1 = false;
     let mut bytes = 0;
+    let mut packets = 0;
     for iteration in 0..16u8 {
         // 64 bytes is a short packet relative to the 512-byte HS endpoint.
         for size in [0, 1, 7, 31, 63, 64] {
-            fixture.bulk_out(&vec![iteration; size], data1)?;
+            let payload: Vec<u8> = (0..size)
+                .map(|index| iteration.wrapping_mul(17).wrapping_add(index as u8))
+                .collect();
+            fixture.bulk_out(&payload, data1)?;
             data1 = !data1;
             bytes += size as u32;
+            packets += 1;
+            fixture.check_counters([bytes, 0, packets, 0])?;
+            ensure!(
+                fixture.read(0xc0, 0x60, 0, 0, 512)? == payload,
+                "sink payload mismatch at iteration {iteration}, size {size}"
+            );
         }
     }
     fixture.check_counters([bytes, 0, 96, 0])
 }
 
+#[test]
+fn test_fpga_usb_stress_dev0_source() -> Result<()> {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut fixture = Fixture::new()?;
+    fixture.select_bulk(0)?;
+    // Keep HS/512 endpoint descriptors, but request legal short source packets
+    // that fit the internal host's 64-byte receive buffer.
+    for size in [1, 7, 31, 63, 64] {
+        fixture.write(1, 11, 0, 0, &[])?;
+        fixture.write(0x40, 0x61, size, 0, &[])?;
+        fixture.write(1, 11, 1, 0, &[])?;
+        validate_caps(&fixture.read(0xc0, 0x5d, 0, 0, 16)?)?;
+        let mut bytes = 0;
+        for packet in 0..16 {
+            let payload = fixture.bulk_in(packet % 2 != 0)?;
+            ensure!(
+                payload == vec![0; usize::from(size)],
+                "source payload mismatch"
+            );
+            bytes += u32::from(size);
+            fixture.check_counters([0, bytes, 0, packet + 1])?;
+        }
+        fixture.select_bulk(0)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_fpga_usb_stress_dev0_vbus_reconnect() -> Result<()> {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut fixture = Fixture::new()?;
+    for _ in 0..2 {
+        fixture.host.set_vbus(false)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fixture.mci.mci_reg_generic_output_wires[1].get() == READY {
+            ensure!(
+                Instant::now() < deadline,
+                "READY stayed asserted after VBUS loss"
+            );
+            fixture.hw.step();
+        }
+        ensure!(
+            fixture.mci.mci_reg_generic_output_wires[1].get() == 0,
+            "disconnect reported failure"
+        );
+        fixture.host.set_vbus(true)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fixture.mci.mci_reg_generic_output_wires[1].get() != READY {
+            ensure!(
+                fixture.mci.mci_reg_generic_output_wires[1].get() != FAILED,
+                "reconnect failed"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "VBUS restoration did not reconnect"
+            );
+            fixture.hw.step();
+        }
+        fixture.enumerate()?;
+        fixture.select_bulk(1)?;
+        fixture.loopback(b"reconnected", false)?;
+    }
+    Ok(())
+}
 #[test]
 fn test_fpga_usb_stress_dev0_halt_alternate() -> Result<()> {
     let _lock = TEST_LOCK.lock().unwrap();

@@ -7,6 +7,7 @@ fn driver() -> UsbStressDriver {
     let params = super::super::tests::params();
     let mut driver = UsbStressDriver::new(params);
     driver.driver.initialized = true;
+    driver.driver.connected = true;
     driver.driver.address = 7;
     driver.driver.configuration = 1;
     driver
@@ -105,11 +106,65 @@ fn source_sink_and_short_loopback_use_distinct_nonoverlapping_buffers() {
     assert_eq!(&data, b"short");
     assert_eq!(driver.in_length, 5);
     assert_eq!(driver.counters[0], 5);
+    assert_eq!(&driver.sink_data[..driver.sink_length], b"short");
     driver.driver.write_word(BULK_IN, 0).unwrap();
     driver.driver.params.registers.dev0_csr_intstat.set(8);
     driver.poll_bulk().unwrap();
     assert_eq!(driver.counters[1], 5);
     assert!(driver.armed[0]);
+}
+
+#[test]
+fn disconnected_peer_waits_for_vbus_and_reconnects_without_reinitializing_phy() {
+    let mut driver = driver();
+    let registers = driver.driver.params.registers;
+    driver.driver.connected = false;
+    driver.driver.address = 0;
+    driver.driver.configuration = 0;
+    registers.dev0_csr_devcmdstat.set(KEEP_CLOCK);
+    assert!(driver.driver.initialized);
+    assert!(!driver.driver.connected);
+    assert_eq!(driver.driver.address, 0);
+    assert_eq!(driver.driver.configuration, 0);
+    assert_eq!(driver.poll().unwrap(), UsbPoll::Idle);
+    registers
+        .dev0_csr_devcmdstat
+        .set(KEEP_CLOCK | DevcmdstatT::VbusDebounced::SET.value);
+    assert_eq!(driver.poll().unwrap(), UsbPoll::BusReset);
+    assert!(driver.driver.connected);
+    assert!(registers.dev0_csr_devcmdstat.is_set(DevcmdstatT::Dcon));
+}
+
+#[test]
+fn integrity_requests_snapshot_sink_and_defer_source_length_until_status() {
+    let mut driver = driver();
+    driver.sink_data[..3].copy_from_slice(b"out");
+    driver.sink_length = 3;
+    assert!(matches!(
+        driver.request(&setup([0xc0, 0x60, 0, 0, 0, 0, 0, 2])),
+        Ok(Response::Read(3))
+    ));
+    assert_eq!(&driver.data[..3], b"out");
+    let Ok(Response::Status(action)) = driver.request(&setup([0x40, 0x61, 64, 0, 0, 0, 0, 0]))
+    else {
+        panic!("source length control rejected");
+    };
+    assert_eq!(driver.source_length, 512);
+    driver.apply(action).unwrap();
+    assert_eq!(driver.source_length, 64);
+    driver.alternate = 1;
+    driver.poll_bulk().unwrap();
+    assert_eq!(driver.in_length, 64);
+    for raw in [
+        [0x40, 0x61, 1, 2, 0, 0, 0, 0],
+        [0x40, 0x61, 64, 0, 1, 0, 0, 0],
+        [0xc0, 0x60, 1, 0, 0, 0, 3, 0],
+    ] {
+        assert!(matches!(
+            driver.request(&setup(raw)),
+            Err(UsbError::UnsupportedRequest)
+        ));
+    }
 }
 
 #[test]

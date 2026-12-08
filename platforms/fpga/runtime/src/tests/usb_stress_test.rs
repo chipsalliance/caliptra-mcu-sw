@@ -6,7 +6,7 @@ compile_error!("USB kernel stress tests require latest hardware");
 use caliptra_mcu_registers_generated::{mci, usb_combo};
 use caliptra_mcu_romtime::StaticRef;
 use caliptra_mcu_tock_veer::timers::InternalTimers;
-use caliptra_mcu_usb_common::{UsbParams, UsbStressDriver};
+use caliptra_mcu_usb_common::{UsbParams, UsbPoll, UsbStressDriver};
 use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
 use core::cell::{Cell, RefCell};
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
@@ -29,6 +29,7 @@ pub(crate) struct StressService {
     failed: Cell<bool>,
     registers: StaticRef<usb_combo::regs::UsbCombo>,
     deferred_call: DeferredCall,
+    reconnecting: Cell<bool>,
 }
 
 impl StressService {
@@ -56,9 +57,39 @@ impl StressService {
     }
 
     fn schedule(&self) {
-        // Complete deferred EP0 status actions within SET_ADDRESS recovery time.
         self.alarm
             .set_alarm(self.alarm.now(), self.alarm.ticks_from_us(100));
+    }
+
+    fn service(&self) {
+        let result = self.driver.borrow_mut().service_interrupt();
+        match result {
+            Ok(event) => {
+                if event == UsbPoll::Disconnected {
+                    self.reconnecting.set(true);
+                    self.mci.mci_reg_generic_output_wires[1].set(0);
+                } else if event == UsbPoll::BusReset && self.reconnecting.replace(false) {
+                    self.mci.mci_reg_generic_output_wires[1].set(READY);
+                }
+                if self.reconnecting.get() {
+                    // The hub may suppress VBUS-restored IRQs while disconnected.
+                    self.alarm
+                        .set_alarm(self.alarm.now(), self.alarm.ticks_from_ms(10));
+                    return;
+                }
+                self.registers.dev0_csr_inten.set(USB_INTERRUPTS);
+                // A new SETUP can replace an OUT completion during service.
+                // Its status flag must not depend on a second interrupt edge.
+                if self.registers.dev0_csr_devcmdstat.get()
+                    & (usb_combo::bits::DevcmdstatT::Setup::SET.value
+                        | usb_combo::bits::DevcmdstatT::DresC::SET.value)
+                    != 0
+                {
+                    self.handle_interrupt();
+                }
+            }
+            Err(error) => self.fail(error),
+        }
     }
 }
 
@@ -68,6 +99,9 @@ impl AlarmClient for StressService {
             return;
         }
         if self.started.get() {
+            if self.reconnecting.get() {
+                self.service();
+            }
             return;
         }
         let result = if self.start_requested() {
@@ -101,21 +135,7 @@ impl DeferredCallClient for StressService {
         if self.failed.get() || !self.started.get() {
             return;
         }
-        match self.driver.borrow_mut().service_interrupt() {
-            Ok(_) => {
-                self.registers.dev0_csr_inten.set(USB_INTERRUPTS);
-                // A new SETUP can replace an OUT completion during service.
-                // Its status flag must not depend on a second interrupt edge.
-                if self.registers.dev0_csr_devcmdstat.get()
-                    & (usb_combo::bits::DevcmdstatT::Setup::SET.value
-                        | usb_combo::bits::DevcmdstatT::DresC::SET.value)
-                    != 0
-                {
-                    self.handle_interrupt();
-                }
-            }
-            Err(error) => self.fail(error),
-        }
+        self.service();
     }
 }
 
@@ -153,6 +173,7 @@ pub(crate) unsafe fn start(
             failed: Cell::new(false),
             registers,
             deferred_call: DeferredCall::new(),
+            reconnecting: Cell::new(false),
         }
     );
     service.mci.mci_reg_generic_output_wires[1].set(0);

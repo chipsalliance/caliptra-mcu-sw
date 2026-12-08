@@ -88,8 +88,12 @@ The `test-usb-stress-dev0` runtime exposes the CST1 stress personality from
 the kernel, without loading userspace processes. Device 0 USB interrupts
 (MCU interrupt 3) schedule deferred kernel service for EP0, EP1 and device-status
 events. Endpoint completion status is consumed before rearming transfers;
-frame interrupts are disabled. Once CST1 starts, no periodic alarm polls USB.
-A 100-microsecond alarm is used only while waiting for the initial start signal.
+frame interrupts are disabled. Connected USB traffic is not periodically polled.
+A 100-microsecond alarm waits for the initial start signal. After VBUS loss,
+READY is cleared and a 10-ms alarm checks for VBUS restoration because the hub
+may suppress interrupts while disconnected. Reconnection clears address and
+configuration, restores READY and resumes interrupt-driven service without
+reinitializing the shared PHY.
 Each ARM-side Rust test first boots the USB OCP recovery ROM and transfers Core
 firmware, the stress-specific SoC manifest, and the stress-enabled MCU runtime
 through the internal ULPI host. Automatic I3C firmware recovery is disabled.
@@ -123,7 +127,7 @@ CALIPTRA_HW_REV=latest cargo xtask all-build --platform fpga \
   --runtime-features test-usb-stress-dev0 --output target/usb-stress-fw.zip
 ```
 
-The standard FPGA CI `nightly-ci` profile selects all ten hardware stress tests
+The standard FPGA CI `nightly-ci` profile selects all twelve hardware stress tests
 on latest/2.2. They are not compiled for 2.1. To run only these tests from the
 ARM test archive on VCK190, set `CPTRA_FIRMWARE_BUNDLE` to that bundle, use
 profile `nightly-ci`, and filter with `-E 'test(test_fpga_usb_stress_dev0)'`.
@@ -153,7 +157,9 @@ The Rust suite covers the following subset of the standalone stress application:
 | Request validation | Invalid recipient/value/index/length matrix; absent endpoints/interfaces/alternates; unsupported remote-wakeup controls, SET_DESCRIPTOR, BOS and bulk SYNCH_FRAME; actual STALL and subsequent EP0/bulk recovery |
 | Control sequencing | Superseding SETUP aborts unacknowledged configuration changes and partial OUT/IN transfers; control stores commit only after status ACK; next SETUP restarts DATA1 |
 | Hub framework | Hub device/configuration/class descriptors, truncation, configuration/status read-back, child port state, invalid descriptor STALL recovery and subsequent child traffic |
-| `bulk` | Source/sink-mode OUT sink only, with short HS packets and device counters |
+| `bulk` sink integrity | Source/sink-mode OUT payload readback after every packet, using varying byte patterns and exact counters |
+| `bulk` source integrity | Read and verify zero-filled source payloads at 1, 7, 31, 63 and 64 bytes, DATA0/DATA1 progression and exact counters |
+| VBUS reconnect | Two VBUS loss/restore cycles without MCU reset, READY deassert/reassert, re-enumeration and payload loopback |
 | `loopback` | 96 OUT/IN pairs at lengths 0, 1, 7, 31, 63 and 64; payload, DATA0/DATA1 and device counter checks |
 | `halt` / `alternate` | IN/OUT halt, actual STALL, clear-halt/DATA0 recovery, clear of an unhalted IN endpoint, alternate read-back and subsequent traffic |
 | `soak` | Five seconds of 64-byte loopback with payload and device counter checks |
@@ -162,6 +168,17 @@ This is a CST1 Chapter 9 subset, not USB-IF compliance certification.
 The device retains legal 512-byte HS endpoint descriptors, but the current
 internal FPGA host has only 64-byte packet buffers. Control transfers span
 multiple EP0 packets; bulk packets remain limited to 64 bytes.
+
+The test peer provides two additive vendor controls for integrity checks:
+`0xc0/0x60` reads a snapshot of the last completed bulk OUT payload (up to 512
+bytes), and `0x40/0x61` selects the source packet length through `wValue`
+(0–512, committed after status ACK; `wIndex` and `wLength` must be zero).
+Both require configuration 1; source-length changes also require inactive
+alternate 0 so no earlier full-size packet can still be in flight.
+Snapshot reads require zero `wValue`/`wIndex`;
+normal control-read truncation applies. Source packets default to the negotiated
+maximum after reset; the VCK190 source test explicitly selects short packets
+without changing HS endpoint descriptors. Existing GUI controls are unchanged.
 
 The following cases are not supported or qualified by this suite:
 
