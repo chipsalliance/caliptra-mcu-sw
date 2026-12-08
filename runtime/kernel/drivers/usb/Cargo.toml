@@ -7,4 +7,13 @@ authors.workspace = true
 edition.workspace = true
 
 [dependencies]
+caliptra-mcu-ocp.workspace = true
+caliptra-mcu-registers-generated.workspace = true
+caliptra-mcu-romtime.workspace = true
+caliptra-mcu-usb-common.workspace = true
 kernel.workspace = true
+tock-registers.workspace = true
+zerocopy.workspace = true
+
+[build-dependencies]
+caliptra-mcu-hw-revision.workspace = true

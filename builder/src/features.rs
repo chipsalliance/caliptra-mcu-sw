@@ -69,6 +69,8 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-network-boot",
 ];
 
+pub const LATEST_EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &["test-mctp-usb-loopback"];
+
 pub const LATEST_FPGA_RUNTIME_TEST_FEATURES: &[&str] = &["test-usb-stress-dev0"];
 
 // Order balances the three index-based FPGA build shards.

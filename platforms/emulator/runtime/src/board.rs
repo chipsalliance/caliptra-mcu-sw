@@ -495,7 +495,7 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
     // protection.
 
     // Define platform-specific memory regions
-    let mut platform_regions = ArrayVec::<PlatformRegion, 10>::new();
+    let mut platform_regions = ArrayVec::<PlatformRegion, 12>::new();
 
     // Kernel text region (read + execute)
     platform_regions.push(PlatformRegion {
@@ -595,6 +595,30 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         write: true,
         execute: false,
     });
+
+    // LPCIP USB 2.2 Device 0 CSRs and packet SRAM
+    #[cfg(feature = "test-mctp-usb-loopback")]
+    {
+        platform_regions.push(PlatformRegion {
+            start_addr: caliptra_mcu_registers_generated::usb_combo::USB_COMBO_ADDR as *const u8,
+            size: 0x2000,
+            is_mmio: true,
+            user_accessible: false,
+            read: true,
+            write: true,
+            execute: false,
+        });
+        platform_regions.push(PlatformRegion {
+            start_addr: caliptra_mcu_registers_generated::usb_dev0_mem::USB_DEV0_MEM_ADDR
+                as *const u8,
+            size: 0x1_0000,
+            is_mmio: true,
+            user_accessible: false,
+            read: true,
+            write: true,
+            execute: false,
+        });
+    }
 
     // AXICDMA
     platform_regions.push(PlatformRegion {
@@ -754,7 +778,8 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         feature = "streaming-boot",
         feature = "firmware-update",
         feature = "mctp-vdm-service",
-        feature = "test-mctp-capsule-loopback"
+        feature = "test-mctp-capsule-loopback",
+        feature = "test-mctp-usb-loopback"
     ))]
     // Read directly from OTP so endpoint identity does not depend on the ROM ABI.
     let mctp_endpoint_uuid = match peripherals.otp.read_idevid_manufacturer_serial_number() {
@@ -957,6 +982,16 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
     )
     .finalize(doe_component_static!(
         caliptra_mcu_doe_mbox_driver::EmulatedDoeTransport<'static, InternalTimers<'static>>
+    ));
+
+    #[cfg(feature = "test-mctp-usb-loopback")]
+    let mux_mctp_usb = caliptra_mcu_components::mux_mctp::MCTPUsbMuxComponent::new(
+        &emulator_peripherals.usb,
+        mux_alarm,
+    )
+    .with_uuid(mctp_endpoint_uuid)
+    .finalize(caliptra_mcu_components::mctp_usb_mux_component_static!(
+        InternalTimers
     ));
 
     peripherals.init();
@@ -1263,6 +1298,12 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         mux_mctp.enable();
     }
 
+    #[cfg(feature = "test-mctp-usb-loopback")]
+    {
+        caliptra_mcu_romtime::println!("[mcu-runtime] MUX MCTP USB enable");
+        mux_mctp_usb.enable();
+    }
+
     caliptra_mcu_romtime::println!("[mcu-runtime] MCU initialization complete.");
     caliptra_mcu_romtime::println!("[mcu-runtime] Entering main loop.");
 
@@ -1320,7 +1361,10 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         }
     );
 
-    #[cfg(not(feature = "test-mctp-capsule-loopback"))]
+    #[cfg(not(any(
+        feature = "test-mctp-capsule-loopback",
+        feature = "test-mctp-usb-loopback"
+    )))]
     kernel::process::load_processes(
         board_kernel,
         chip,
@@ -1381,10 +1425,14 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
             + mci::bits::Notif0IntrEnT::NotifMbox0CmdAvailEn::SET,
     );
 
-    #[cfg(feature = "test-mctp-capsule-loopback")]
-    run_kernel_tests(mux_alarm, emulator_peripherals, mux_mctp);
-    #[cfg(not(feature = "test-mctp-capsule-loopback"))]
-    run_kernel_tests(mux_alarm, emulator_peripherals);
+    run_kernel_tests(
+        mux_alarm,
+        emulator_peripherals,
+        #[cfg(feature = "test-mctp-capsule-loopback")]
+        mux_mctp,
+        #[cfg(feature = "test-mctp-usb-loopback")]
+        mux_mctp_usb,
+    );
 
     // Re-disable WDT before entering the main kernel loop (tests may have
     // re-armed it).
@@ -1436,6 +1484,12 @@ fn run_kernel_tests(
         'static,
         VirtualMuxAlarm<'static, InternalTimers<'static>>,
         caliptra_mcu_capsules_runtime::mctp::transport_binding::MCTPI3CBinding<'static>,
+    >,
+    #[cfg(feature = "test-mctp-usb-loopback")]
+    mux_mctp_usb: &'static caliptra_mcu_capsules_runtime::mctp::mux::MuxMCTPDriver<
+        'static,
+        VirtualMuxAlarm<'static, InternalTimers<'static>>,
+        caliptra_mcu_capsules_runtime::mctp::usb_binding::MCTPUsbBinding<'static>,
     >,
 ) {
     let mut exit: Option<u32> = None;
@@ -1583,6 +1637,12 @@ fn run_kernel_tests(
     {
         caliptra_mcu_romtime::println!("Executing test-mctp-capsule-loopback");
         crate::tests::mctp_test::test_mctp_capsule_loopback(mux_mctp);
+    }
+
+    #[cfg(feature = "test-mctp-usb-loopback")]
+    {
+        caliptra_mcu_romtime::println!("Executing test-mctp-usb-loopback");
+        caliptra_mcu_platforms_common::tests::mctp_usb_test::test_mctp_usb_loopback(mux_mctp_usb);
     }
 
     if let Some(exit) = exit {
