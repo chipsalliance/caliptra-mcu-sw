@@ -679,6 +679,21 @@ impl McuError {
             "CFI enabled but no early entropy source available"
         ),
         (
+            ROM_PATCH_INVALID_FORMAT,
+            0x7_0000,
+            "ROM patch blob is malformed"
+        ),
+        (
+            ROM_PATCH_OUT_OF_RANGE,
+            0x7_0001,
+            "ROM patch address is outside the patchable ROM or .patch_funcs"
+        ),
+        (
+            ROM_PATCH_TOO_MANY_REDIRECTS,
+            0x7_0002,
+            "ROM patch has more redirects than PMP entries"
+        ),
+        (
             ROM_SOC_MCU_MBOX0_AXI_USER_LOCK_VERIFY_FAILED,
             0x5_0018,
             "MCU mailbox 0 AXI user lock verification failed after locking"

@@ -2297,6 +2297,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "caliptra-mcu-rom-patch"
+version = "0.1.0"
+dependencies = [
+ "caliptra-mcu-error",
+]
+
+[[package]]
 name = "caliptra-mcu-romtime"
 version = "0.1.0"
 dependencies = [
