@@ -739,6 +739,8 @@ impl MciPeripheral for Mci {
             // Schedule the reset status assertion
             println!("MCI: MCU reset requested");
             self.reset_requested = true;
+            // poll() carries out the reset.
+            self.timer.schedule_poll_in(1);
         }
     }
 

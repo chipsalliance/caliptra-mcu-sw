@@ -116,6 +116,15 @@ mod test {
                     }
                 }
             }
+            // Once it is ready the device also answers a probe that timed
+            // out. If the loop took that answer for the last probe's, the
+            // last probe's own answer is still queued in the device, and the
+            // device sends nothing more until it is read. A second request
+            // has a new message tag, so reading its response discards any
+            // queued answer.
+            client
+                .get_device_capabilities()
+                .expect("MCTP VDM responder stopped answering");
             client.disconnect().expect("Failed to disconnect VDM probe");
 
             let config = TestConfig {
