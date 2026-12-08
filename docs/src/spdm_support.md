@@ -100,7 +100,10 @@ are not supported.
 - **`FINISH` is always encrypted**: `HANDSHAKE_IN_THE_CLEAR_CAP` is not
   supported.
 - **Secure sessions only over DOE**: see
-  [Transport Support](./spdm.md#transport-support).
+  [Transport Support](./spdm.md#transport-support). Established DOE sessions
+  negotiated with `TerminationPolicy == 1` can be retained across hitless
+  firmware updates when the `spdm-session-retention` feature is enabled; see
+  [SPDM Secure Session Retention](./spdm_session_retention.md).
 - **Number of sessions**: limited by the `MAX_SESSIONS` parameter of
   `SpdmStack` (default 1).
 - **`KEY_EXCHANGE` opaque data size**: SPDM allows up to 1024 bytes of
