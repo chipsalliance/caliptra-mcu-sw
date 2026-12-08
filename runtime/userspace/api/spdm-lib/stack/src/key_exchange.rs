@@ -323,9 +323,7 @@ async fn handle_key_exchange_request<'a, Pal: SpdmPal, const N: usize>(
         peer_max_spdm_msg_size: state.peer_max_spdm_msg_size,
     };
     let session_id =
-        match sessions.create_session_with_negotiated(req_session_id, negotiated, |info| {
-            pal.alloc_persistent(info)
-        }) {
+        match crate::stack::create_session_slot(sessions, pal, req_session_id, negotiated) {
             Ok(id) => id,
             Err(err) => {
                 drop(shared_secret);
@@ -430,7 +428,6 @@ async fn generate_key_exchange_secret<Pal: SpdmPal>(
 
 /// Inner implementation that can fail; caller handles session cleanup.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
 async fn key_exchange_inner<'a, Pal: SpdmPal, const N: usize>(
     state: &mut ConnState<'_, Pal>,
     sessions: &mut Sessions<Pal, N>,

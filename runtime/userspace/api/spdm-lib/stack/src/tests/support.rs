@@ -732,26 +732,37 @@ impl SpdmPalSessionStore for TestPal {
         self.retain_session.get()
     }
 
-    fn save_session(&self, session: &PersistedSession<Self::Key>) -> McuResult<()> {
+    fn save_session(&self, session: &PersistedSession<Self::Key>) -> McuResult<u16> {
         if let Some(err) = self.save_session_error.get() {
             return Err(err);
         }
         let mut sessions = self.persisted_sessions.borrow_mut();
-        if let Some(existing) = sessions
+        let slot = if let Some(existing) = sessions
             .iter_mut()
             .find(|s| s.session_id == session.session_id)
         {
-            *existing = session.clone();
+            let slot = existing.slot;
+            let mut updated = session.clone();
+            updated.slot = slot;
+            *existing = updated;
+            slot
         } else {
-            sessions.push(session.clone());
-        }
+            let mut free_slot = 0u16;
+            while sessions.iter().any(|s| s.slot == free_slot) {
+                free_slot += 1;
+            }
+            let mut stored = session.clone();
+            stored.slot = free_slot;
+            sessions.push(stored);
+            free_slot
+        };
         if self.persisted_vca.borrow().is_none() {
             *self.persisted_vca.borrow_mut() = Some(TestHashState {
                 digest: [0u8; SHA384_DIGEST_SIZE],
                 bytes: Vec::new(),
             });
         }
-        Ok(())
+        Ok(slot)
     }
 
     fn save_vca(&self, vca: &Self::State) -> McuResult<()> {
@@ -759,29 +770,29 @@ impl SpdmPalSessionStore for TestPal {
         Ok(())
     }
 
-    fn update_seq_numbers(
-        &self,
-        session_id: u32,
-        request_seq: u64,
-        response_seq: u64,
-    ) -> McuResult<()> {
+    fn update_seq_numbers(&self, slot: u16, request_seq: u64, response_seq: u64) -> McuResult<()> {
         if let Some(err) = self.update_seq_error.get() {
             return Err(err);
         }
         let mut sessions = self.persisted_sessions.borrow_mut();
         let entry = sessions
             .iter_mut()
-            .find(|s| s.session_id == session_id)
+            .find(|s| s.slot == slot)
             .ok_or(mcu_error::codes::INVARIANT)?;
         entry.request_seq = request_seq;
         entry.response_seq = response_seq;
         Ok(())
     }
 
-    fn remove_session(&self, session_id: u32) -> McuResult<()> {
-        self.persisted_sessions
-            .borrow_mut()
-            .retain(|s| s.session_id != session_id);
+    fn remove_session(&self, slot: u16, session_id: u32) -> McuResult<()> {
+        let mut sessions = self.persisted_sessions.borrow_mut();
+        let Some(pos) = sessions
+            .iter()
+            .position(|s| s.slot == slot && s.session_id == session_id)
+        else {
+            return Err(mcu_error::codes::INVARIANT);
+        };
+        sessions.remove(pos);
         Ok(())
     }
 
