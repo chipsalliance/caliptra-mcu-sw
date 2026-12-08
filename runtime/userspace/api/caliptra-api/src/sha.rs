@@ -77,6 +77,12 @@ impl<B: Deref<Target = [u8]> + DerefMut> HashState<B> {
         Ok(HashState { inner: buf })
     }
 
+    /// Borrow the raw 200-byte Caliptra SHA running-context slice.
+    #[inline]
+    pub fn context_bytes(&self) -> McuResult<&[u8]> {
+        self.ctx()
+    }
+
     #[inline]
     fn ctx(&self) -> McuResult<&[u8]> {
         checked_slice(&self.inner, 0, CMB_SHA_CONTEXT_SIZE)

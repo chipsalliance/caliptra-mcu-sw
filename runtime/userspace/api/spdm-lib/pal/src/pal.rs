@@ -23,9 +23,13 @@ use alloc::boxed::Box;
 use core::cell::UnsafeCell;
 
 use super::measurements::MeasurementProvider;
+#[cfg(feature = "spdm-session-retention")]
+use super::session_store::McuSpdmSessionStore;
 use caliptra_mcu_cert_store::{
     EndorsementStorage, NoEndorsementStorage, SharedCertStore, TaskCertStore,
 };
+#[cfg(feature = "spdm-session-retention")]
+use mcu_caliptra_api::{Cmk, HashState, SHA_CONTEXT_SIZE};
 
 /// MCU implementation of the SPDM Platform Abstraction Layer.
 ///
@@ -62,7 +66,11 @@ pub struct McuSpdmPal<M: MeasurementProvider, S: EndorsementStorage = NoEndorsem
     pub(crate) max_inbound_spdm_request_size: usize,
 
     /// Scratch-backed capacity for a complete buffered request or response.
-    pub(crate) large_buffered_msg_capacity: usize,
+    pub(crate) large_buffered_msg_capacity: u16,
+
+    /// Optional persistent session store (wired on DOE, `None` on MCTP).
+    #[cfg(feature = "spdm-session-retention")]
+    pub(crate) session_store: Option<McuSpdmSessionStore>,
 }
 
 impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
@@ -97,8 +105,24 @@ impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
             cert_store: TaskCertStore::new(cert_store),
             meas_provider,
             max_inbound_spdm_request_size,
-            large_buffered_msg_capacity,
+            large_buffered_msg_capacity: u16::try_from(large_buffered_msg_capacity)
+                .unwrap_or(u16::MAX),
+            #[cfg(feature = "spdm-session-retention")]
+            session_store: None,
         }
+    }
+
+    /// Attaches a persistent session store (used by the DOE SPDM responder).
+    #[cfg(feature = "spdm-session-retention")]
+    pub fn with_session_store(mut self, session_store: McuSpdmSessionStore) -> Self {
+        self.session_store = Some(session_store);
+        self
+    }
+
+    /// Returns a reference to the attached persistent session store, if any.
+    #[cfg(feature = "spdm-session-retention")]
+    pub fn session_store(&self) -> Option<&McuSpdmSessionStore> {
+        self.session_store.as_ref()
     }
 
     /// Returns an exclusive reference to the wrapped transport.
@@ -133,6 +157,71 @@ impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
     }
 }
 
+#[cfg(feature = "spdm-session-retention")]
+impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalSessionStore for McuSpdmPal<M, S> {
+    fn retain_session(&self, session_id: u32) -> bool {
+        match &self.session_store {
+            Some(store) => store.retain_session(session_id),
+            None => false,
+        }
+    }
+
+    fn save_session(&self, session: &PersistedSession<Cmk>) -> McuResult<u16> {
+        match &self.session_store {
+            Some(store) => store.save_session(session),
+            None => Err(mcu_error::codes::NOT_IMPLEMENTED),
+        }
+    }
+
+    fn save_vca(&self, vca: &Self::State) -> McuResult<()> {
+        match &self.session_store {
+            Some(store) => store.save_vca(vca.context_bytes()?),
+            None => Ok(()),
+        }
+    }
+
+    fn update_seq_numbers(&self, slot: u16, request_seq: u64, response_seq: u64) -> McuResult<()> {
+        match &self.session_store {
+            Some(store) => store.update_seq_numbers(slot, request_seq, response_seq),
+            None => Ok(()),
+        }
+    }
+
+    fn remove_session(&self, slot: u16, session_id: u32) -> McuResult<()> {
+        match &self.session_store {
+            Some(store) => store.remove_session(slot, session_id),
+            None => Ok(()),
+        }
+    }
+
+    fn clear_sessions(&self) -> McuResult<()> {
+        match &self.session_store {
+            Some(store) => store.clear_sessions(),
+            None => Ok(()),
+        }
+    }
+
+    fn restore_sessions(&self, out: &mut [Option<PersistedSession<Cmk>>]) -> McuResult<usize> {
+        match &self.session_store {
+            Some(store) => store.restore_sessions(out),
+            None => Ok(0),
+        }
+    }
+
+    fn restore_vca(&self) -> McuResult<Option<Self::State>> {
+        let Some(store) = &self.session_store else {
+            return Ok(None);
+        };
+        let mut buf = self.allocator.alloc_bytes(SHA_CONTEXT_SIZE)?;
+        if store.restore_vca(&mut buf)? {
+            Ok(Some(HashState::from_buf(buf)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(not(feature = "spdm-session-retention"))]
 impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalSessionStore for McuSpdmPal<M, S> {}
 
 impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPal for McuSpdmPal<M, S> {
