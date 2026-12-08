@@ -206,17 +206,26 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
         PersistentSramStore::<S>::new(SPDM_STATE_STORE_DRIVER_NUM)
     }
 
-    /// Initializes the persistent session store for `boot_kind`.
+    /// Initializes the persistent session store for `boot_kind`, requiring space
+    /// for at least `min_sessions` session records.
     ///
+    /// * Returns an error without modifying SRAM if `min_sessions` is `0` or
+    ///   exceeds `u8::MAX`, if the persistent SRAM driver is unavailable, or if
+    ///   the assigned subregion is smaller than
+    ///   `SESSION_STORE_HEADER_SIZE + min_sessions * SESSION_RECORD_SIZE`.
     /// * On [`BootKind::ColdBoot`], zeroizes the entire subregion and writes a
     ///   fresh [`SessionStoreHeader`].
     /// * On [`BootKind::HitlessUpdate`], validates the existing header in
-    ///   SRAM; if the header is uninitialized or invalid, reinitializes the
-    ///   subregion to an empty store so the responder starts cleanly.
+    ///   SRAM; if the header is missing, corrupt, or has a mismatched
+    ///   `record_capacity`, reinitializes the subregion to an empty store.
     #[inline(never)]
-    pub fn init(boot_kind: BootKind) -> McuResult<Self> {
+    pub fn init(boot_kind: BootKind, min_sessions: usize) -> McuResult<Self> {
+        if min_sessions == 0 || min_sessions > u8::MAX as usize {
+            return Err(INVARIANT);
+        }
+        let min_required = SESSION_STORE_HEADER_SIZE + min_sessions * SESSION_RECORD_SIZE;
         let total_size = Self::store().size().map_err(|_| INVARIANT)?;
-        if total_size < SESSION_STORE_HEADER_SIZE + SESSION_RECORD_SIZE {
+        if total_size < min_required {
             return Err(INVARIANT);
         }
         let cap_usize = (total_size - SESSION_STORE_HEADER_SIZE) / SESSION_RECORD_SIZE;
@@ -679,7 +688,7 @@ mod tests {
         kernel.add_driver(&driver);
 
         // 1. ColdBoot clears stale bytes and initializes header.
-        let store = McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::ColdBoot).unwrap();
+        let store = McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::ColdBoot, 1).unwrap();
         assert_eq!(store.record_capacity(), 1);
         assert!(store.retain_session(0x0001_AAAA));
 
@@ -693,7 +702,7 @@ mod tests {
 
         // 3. Simulate HitlessUpdate and restore session + VCA.
         let store_hfu =
-            McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate).unwrap();
+            McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate, 1).unwrap();
         let mut out = [None];
         let count = store_hfu.restore_sessions(&mut out).unwrap();
         assert_eq!(count, 1);
@@ -738,7 +747,8 @@ mod tests {
         let driver = FakeSramDriver::new(512);
         kernel.add_driver(&driver);
 
-        let store = McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate).unwrap();
+        let store =
+            McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate, 1).unwrap();
         assert!(store.retain_session(0x0001_AAAA));
         let mut out = [None];
         assert_eq!(store.restore_sessions(&mut out).unwrap(), 0);
@@ -750,7 +760,7 @@ mod tests {
         let driver = FakeSramDriver::new(512);
         kernel.add_driver(&driver);
 
-        let store = McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::ColdBoot).unwrap();
+        let store = McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::ColdBoot, 1).unwrap();
         store.save_session(&sample_session(0x0002_BBBB)).unwrap();
 
         // Corrupt reserved byte in slot 0.
@@ -764,5 +774,106 @@ mod tests {
             [SESSION_STORE_HEADER_SIZE..SESSION_STORE_HEADER_SIZE + SESSION_RECORD_SIZE]
             .iter()
             .all(|&b| b == 0));
+    }
+
+    #[test]
+    fn init_fails_without_touching_sram_when_subregion_below_min_sessions() {
+        // 512 B fits 1 session, not 2; SRAM must remain untouched on error.
+        {
+            let kernel = fake::Kernel::new();
+            let driver = FakeSramDriver::new(512);
+            kernel.add_driver(&driver);
+
+            assert!(McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::ColdBoot, 0).is_err());
+            assert!(McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::ColdBoot, 2).is_err());
+            assert!(
+                McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate, 2).is_err()
+            );
+            assert!(driver.mem.borrow().iter().all(|&b| b == 0xAA));
+        }
+
+        // 0-byte subregion (e.g. cold boot reserved no space) fails cleanly.
+        {
+            let kernel = fake::Kernel::new();
+            let driver = FakeSramDriver::new(0);
+            kernel.add_driver(&driver);
+            assert!(
+                McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate, 1).is_err()
+            );
+        }
+
+        // Missing capsule (NoDevice) fails cleanly.
+        {
+            let _kernel = fake::Kernel::new();
+            assert!(
+                McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate, 1).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn hitless_reinitializes_on_capacity_mismatch() {
+        let kernel = fake::Kernel::new();
+        let size_2_sessions = SESSION_STORE_HEADER_SIZE + 2 * SESSION_RECORD_SIZE;
+        let driver = FakeSramDriver::new(size_2_sessions);
+        kernel.add_driver(&driver);
+
+        let store = McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::ColdBoot, 2).unwrap();
+        assert_eq!(store.record_capacity(), 2);
+        store.save_session(&sample_session(0x0001_AAAA)).unwrap();
+
+        // Simulate a prior boot with a different record_capacity (1 vs 2).
+        let cap_offset = offset_of!(SessionStoreHeader, record_capacity);
+        driver.mem.borrow_mut()[cap_offset..cap_offset + 2].copy_from_slice(&1u16.to_le_bytes());
+
+        let store_hfu =
+            McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate, 2).unwrap();
+        assert_eq!(store_hfu.record_capacity(), 2);
+        let mut out = [None, None];
+        assert_eq!(store_hfu.restore_sessions(&mut out).unwrap(), 0);
+        assert!(driver.mem.borrow()[SESSION_STORE_HEADER_SIZE..]
+            .iter()
+            .all(|&b| b == 0));
+
+        // Reinitialized store accepts new sessions cleanly.
+        let slot = store_hfu
+            .save_session(&sample_session(0x0002_BBBB))
+            .unwrap();
+        assert_eq!(slot, 0);
+        let mut out_after = [None, None];
+        assert_eq!(store_hfu.restore_sessions(&mut out_after).unwrap(), 1);
+    }
+
+    #[test]
+    fn hitless_reinitializes_after_disabled_scrub() {
+        let kernel = fake::Kernel::new();
+        let driver = FakeSramDriver::new(512);
+        kernel.add_driver(&driver);
+
+        // Cold boot with retention enabled: persist session + VCA.
+        let store = McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::ColdBoot, 1).unwrap();
+        store.save_session(&sample_session(0x0001_AAAA)).unwrap();
+        store.save_vca(&[0x5Au8; SHA_CONTEXT_SIZE]).unwrap();
+
+        // HFU 1 with retention disabled: scrub the entire SPDM SRAM slice.
+        PersistentSramStore::<fake::Syscalls>::new(SPDM_STATE_STORE_DRIVER_NUM)
+            .clear(0, 0)
+            .unwrap();
+        assert!(driver.mem.borrow().iter().all(|&b| b == 0));
+
+        // HFU 2 with retention re-enabled: reinitializes cleanly without resurrecting stale keys.
+        let store_hfu2 =
+            McuSpdmSessionStore::<fake::Syscalls>::init(BootKind::HitlessUpdate, 1).unwrap();
+        let mut out = [None];
+        assert_eq!(store_hfu2.restore_sessions(&mut out).unwrap(), 0);
+        assert!(!store_hfu2.has_valid_vca().unwrap());
+
+        // New sessions can now be retained across subsequent hitless updates.
+        store_hfu2
+            .save_session(&sample_session(0x0003_CCCC))
+            .unwrap();
+        let mut out_after = [None];
+        assert_eq!(store_hfu2.restore_sessions(&mut out_after).unwrap(), 1);
+        assert_eq!(out_after[0].as_ref().unwrap().session_id, 0x0003_CCCC);
     }
 }

@@ -427,10 +427,19 @@ pub(crate) unsafe fn borrow_boot_scratch() -> BootScratch {
     )
 }
 
+#[cfg(feature = "doe")]
+const DOE_MAX_SESSIONS: usize = 1;
+
 /// Spawn SPDM responder tasks after [`crate::cert_store::init`] succeeds,
 /// consuming the boot owner before the MCTP responder starts.
-pub(crate) fn spawn_spdm_tasks(spawner: &Spawner, boot_owner: BootScratch) {
+pub(crate) fn spawn_spdm_tasks(
+    spawner: &Spawner,
+    boot_owner: BootScratch,
+    storage_layout_valid: bool,
+) {
     let mut cw = Console::<DefaultSyscalls>::writer();
+    #[cfg(not(feature = "doe"))]
+    let _ = storage_layout_valid;
 
     // Dropping `BootScratch` zeroizes the borrowed static pool before the
     // responder reuses it.
@@ -441,7 +450,10 @@ pub(crate) fn spawn_spdm_tasks(spawner: &Spawner, boot_owner: BootScratch) {
     }
     #[cfg(feature = "doe")]
     {
-        if spawner.spawn(spdm_doe_responder()).is_err() {
+        if spawner
+            .spawn(spdm_doe_responder(storage_layout_valid))
+            .is_err()
+        {
             crate::log_error!(cw, "SPDM: Failed to spawn DOE responder");
         }
     }
@@ -507,8 +519,10 @@ async fn spdm_mctp_responder() {
 
 #[cfg(feature = "doe")]
 #[embassy_executor::task]
-async fn spdm_doe_responder() {
+async fn spdm_doe_responder(storage_layout_valid: bool) {
     let mut cw = Console::<DefaultSyscalls>::writer();
+    #[cfg(not(feature = "spdm-session-retention"))]
+    let _ = storage_layout_valid;
 
     let doe_transport = McuSpdmDoeTransport::new(doe::driver_num::DOE_SPDM);
     if !doe_transport.exists() {
@@ -543,22 +557,33 @@ async fn spdm_doe_responder() {
         )
     };
     #[cfg(feature = "spdm-session-retention")]
-    let pal = match crate::measurement::reset_boot_kind() {
-        Ok(boot_kind) => match caliptra_mcu_spdm_pal::McuSpdmSessionStore::init(boot_kind) {
-            Ok(session_store) => pal.with_session_store(session_store),
-            Err(e) => {
-                crate::log_error!(
-                    cw,
-                    "SPDM_DOE: session store init failed: 0x{}",
-                    crate::Hex32(u32::from(e))
-                );
-                pal
+    let pal = if !storage_layout_valid {
+        crate::log_error!(
+            cw,
+            "SPDM_DOE: persistent storage layout invalid, disabling session retention"
+        );
+        pal
+    } else {
+        match crate::measurement::reset_boot_kind() {
+            Ok(boot_kind) => {
+                match caliptra_mcu_spdm_pal::McuSpdmSessionStore::init(boot_kind, DOE_MAX_SESSIONS)
+                {
+                    Ok(session_store) => pal.with_session_store(session_store),
+                    Err(e) => {
+                        crate::log_error!(
+                            cw,
+                            "SPDM_DOE: session store init failed: 0x{}",
+                            crate::Hex32(u32::from(e))
+                        );
+                        pal
+                    }
+                }
             }
-        },
-        Err(_) => pal,
+            Err(_) => pal,
+        }
     };
     #[cfg(feature = "test-doe-spdm-tdisp-ide-validator")]
-    let mut stack = SpdmStack::<_, 1, _>::with_vdm_backend(
+    let mut stack = SpdmStack::<_, DOE_MAX_SESSIONS, _>::with_vdm_backend(
         pal,
         PciSigIdeKmTdispVdm::new(
             TEST_PCI_SIG_VENDOR_ID,
@@ -568,8 +593,10 @@ async fn spdm_doe_responder() {
         ),
     );
     #[cfg(not(feature = "test-doe-spdm-tdisp-ide-validator"))]
-    let mut stack =
-        SpdmStack::<_, 1, _>::with_vdm_backend(pal, caliptra_vdm::AppVdmBackend::disabled());
+    let mut stack = SpdmStack::<_, DOE_MAX_SESSIONS, _>::with_vdm_backend(
+        pal,
+        caliptra_vdm::AppVdmBackend::disabled(),
+    );
 
     #[cfg(feature = "spdm-session-retention")]
     if let Err(e) = stack.restore_retained_sessions() {
