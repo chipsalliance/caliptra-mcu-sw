@@ -115,7 +115,7 @@ fn source_sink_and_short_loopback_use_distinct_nonoverlapping_buffers() {
 }
 
 #[test]
-fn disconnected_peer_waits_for_vbus_and_reconnects_without_reinitializing_phy() {
+fn vbus_restoration_without_host_reset_does_not_resume_the_session() {
     let mut driver = driver();
     let registers = driver.driver.params.registers;
     driver.driver.connected = false;
@@ -130,9 +130,8 @@ fn disconnected_peer_waits_for_vbus_and_reconnects_without_reinitializing_phy() 
     registers
         .dev0_csr_devcmdstat
         .set(KEEP_CLOCK | DevcmdstatT::VbusDebounced::SET.value);
-    assert_eq!(driver.poll().unwrap(), UsbPoll::BusReset);
-    assert!(driver.driver.connected);
-    assert!(registers.dev0_csr_devcmdstat.is_set(DevcmdstatT::Dcon));
+    assert_eq!(driver.poll().unwrap(), UsbPoll::Idle);
+    assert!(!driver.driver.connected);
 }
 
 #[test]

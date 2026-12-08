@@ -580,6 +580,17 @@ fn test_fpga_usb_stress_dev0_vbus_reconnect() -> Result<()> {
             "disconnect reported failure"
         );
         fixture.host.set_vbus(true)?;
+        let settle = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < settle {
+            fixture.hw.step();
+            ensure!(
+                fixture.mci.mci_reg_generic_output_wires[1].get() == 0,
+                "READY restored before host bus reset"
+            );
+        }
+        // A real host detects attachment and resets the port before enumeration.
+        // VBUS restoration itself need not raise a Device 0 interrupt.
+        fixture.reset_to_default()?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while fixture.mci.mci_reg_generic_output_wires[1].get() != READY {
             ensure!(
@@ -588,11 +599,12 @@ fn test_fpga_usb_stress_dev0_vbus_reconnect() -> Result<()> {
             );
             ensure!(
                 Instant::now() < deadline,
-                "VBUS restoration did not reconnect"
+                "host reset after VBUS restoration did not reconnect"
             );
             fixture.hw.step();
         }
-        fixture.enumerate()?;
+        fixture.address_device()?;
+        fixture.write(0, 9, 1, 0, &[])?;
         fixture.select_bulk(1)?;
         fixture.loopback(b"reconnected", false)?;
     }

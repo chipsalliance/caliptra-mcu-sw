@@ -89,11 +89,12 @@ the kernel, without loading userspace processes. Device 0 USB interrupts
 (MCU interrupt 3) schedule deferred kernel service for EP0, EP1 and device-status
 events. Endpoint completion status is consumed before rearming transfers;
 frame interrupts are disabled. Connected USB traffic is not periodically polled.
-A 100-microsecond alarm waits for the initial start signal. After VBUS loss,
-READY is cleared and a 10-ms alarm checks for VBUS restoration because the hub
-may suppress interrupts while disconnected. Reconnection clears address and
-configuration, restores READY and resumes interrupt-driven service without
-reinitializing the shared PHY.
+A 100-microsecond alarm waits only for the initial start signal. After VBUS
+loss, READY is cleared and session state is discarded, but device/hub connection
+intent and USB interrupts remain enabled. On replug, the host's bus reset
+interrupt resets the session and restores READY without an MCU reset, PHY
+reinitialization or a VBUS polling alarm. VBUS restoration alone does not
+restore READY; a host must reset the port before enumeration.
 Each ARM-side Rust test first boots the USB OCP recovery ROM and transfers Core
 firmware, the stress-specific SoC manifest, and the stress-enabled MCU runtime
 through the internal ULPI host. Automatic I3C firmware recovery is disabled.

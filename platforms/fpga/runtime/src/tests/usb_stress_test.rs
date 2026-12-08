@@ -71,12 +71,6 @@ impl StressService {
                 } else if event == UsbPoll::BusReset && self.reconnecting.replace(false) {
                     self.mci.mci_reg_generic_output_wires[1].set(READY);
                 }
-                if self.reconnecting.get() {
-                    // The hub may suppress VBUS-restored IRQs while disconnected.
-                    self.alarm
-                        .set_alarm(self.alarm.now(), self.alarm.ticks_from_ms(10));
-                    return;
-                }
                 self.registers.dev0_csr_inten.set(USB_INTERRUPTS);
                 // A new SETUP can replace an OUT completion during service.
                 // Its status flag must not depend on a second interrupt edge.
@@ -99,9 +93,6 @@ impl AlarmClient for StressService {
             return;
         }
         if self.started.get() {
-            if self.reconnecting.get() {
-                self.service();
-            }
             return;
         }
         let result = if self.start_requested() {

@@ -731,23 +731,13 @@ impl UsbStressDriver {
             }
             self.driver.cancel()?;
             self.reset_bulk()?;
-            self.driver.command(false, 0);
-            if self.driver.params.enable_hub {
-                self.driver.configure_hub(false)?;
-            }
             self.driver.connected = false;
             self.driver.address = 0;
             self.driver.configuration = 0;
             self.reset_session();
-            return Ok(UsbPoll::Disconnected);
-        }
-        if !self.driver.connected {
+            // Retain connection intent so VBUS restoration permits host reset.
             self.driver.command(true, 0);
-            if self.driver.params.enable_hub {
-                self.driver.configure_hub(true)?;
-            }
-            self.driver.connected = true;
-            return Ok(UsbPoll::BusReset);
+            return Ok(UsbPoll::Disconnected);
         }
         if command & DevcmdstatT::DresC::SET.value != 0 {
             self.driver.cancel()?;
@@ -755,11 +745,15 @@ impl UsbStressDriver {
             self.driver.address = 0;
             self.driver.configuration = 0;
             self.reset_session();
+            self.driver.connected = true;
             self.driver.command(true, DevcmdstatT::DresC::SET.value);
             if self.driver.params.enable_logs {
                 caliptra_mcu_romtime::println!("[usb-stress] Bus reset");
             }
             return Ok(UsbPoll::BusReset);
+        }
+        if !self.driver.connected {
+            return Ok(UsbPoll::Idle);
         }
         let mut event = UsbPoll::Idle;
         if matches!(self.control, ControlStage::StatusIn(_))
