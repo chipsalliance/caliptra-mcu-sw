@@ -36,7 +36,7 @@
 #![no_std]
 
 #[cfg(hw_rev = "latest")]
-mod lpcip;
+pub mod lpcip;
 #[cfg(hw_rev = "latest")]
 pub use lpcip::{LpcipUsbDriver, UsbError, UsbParams, UsbPoll};
 
