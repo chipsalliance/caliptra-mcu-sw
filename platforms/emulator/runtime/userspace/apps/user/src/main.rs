@@ -121,15 +121,34 @@ async fn start() {
 pub(crate) async fn async_main() {
     // Initialize measurement state before spawning any task that could consume
     // it (image loading, firmware update, SPDM/evidence, MCU mailbox).
+    //
+    // A successful boot_init validates DpeHandleStore and SoftPcrStore in
+    // `_sstorage.._estorage`, proving the persistent storage layout is intact.
     let soc_image_load_list = soc_image_descriptors::SOC_IMAGE_LOAD_LIST;
-    if let Err(err) = measurement::boot_init(
+    let storage_layout_valid = match measurement::boot_init(
         measurement::attestation_manifest_bytes(),
         soc_image_load_list,
     )
     .await
     {
-        measurement::log_boot_init_error(err);
-        caliptra_mcu_measurement_api::disable_attestation().await;
+        Ok(()) => true,
+        Err(err) => {
+            measurement::log_boot_init_error(err);
+            caliptra_mcu_measurement_api::disable_attestation().await;
+            false
+        }
+    };
+
+    // When session retention is disabled, scrub any retained SPDM session state
+    // (CMKs and header) if the persistent storage layout is valid.
+    #[cfg(not(feature = "spdm-session-retention"))]
+    if storage_layout_valid {
+        let _ = caliptra_mcu_libsyscall_caliptra::persistent_sram_store::PersistentSramStore::<
+            caliptra_mcu_libsyscall_caliptra::DefaultSyscalls,
+        >::new(
+            caliptra_mcu_libsyscall_caliptra::persistent_sram_store::SPDM_STATE_STORE_DRIVER_NUM,
+        )
+        .clear(0, 0);
     }
 
     EXECUTOR
@@ -147,7 +166,7 @@ pub(crate) async fn async_main() {
         let scratch = unsafe { spdm::borrow_boot_scratch() };
         match cert_store::init(&scratch).await {
             Ok(()) => {
-                spdm::spawn_spdm_tasks(&EXECUTOR.get().spawner(), scratch);
+                spdm::spawn_spdm_tasks(&EXECUTOR.get().spawner(), scratch, storage_layout_valid);
             }
             Err(e) => {
                 let mut cw = caliptra_mcu_libtock_console::Console::<

@@ -20,8 +20,13 @@ Session retention is split across three layers:
 
 | Entry point | Component | Purpose |
 | --- | --- | --- |
-| `init(boot_kind)` | `McuSpdmSessionStore` | Clears and initializes the session store on cold or warm boot; validates the store header on hitless update and configures the Responder's `retain_session` policy from the `spdm-session-retention` feature. |
+| `init(boot_kind, min_sessions)` | `McuSpdmSessionStore` | Validates that the assigned SRAM subregion can hold at least `min_sessions` records (`232 + 280 * min_sessions` bytes). Clears and initializes the store on cold or warm boot; validates the store header on hitless update and reinitializes to an empty store if the header is missing, corrupt, or has a mismatched `record_capacity`. |
 | `restore_retained_sessions()` | `SpdmStack` | Restores retained sessions into `SessionManager` and restores the connection's negotiated handshake state and `VCA` running hash context via `SpdmPalSessionStore`. |
+
+Session retention also requires that the persistent SRAM layout in `_sstorage.._estorage` is valid (verified during measurement boot initialization via `DpeHandleStore` and `SoftPcrStore`):
+
+- When `spdm-session-retention` is enabled and either the persistent storage layout is invalid or `McuSpdmSessionStore::init` fails (for example, insufficient subregion capacity), the DOE responder logs an error, leaves the persistent SRAM untouched, and continues serving volatile (RAM-only) sessions.
+- When `spdm-session-retention` is disabled and the persistent storage layout is valid, startup issues `CLEAR(0, 0)` on `SPDM_STATE_STORE_DRIVER_NUM` to scrub any previously retained session keys and store header.
 
 ### `SpdmPalSessionStore` trait
 
@@ -53,13 +58,13 @@ sequenceDiagram
     SpdmTask->>Mci: Read RESET_REASON
     Mci-->>SpdmTask: reset_reason
     SpdmTask->>SpdmTask: Classify BootKind::ColdBoot or BootKind::HitlessUpdate
-    SpdmTask->>PalStore: init(boot_kind)
+    SpdmTask->>PalStore: init(boot_kind, min_sessions)
     alt BootKind::ColdBoot
         PalStore->>SramStore: CLEAR(0, 0)
         PalStore->>SramStore: WRITE(0, store_header)
     else BootKind::HitlessUpdate
         PalStore->>SramStore: READ(0, store_header)
-        PalStore->>PalStore: Validate magic, version, sizes, and capacity
+        PalStore->>PalStore: Validate magic, version, sizes, and capacity (reinit if invalid)
         SpdmTask->>Stack: restore_retained_sessions()
         Stack->>PalStore: restore_sessions()
         loop Each active slot
