@@ -363,11 +363,16 @@ const MCTP_SPDM_SCRATCH_SIZE: usize = {
     declared
 };
 
+#[cfg(feature = "test-spdm-session-retention")]
+const DOE_EXTRA_SESSION_SCRATCH: usize = 3 * 1024;
+#[cfg(not(feature = "test-spdm-session-retention"))]
+const DOE_EXTRA_SESSION_SCRATCH: usize = 0;
+
 /// DOE needs room for measurement records and secure-session crypto workspaces,
 /// including the chunked ML-KEM / ML-DSA-87 KEY_EXCHANGE path.
 #[cfg(feature = "attested-csr")]
 const DOE_SPDM_SCRATCH_SIZE: usize = {
-    let declared = 24 * 1024;
+    let declared = 24 * 1024 + DOE_EXTRA_SESSION_SCRATCH;
     assert!(
         declared >= required_session_scratch(),
         "DOE SPDM scratch pool is too small for required_session_scratch()"
@@ -377,7 +382,7 @@ const DOE_SPDM_SCRATCH_SIZE: usize = {
 
 #[cfg(not(feature = "attested-csr"))]
 const DOE_SPDM_SCRATCH_SIZE: usize = {
-    let declared = 19 * 1024;
+    let declared = 19 * 1024 + DOE_EXTRA_SESSION_SCRATCH;
     assert!(
         declared >= required_session_scratch(),
         "DOE SPDM scratch pool is too small for required_session_scratch()"
@@ -427,7 +432,9 @@ pub(crate) unsafe fn borrow_boot_scratch() -> BootScratch {
     )
 }
 
-#[cfg(feature = "doe")]
+#[cfg(all(feature = "doe", feature = "test-spdm-session-retention"))]
+const DOE_MAX_SESSIONS: usize = 2;
+#[cfg(all(feature = "doe", not(feature = "test-spdm-session-retention")))]
 const DOE_MAX_SESSIONS: usize = 1;
 
 /// Spawn SPDM responder tasks after [`crate::cert_store::init`] succeeds,

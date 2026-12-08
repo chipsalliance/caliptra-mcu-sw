@@ -16,7 +16,8 @@ members = [
     "apps/mctp-vdm/config",
     "apps/mctp-vdm/client",
     "apps/spdm/requester",
-    "apps/spdm/client"
+    "apps/spdm/client",
+    "apps/spdm/tools/test-session-retention"
 ]
 
 

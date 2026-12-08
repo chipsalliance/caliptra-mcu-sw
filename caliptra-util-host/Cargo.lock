@@ -2601,6 +2601,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "spdm-test-session-retention"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "caliptra-spdm-requester",
+ "clap 4.6.1",
+ "log",
+ "simple_logger",
+]
+
+[[package]]
 name = "spin"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
