@@ -23,6 +23,7 @@ pub trait SpdmPal:
     + SpdmPalCertStore
     + SpdmPalMeasurements
     + SpdmPalSessionCrypto
+    + SpdmPalSessionStore
 {
     /// Endpoint-wide maximum logical SPDM request this responder accepts.
     ///

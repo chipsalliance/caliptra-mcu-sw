@@ -128,7 +128,7 @@ const MAX_STREAMED_SPDM_REQUEST_LEN: usize = {
 /// Maximum logical size of the streamed debug-unlock VDM request.
 const MAX_STREAMED_VDM_REQUEST_LEN: usize =
     caliptra_mcu_spdm_vdm_handler::iana::ocp::caliptra_vdm::SPDM_REQUEST_FRAMING_LEN
-        + core::mem::size_of::<mcu_caliptra_api::mailbox::ProductionAuthDebugUnlockToken>();
+        + core::mem::size_of::<caliptra_api::mailbox::ProductionAuthDebugUnlockToken>();
 
 /// Maximum streamed SET_CERTIFICATE request for a CertChain.
 ///
@@ -542,6 +542,21 @@ async fn spdm_doe_responder() {
             MAX_BUFFERED_SPDM_MSG_SIZE,
         )
     };
+    #[cfg(feature = "spdm-session-retention")]
+    let pal = match crate::measurement::reset_boot_kind() {
+        Ok(boot_kind) => match caliptra_mcu_spdm_pal::McuSpdmSessionStore::init(boot_kind) {
+            Ok(session_store) => pal.with_session_store(session_store),
+            Err(e) => {
+                crate::log_error!(
+                    cw,
+                    "SPDM_DOE: session store init failed: 0x{}",
+                    crate::Hex32(u32::from(e))
+                );
+                pal
+            }
+        },
+        Err(_) => pal,
+    };
     #[cfg(feature = "test-doe-spdm-tdisp-ide-validator")]
     let mut stack = SpdmStack::<_, 1, _>::with_vdm_backend(
         pal,
@@ -555,6 +570,15 @@ async fn spdm_doe_responder() {
     #[cfg(not(feature = "test-doe-spdm-tdisp-ide-validator"))]
     let mut stack =
         SpdmStack::<_, 1, _>::with_vdm_backend(pal, caliptra_vdm::AppVdmBackend::disabled());
+
+    #[cfg(feature = "spdm-session-retention")]
+    if let Err(e) = stack.restore_retained_sessions() {
+        crate::log_error!(
+            cw,
+            "SPDM_DOE: restore retained sessions failed: 0x{}",
+            crate::Hex32(u32::from(e))
+        );
+    }
 
     crate::log_info!(cw, "SPDM_DOE: starting spdm-lib DOE run loop");
     Mci::<DefaultSyscalls>::new()

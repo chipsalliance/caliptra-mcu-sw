@@ -32,6 +32,50 @@ use caliptra_mcu_romtime::{
 /// Attached via the `test-rom-hooks` cargo feature.
 struct LoggingRomHooks;
 
+#[cfg(all(hw_rev = "latest", feature = "htg940"))]
+struct HtgRomHooks;
+
+#[cfg(all(hw_rev = "latest", feature = "htg940"))]
+impl RomHooks for HtgRomHooks {
+    fn post_caliptra_boot(&self) {
+        complete_htg_stash_handoff();
+    }
+}
+
+#[cfg(all(hw_rev = "latest", feature = "htg940"))]
+fn complete_htg_stash_handoff() {
+    use caliptra_mcu_registers_generated::soc::{bits, regs::Soc};
+    use tock_registers::interfaces::{Readable, Writeable};
+
+    // This standalone development platform has no early measurement producer.
+    // The post-Caliptra-boot hook runs after Core reset release and mailbox readiness.
+    // Safety: the linker-provided map identifies the live Core SoC register block.
+    let soc = unsafe { &*(MCU_MEMORY_MAP.soc_offset as *const Soc) };
+    let status = soc.stash_bank_status.extract();
+    if status.read(bits::StashBankStatus::SlotLocked) != 0
+        || (status.is_set(bits::StashBankStatus::CptraLock)
+            && !status.is_set(bits::StashBankStatus::EndStash))
+    {
+        caliptra_mcu_romtime::println!(
+            "[htg940] Unexpected stash ownership/status: 0x{:08x}",
+            status.get()
+        );
+        caliptra_mcu_rom_common::fatal_error(caliptra_mcu_error::McuError::new_vendor(0x4854_0001));
+    }
+    if !status.is_set(bits::StashBankStatus::EndStash) {
+        soc.stash_end_stash
+            .write(bits::StashEndStash::EndStash::SET);
+    }
+    if !soc
+        .stash_bank_status
+        .is_set(bits::StashBankStatus::EndStash)
+    {
+        caliptra_mcu_romtime::println!("[htg940] END_STASH readback failed");
+        caliptra_mcu_rom_common::fatal_error(caliptra_mcu_error::McuError::new_vendor(0x4854_0001));
+    }
+    caliptra_mcu_romtime::println!("[htg940] Empty boot-time stash finalized");
+}
+
 /// Offset of `mci_reg_fw_extended_error_info[0]` within the MCI register
 /// block. This register is a writable 32-bit scratch word not touched by
 /// the common ROM on a successful boot, so it is safe to repurpose for
@@ -110,6 +154,8 @@ impl RomHooks for LoggingRomHooks {
     fn post_caliptra_boot(&self) {
         caliptra_mcu_romtime::println!("[mcu-rom-hook] post_caliptra_boot");
         record_hook_bit(9);
+        #[cfg(all(hw_rev = "latest", feature = "htg940"))]
+        complete_htg_stash_handoff();
     }
     fn pre_populate_fuses_to_caliptra(&self) {
         caliptra_mcu_romtime::println!("[mcu-rom-hook] pre_populate_fuses_to_caliptra");
@@ -160,11 +206,61 @@ pub static MCU_MEMORY_MAP: McuMemoryMap = caliptra_mcu_config_fpga::FPGA_MEMORY_
 
 #[no_mangle]
 #[used]
-pub static MCU_STRAPS: McuStraps = caliptra_mcu_config_fpga::FPGA_MCU_STRAPS;
+pub static MCU_STRAPS: McuStraps = {
+    let mut straps = caliptra_mcu_config_fpga::FPGA_MCU_STRAPS;
+    if cfg!(all(hw_rev = "latest", feature = "htg940")) {
+        straps.mcu_wdt_cfg0 = 3_600_000_000;
+        straps.mcu_wdt_cfg0_manufacturing = 3_600_000_000;
+        straps.mcu_wdt_cfg0_debug = 3_600_000_000;
+    }
+    straps
+};
 
 #[cfg_attr(not(feature = "test-i3c-services"), allow(dead_code))]
 unsafe fn init_static<T>(s: *mut core::mem::MaybeUninit<T>, value: T) -> &'static mut T {
     (*s).write(value)
+}
+
+#[cfg(all(hw_rev = "latest", feature = "htg940"))]
+fn initialize_development_vendor_hash() {
+    use caliptra_mcu_error::McuError;
+    use caliptra_mcu_registers_generated::fuses;
+
+    // Development FPGA RAM backdoor, not physical OTP provisioning through DAI.
+    const EXPECTED: [u32; fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_size / 4] = [
+        0xb17ca877, 0x666657cc, 0xd100e692, 0x6c7206b6, 0x0c995cb6, 0x8992c6c9, 0xbaefce72,
+        0x8af05441, 0xdee1ff41, 0x5adfc187, 0xe1e4edb4, 0xd3b2d909,
+    ];
+    const OTP_RAM_BASE: usize = 0xb008_0000;
+    let base = (OTP_RAM_BASE + fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_offset) as *mut u32;
+    let mut current = [0; EXPECTED.len()];
+    for (index, word) in current.iter_mut().enumerate() {
+        *word = unsafe { core::ptr::read_volatile(base.add(index)) };
+    }
+    if current.iter().all(|word| *word == 0) {
+        caliptra_mcu_romtime::println!(
+            "[htg940] DEVELOPMENT ONLY: installing vendor hash in FPGA backing RAM"
+        );
+        for (index, word) in EXPECTED.iter().enumerate() {
+            unsafe { core::ptr::write_volatile(base.add(index), *word) };
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    } else if current != EXPECTED {
+        caliptra_mcu_romtime::println!(
+            "[htg940] Vendor hash differs from development keys; refusing overwrite"
+        );
+        caliptra_mcu_rom_common::fatal_error(McuError::ROM_OTP_READ_ERROR);
+    }
+    for (index, expected) in EXPECTED.iter().enumerate() {
+        if unsafe { core::ptr::read_volatile(base.add(index)) } != *expected {
+            caliptra_mcu_romtime::println!(
+                "[htg940] Vendor hash backing-RAM readback failed at word {}",
+                index
+            );
+            caliptra_mcu_rom_common::fatal_error(McuError::ROM_OTP_READ_ERROR);
+        }
+    }
+    caliptra_mcu_romtime::println!("[htg940] Development vendor hash verified");
 }
 
 pub extern "C" fn rom_entry() -> ! {
@@ -182,7 +278,21 @@ pub extern "C" fn rom_entry() -> ! {
         caliptra_mcu_romtime::set_exiter(&mut EXITER);
     }
 
+    #[cfg(all(hw_rev = "latest", feature = "htg940"))]
+    {
+        initialize_development_vendor_hash();
+        caliptra_mcu_romtime::println!(
+            "[htg940] MCU recovery watchdog: {} cycles",
+            MCU_STRAPS.mcu_wdt_cfg0
+        );
+    }
+
     caliptra_mcu_romtime::println!("[mcu-rom] Starting FPGA MCU ROM");
+
+    #[cfg(all(hw_rev = "latest", feature = "test-lpcip-usb-enumeration"))]
+    if cfg!(feature = "test-lpcip-usb-enumeration") {
+        crate::usb::enumeration_test();
+    }
 
     // Initialize the primary flash controller
     let primary_flash_ctrl = FpgaFlashCtrl::initialize_flash_ctrl(PRIMARY_FLASH_CTRL_BASE);
@@ -416,8 +526,20 @@ pub extern "C" fn rom_entry() -> ! {
         // lenient and runs the same tests with the checks enabled.
         otp_enable_integrity_check: !cfg!(feature = "test-i3c-services"),
         otp_enable_consistency_check: !cfg!(feature = "test-i3c-services"),
-        image_provider_manager: Some(manager),
-        dot_flash: Some(dot_flash),
+        image_provider_manager: if cfg!(feature = "test-lpcip-usb-ocp-recovery") {
+            None
+        } else {
+            Some(manager)
+        },
+        #[cfg(all(hw_rev = "latest", feature = "test-lpcip-usb-ocp-recovery"))]
+        recovery_interface: caliptra_mcu_rom_common::RecoveryInterface::Usb,
+        #[cfg(all(hw_rev = "latest", feature = "test-lpcip-usb-ocp-recovery"))]
+        usb: Some(crate::usb::test_parameters()),
+        dot_flash: if cfg!(feature = "htg940") {
+            None
+        } else {
+            Some(dot_flash)
+        },
         fw_manifest_dot_enabled: cfg!(feature = "test-fw-manifest-dot"),
         owner_pk_hash_policy: read_owner_pk_hash_policy(),
         cptra_mbox_axi_users: mbox_axi_users,
@@ -436,7 +558,14 @@ pub extern "C" fn rom_entry() -> ! {
         hooks: if cfg!(feature = "test-rom-hooks") {
             Some(&hooks)
         } else {
-            None
+            #[cfg(all(hw_rev = "latest", feature = "htg940"))]
+            {
+                Some(&HtgRomHooks)
+            }
+            #[cfg(not(all(hw_rev = "latest", feature = "htg940")))]
+            {
+                None
+            }
         },
 
         #[cfg(feature = "ocp-lock")]

@@ -4,8 +4,20 @@ This guide provides recommendations for platform integrators building on
 Caliptra MCU.
 
 Identifier convention: this guide uses `lower_snake_case` for integrator-defined
-OTP field names from `hw/fuses.hjson`, and `UPPER_SNAKE_CASE` for generated
+OTP field names from the selected `hw/rev-2_1/fuses.hjson` or
+`hw/latest/fuses.hjson`, and `UPPER_SNAKE_CASE` for generated
 Rust constants, command IDs, Caliptra registers, and partition names.
+
+## Hardware revision compatibility
+
+Use the OTP map, generated registers, and provisioning fixture for the selected
+hardware revision. Latest OTP partitions use eight-byte alignment; do not reuse
+2.1 provisioning images without checking their field offsets and layouts.
+
+The latest subsystem no longer exposes the subsystem SPI-host or UART peripheral
+ports. This does not remove MCU debug-FIFO or Caliptra Core log-FIFO logging in
+the FPGA wrapper. FPGA integration and prebuilt bitstreams must match the
+selected subsystem revision.
 
 ## DOT Integration Recommendations
 
@@ -180,6 +192,22 @@ context. The fuse-backed floor for this value is
 `CPTRA_CORE_SOC_MANIFEST_SVN`; Caliptra Core enforces it, but MCU ROM performs
 the OTP burn because Caliptra Core cannot write its own fuses.
 
+On 2.2 (`CALIPTRA_HW_REV=latest`), MCU ROM decodes the existing OTP counters
+and forwards the SoC and owner floors as independent numeric values in
+`FUSE_SOC_MANIFEST_SVN[0]` and `[2]`. Words `[1]` and `[3]` remain zero:
+this change does not enable an independent MCU Runtime floor. Caliptra
+Runtime firmware SVN remains a separate bitmap. The 2.1 bitmap/strap handoff
+is unchanged. See [Core register handoff on 2.2](svn.md#core-register-handoff-on-22)
+for the register allocation and activation rules.
+
+The 2.2 ROM also provisions named SOC_IFC configuration before
+`CPTRA_FUSE_WR_DONE`: `SS_OTP_FC_STATUS_CFG` carries the OTP status offset and
+DAI-idle bit index, `SS_OTP_FC_CMD_CFG` carries the direct-access command
+offset, and `SS_FW_FEATURE_CFG` carries stable-owner and vendor-debug policy.
+`RomParameters::vendor_debug_images_disabled = None` preserves a value already
+written by the platform; use `Some(true)` or `Some(false)` for an explicit MCU
+policy. The 2.1 build continues to use the legacy generic straps.
+
 The optional MCU Component SVN Manifest is a 1024-byte authenticated header in
 the MCU runtime image. When present and enabled by ROM configuration, it can
 request floors for:
@@ -245,11 +273,12 @@ When adding storage for MCU-owned SVN fuses, integrators should:
 1. Size or add a vendor non-secret in-field partition in the Caliptra SS fuse
     controller configuration. The generator documentation explains the mechanics
     for vendor-specific partition sizing; field names and MCU-specific layouts
-    are defined in this repository's `hw/fuses.hjson`.
+    are defined in this repository's revision-specific
+    `hw/rev-2_1/fuses.hjson` or `hw/latest/fuses.hjson`.
 2. Ensure the selected partition's protection policy is compatible with
     repeated one-hot burns. SVN, DOT counters, and revocation bitmasks should not
     be finalized by ECC/digest protection before the last expected field update.
-3. Map each MCU-visible field in `hw/fuses.hjson` to the generated OTP item and
+3. Map each MCU-visible field in the selected `fuses.hjson` to the generated OTP item and
     use a one-hot layout (`OneHot` or `OneHotLinearOr`) so increments require
     only additional `0 -> 1` burns.
 4. Update `RomParameters::svn_fuse_map` for every SoC `component_id` that needs
@@ -731,8 +760,8 @@ expected order.
 
 The MCU's SRAM is divided into several regions by the firmware-bundler at
 build time.  One of those regions — at the **top** of SRAM — is the
-**persistent storage area**, reserved for attestation data that must
-survive across hitless firmware updates and warm resets.
+**persistent storage area**, reserved for attestation and SPDM session
+data that must survive across hitless firmware updates.
 
 ### Layout overview
 
@@ -752,15 +781,16 @@ the address space as follows:
 │                                                             │
 ├─────────────────────────────────────────────────────────────┤  ← _sstorage
 │  Persistent storage  (storage_size)                         │
-│  · DPE Handle Store  (first DPE_STORE_SIZE bytes)           │
-│  · Software PCR Store (remainder)                           │
+│  · DPE Handle Store          (DPE_STORE_SIZE bytes)         │
+│  · Software PCR Store        (PCR_STORE_SIZE bytes)         │
+│  · Persistent SRAM Store     (SPDM_STORE_SIZE bytes)        │
 └─────────────────────────────────────────────────────────────┘  ← _estorage
 ```
 
 The linker symbols `_sstorage` and `_estorage` mark the boundaries of
 the persistent storage region and are generated automatically by the
 firmware-bundler.  The kernel reads them at boot to initialise the DPE
-Handle Store and Software PCR Store capsules.
+Handle Store, Software PCR Store, and Persistent SRAM Store capsules.
 
 The ITCM / DTCM split point is calculated by the firmware-bundler
 (roughly half of total SRAM) and varies by build profile.
@@ -792,10 +822,29 @@ Open the manifest for your target and adjust `storage_size`:
 > `mcu_fw_sram_exec_region_size` parameter, which is programmed in
 > 4 KiB units.
 
-### PMP protection
+### PMP and DMA protection
 
 The persistent storage region is mapped as a kernel-only read/write PMP
-region, separate from the application RAM region.  Userspace processes
-cannot access it directly; they interact with the stored data only
-through the kernel capsule syscall interfaces
-(`DpeHandleStore` driver `0x8000_0020` and `PcrStore` driver `0x8000_0021`).
+region, separate from the application RAM region, and is excluded from
+the DMA-accessible SRAM aperture.  Userspace processes cannot access it
+directly; they interact with the stored data only through the kernel
+capsule syscall interfaces (`DpeHandleStore` driver `0x8000_0020`,
+`PcrStore` driver `0x8000_0021`, and `PersistentSramStore` driver
+`0x8000_0022`).
+
+### Adding a `PersistentSramStore` slice for another module
+
+`PersistentSramStore` is a generic byte-slice capsule rather than an
+SPDM-specific driver.  To persist runtime state for another subsystem
+across hitless updates:
+
+1. Carve a disjoint `&'static mut [u8]` slice from `_sstorage.._estorage`
+   during board initialization (adjusting `storage_size` in the bundler
+   manifest if needed).
+2. Assign a dedicated `driver_num` and instantiate a separate
+   `PersistentSramStoreComponent::new(board_kernel, driver_num, slice)`,
+   routing that `driver_num` in the platform `SyscallDriver` lookup.
+3. In userspace, open `PersistentSramStore::new(driver_num)`.  Each
+   capsule instance exposes only `0..slice.len()` of its own slice, so
+   subsystems cannot read or overwrite one another's persistent storage.
+

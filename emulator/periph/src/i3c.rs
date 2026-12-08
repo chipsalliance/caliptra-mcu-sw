@@ -8,15 +8,15 @@ Abstract:
 
 use crate::i3c_protocol::{I3cController, I3cIbiOutcome, I3cIbiStatus};
 use crate::{I3cIncomingCommandClient, I3cTarget};
-use caliptra_emu_bus::{Clock, ReadWriteRegister, Timer};
+use caliptra_emu_bus::{ActionHandle, Clock, ReadWriteRegister, Timer};
 use caliptra_emu_bus::{Device, Event, EventData};
 use caliptra_emu_cpu::Irq;
 use caliptra_emu_types::RvData;
 use caliptra_mcu_emulator_registers_generated::i3c::{I3cGenerated, I3cPeripheral};
 use caliptra_mcu_registers_generated::i3c::bits::{
-    DeviceStatus0, ExtcapHeader, IndirectFifoCtrl0, IndirectFifoStatus0, InterruptEnable,
-    InterruptStatus, RecIntfCfg, RecoveryCtrl, Status, StbyCrCapabilities, StbyCrDeviceAddr,
-    TtiQueueSize,
+    DeviceReset, DeviceStatus0, ExtcapHeader, IndirectFifoCtrl0, IndirectFifoStatus0,
+    InterruptEnable, InterruptStatus, RecIntfCfg, RecoveryCtrl, Status, StbyCrCapabilities,
+    StbyCrDeviceAddr, TtiQueueSize,
 };
 use caliptra_mcu_testing_common::i3c::{
     DynamicI3cAddress, I3cTcriCommand, I3cTcriResponseXfer, IbiDescriptor, ResponseDescriptor,
@@ -84,6 +84,7 @@ pub struct I3c {
         caliptra_mcu_registers_generated::i3c::bits::DeviceStatus0::Register,
     >,
     i3c_ec_sec_fw_recovery_if_recovery_status: ReadWriteRegister<u32>,
+    i3c_ec_sec_fw_recovery_if_device_reset: ReadWriteRegister<u32, DeviceReset::Register>,
     i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_0: ReadWriteRegister<
         u32,
         caliptra_mcu_registers_generated::i3c::bits::IndirectFifoCtrl0::Register,
@@ -118,6 +119,8 @@ pub struct I3c {
     events_from_mcu: Option<mpsc::Receiver<Event>>,
 
     incoming_poll_pending: Arc<AtomicBool>,
+    /// The scheduled periodic poll.
+    next_poll: Option<ActionHandle>,
 }
 
 impl I3c {
@@ -128,6 +131,17 @@ impl I3c {
     /// coarser I3C interrupt-check granularity. 5000 ticks is enough for
     /// MCTP / SPDM exchanges and roughly 5x faster than the previous value.
     const HCI_TICKS: u64 = 5000;
+
+    /// Clock cycles between periodic polls. poll() forwards the recovery
+    /// events between Caliptra and the MCU, so it runs on every cycle while
+    /// the event channels are registered.
+    fn poll_interval(&self) -> u64 {
+        if self.events_from_caliptra.is_some() {
+            1
+        } else {
+            Self::HCI_TICKS
+        }
+    }
 
     pub fn new(
         clock: &Clock,
@@ -140,7 +154,7 @@ impl I3c {
 
         controller.attach_target(i3c_target.clone()).unwrap();
         let timer = Timer::new(clock);
-        timer.schedule_poll_in(Self::HCI_TICKS);
+        let next_poll = Some(timer.schedule_poll_in(Self::HCI_TICKS));
         let incoming_poll_pending = Arc::new(AtomicBool::new(false));
         let poll_scheduler = PollScheduler {
             pending: incoming_poll_pending.clone(),
@@ -164,6 +178,7 @@ impl I3c {
             i3c_ec_sec_fw_recovery_if_prot_cap_2: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_device_status_0: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_recovery_status: ReadWriteRegister::new(0),
+            i3c_ec_sec_fw_recovery_if_device_reset: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_0: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_1: ReadWriteRegister::new(0),
             // Initialize with Empty bit set (bit 0) to indicate FIFO can receive data
@@ -185,6 +200,7 @@ impl I3c {
             events_to_mcu: None,
             events_from_mcu: None,
             incoming_poll_pending,
+            next_poll,
         }
     }
 
@@ -550,9 +566,10 @@ impl I3c {
                 Ok(())
             }
             0x038 => {
-                self.write_i3c_ec_sec_fw_recovery_if_device_reset(
-                    caliptra_emu_bus::ReadWriteRegister::new(val),
-                );
+                // Recovery-controller ingress is a hardware update, not W1C.
+                self.i3c_ec_sec_fw_recovery_if_device_reset
+                    .reg
+                    .set(val & 0x00ff_ffff);
                 Ok(())
             }
             0x03c => {
@@ -610,6 +627,10 @@ impl I3cPeripheral for I3c {
         self.events_from_caliptra = Some(events_from_caliptra);
         self.events_to_mcu = Some(events_to_mcu);
         self.events_from_mcu = Some(events_from_mcu);
+        if let Some(next_poll) = self.next_poll.take() {
+            self.timer.cancel(next_poll);
+        }
+        self.next_poll = Some(self.timer.schedule_poll_in(self.poll_interval()));
     }
     fn read_i3c_base_hci_version(&mut self) -> RvData {
         RvData::from(Self::HCI_VERSION)
@@ -957,6 +978,23 @@ impl I3cPeripheral for I3c {
         INDIRECT_FIFO_DEPTH
     }
 
+    fn read_i3c_ec_sec_fw_recovery_if_device_reset(
+        &mut self,
+    ) -> ReadWriteRegister<u32, DeviceReset::Register> {
+        ReadWriteRegister::new(self.i3c_ec_sec_fw_recovery_if_device_reset.reg.get())
+    }
+
+    fn write_i3c_ec_sec_fw_recovery_if_device_reset(
+        &mut self,
+        val: ReadWriteRegister<u32, DeviceReset::Register>,
+    ) {
+        let value = val.reg.get();
+        let reset_ctrl = self.i3c_ec_sec_fw_recovery_if_device_reset.reg.get() & 0xff & !value;
+        self.i3c_ec_sec_fw_recovery_if_device_reset
+            .reg
+            .set(reset_ctrl | (value & 0x00ff_ff00));
+    }
+
     fn read_i3c_ec_sec_fw_recovery_if_recovery_ctrl(
         &mut self,
     ) -> caliptra_emu_bus::ReadWriteRegister<
@@ -1045,12 +1083,16 @@ impl I3cPeripheral for I3c {
         let new_device_reset = self.i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access.reg.read(
             caliptra_mcu_registers_generated::i3c::bits::RecIntfRegW1cAccess::DeviceResetCtrl,
         );
-        let device_reset = self.read_i3c_ec_sec_fw_recovery_if_device_reset();
-        device_reset.reg.modify(
-            caliptra_mcu_registers_generated::i3c::bits::DeviceReset::ResetCtrl
-                .val(new_device_reset),
-        );
-        self.write_i3c_ec_sec_fw_recovery_if_device_reset(device_reset);
+        if self
+            .i3c_ec_soc_mgmt_if_rec_intf_cfg
+            .reg
+            .read(RecIntfCfg::RecIntfBypass)
+            == I3C_REC_INT_BYPASS_AXI_DIRECT
+        {
+            self.i3c_ec_sec_fw_recovery_if_device_reset
+                .reg
+                .modify(DeviceReset::ResetCtrl.val(new_device_reset));
+        }
     }
 
     fn poll(&mut self) {
@@ -1059,12 +1101,16 @@ impl I3cPeripheral for I3c {
         self.read_rx_data_into_buffer();
         self.write_tx_data_into_target();
         self.check_interrupts();
-        let next_poll = if self.incoming_poll_pending.swap(false, Ordering::Relaxed) {
-            1
-        } else {
-            Self::HCI_TICKS
-        };
-        self.timer.schedule_poll_in(next_poll);
+        if self.incoming_poll_pending.swap(false, Ordering::Relaxed) {
+            self.timer.schedule_poll_in(1);
+        }
+        // Every peripheral's poll request polls the whole bus, so schedule
+        // the periodic poll only once the previous one has fired. Scheduling
+        // one on every call multiplies the pending polls until one fires on
+        // every clock cycle.
+        if self.timer.fired(&mut self.next_poll) {
+            self.next_poll = Some(self.timer.schedule_poll_in(self.poll_interval()));
+        }
 
         if let Some(events_from_caliptra) = &self.events_from_caliptra {
             // Collect all events first to avoid borrowing issues
@@ -1137,6 +1183,53 @@ mod tests {
     };
 
     const TTI_RX_DESC_QUEUE_PORT: RvAddr = 0x270;
+
+    #[test]
+    fn device_reset_distinguishes_software_w1c_and_hardware_updates() {
+        let clock = Clock::new();
+        let pic = Pic::new();
+        let mut controller = I3cController::default();
+        let mut i3c = I3c::new(
+            &clock,
+            &mut controller,
+            pic.register_irq(2),
+            Version::new(2, 1, 0),
+            Arc::new(Mutex::new(())),
+        );
+        let read = |i3c: &mut I3c| i3c.read_i3c_ec_sec_fw_recovery_if_device_reset().reg.get();
+        assert_eq!(read(&mut i3c), 0);
+        i3c.write_i3c_ec_sec_fw_recovery_if_device_reset(ReadWriteRegister::new(0x0056_3411));
+        assert_eq!(read(&mut i3c), 0x0056_3400);
+
+        // The SoC mock aperture is effective only in bypass mode.
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access(ReadWriteRegister::new(0x11));
+        assert_eq!(read(&mut i3c), 0x0056_3400);
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_cfg(ReadWriteRegister::new(
+            I3C_REC_INT_BYPASS_AXI_DIRECT,
+        ));
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access(ReadWriteRegister::new(0x11));
+        assert_eq!(read(&mut i3c), 0x0056_3411);
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access(ReadWriteRegister::new(0x10));
+        assert_eq!(read(&mut i3c), 0x0056_3410);
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access(ReadWriteRegister::new(0x11));
+        i3c.write_i3c_ec_sec_fw_recovery_if_device_reset(ReadWriteRegister::new(0x0056_3401));
+        assert_eq!(read(&mut i3c), 0x0056_3410);
+        i3c.write_i3c_ec_sec_fw_recovery_if_device_reset(ReadWriteRegister::new(0x0056_3410));
+        assert_eq!(read(&mut i3c), 0x0056_3400);
+
+        // Actual recovery ingress also sets bits, instead of acknowledging them.
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_cfg(ReadWriteRegister::new(
+            I3C_REC_INT_BYPASS_I3C_CORE,
+        ));
+        i3c.write_recovery_interface(RvSize::Word, 0x38, 0xff12_3411)
+            .unwrap();
+        assert_eq!(read(&mut i3c), 0x0012_3411);
+        i3c.write_recovery_interface(RvSize::Word, 0x38, 0x0012_3410)
+            .unwrap();
+        assert_eq!(read(&mut i3c), 0x0012_3410);
+        i3c.write_i3c_ec_sec_fw_recovery_if_device_reset(ReadWriteRegister::new(0x0012_34ff));
+        assert_eq!(read(&mut i3c), 0x0012_3400);
+    }
 
     /// The indirect FIFO indices must wrap at the FIFO depth like hardware,
     /// so firmware cannot use them to track how much of an image was sent.
@@ -1228,7 +1321,15 @@ mod tests {
             vec![],
             None,
             None,
+            #[cfg(hw_rev = "latest")]
+            None,
+            #[cfg(hw_rev = "latest")]
+            None,
             Some(i3c),
+            #[cfg(hw_rev = "latest")]
+            None,
+            #[cfg(hw_rev = "latest")]
+            None,
             None,
             None,
             None,

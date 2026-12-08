@@ -34,6 +34,16 @@ use caliptra_mcu_registers_generated::fuses;
 use caliptra_mcu_registers_generated::mci;
 use caliptra_mcu_registers_generated::mci::bits::SecurityState::DeviceLifecycle;
 use caliptra_mcu_registers_generated::soc;
+#[cfg(all(
+    hw_capability = "owner-pk-hash-registers",
+    hw_capability = "named-soc-ifc-config"
+))]
+use caliptra_mcu_registers_generated::soc::bits::CptraLock as CptraOwnerPkHashLock;
+#[cfg(all(
+    hw_capability = "owner-pk-hash-registers",
+    not(hw_capability = "named-soc-ifc-config")
+))]
+use caliptra_mcu_registers_generated::soc::bits::CptraXxxxxxxk as CptraOwnerPkHashLock;
 use caliptra_mcu_romtime::otp::{Otp, PROD_DEBUG_UNLOCK_PK_ENTRIES};
 use caliptra_mcu_romtime::LifecycleControllerState;
 use caliptra_mcu_romtime::LifecycleHashedTokens;
@@ -43,6 +53,7 @@ use caliptra_mcu_romtime::PqcKeyType;
 use caliptra_mcu_romtime::{HexWord, McuBootMilestones, StaticRef};
 use core::marker::PhantomData;
 
+#[cfg(hw_capability = "recovery-interface-select")]
 use tock_registers::interfaces::ReadWriteable;
 use tock_registers::interfaces::{Readable, Writeable};
 
@@ -52,13 +63,56 @@ const LMS_CALIPTRA_VALUE: u8 = 3;
 const OTP_DAI_IDLE_BIT_OFFSET: u32 = 30;
 const OTP_STATUS_REG_OFFSET: u32 = 0x10;
 const OTP_DIRECT_ACCESS_CMD_REG_OFFSET: u32 = 0x80;
+const STABLE_OWNER_KEY_ENABLE: u32 = 1 << 0;
+const VENDOR_DEBUG_IMAGES_DISABLE: u32 = 1 << 31;
 
+#[cfg(hw_capability = "numeric-svn-floors")]
+fn soc_manifest_svn_fuse_words(bitmap: [u8; 16], owner_svn: u32) -> [u32; 4] {
+    // Preserve the legacy bitmap's highest-programmed-bit floor.
+    let soc_svn = u128::BITS - u128::from_le_bytes(bitmap).leading_zeros();
+    [soc_svn, 0, owner_svn, 0]
+}
+
+#[cfg(all(test, hw_capability = "numeric-svn-floors"))]
+mod numeric_svn_tests {
+    use super::*;
+
+    #[test]
+    fn converts_every_soc_floor_and_keeps_owner_floor_independent() {
+        for soc_svn in 0..=128 {
+            let bitmap = if soc_svn == 0 {
+                0
+            } else {
+                u128::MAX >> (128 - soc_svn)
+            };
+            for owner_svn in [0, 1, 7, 32, 64, 255, u32::MAX] {
+                assert_eq!(
+                    soc_manifest_svn_fuse_words(bitmap.to_le_bytes(), owner_svn),
+                    [soc_svn, 0, owner_svn, 0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_bitmaps_do_not_lower_the_legacy_floor() {
+        for soc_svn in 1..=128 {
+            let bitmap = 1u128 << (soc_svn - 1);
+            assert_eq!(
+                soc_manifest_svn_fuse_words(bitmap.to_le_bytes(), 3),
+                [soc_svn, 0, 3, 0]
+            );
+        }
+    }
+}
+
+#[cfg(not(hw_capability = "numeric-svn-floors"))]
 fn owner_manifest_svn_strap(current: u32, svn: u32) -> McuResult<u32> {
     let svn = u8::try_from(svn).map_err(|_| McuError::ROM_FUSE_VALUE_TOO_LARGE)?;
     Ok((current & !(0xff << 8)) | (u32::from(svn) << 8))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(hw_capability = "numeric-svn-floors")))]
 mod owner_svn_tests {
     use super::*;
 
@@ -79,6 +133,170 @@ mod owner_svn_tests {
             assert_eq!(
                 owner_manifest_svn_strap(0, svn),
                 Err(McuError::ROM_FUSE_VALUE_TOO_LARGE)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod soc_config_tests {
+    extern crate std;
+
+    use super::*;
+    use core::mem::{align_of, size_of};
+    use std::boxed::Box;
+    use tock_registers::fields::FieldValue;
+
+    fn soc() -> Soc {
+        soc_with_hw_config(None)
+    }
+
+    fn soc_with_hw_config(
+        hw_config: Option<FieldValue<u32, soc::bits::CptraHwConfig::Register>>,
+    ) -> Soc {
+        assert_eq!(align_of::<soc::regs::Soc>(), align_of::<u32>());
+        let words = Box::leak(Box::new([0u32; size_of::<soc::regs::Soc>() / 4]));
+        if let Some(hw_config) = hw_config {
+            words[core::mem::offset_of!(soc::regs::Soc, cptra_hw_config) / 4] = hw_config.value;
+        }
+        Soc::new(unsafe { StaticRef::new(words.as_ptr().cast()) })
+    }
+
+    #[test]
+    fn routes_otp_controller_configuration_for_selected_core() {
+        let soc = soc();
+        soc.registers.ss_strap_generic[0].set(0xdead_beef);
+        soc.registers.ss_strap_generic[1].set(0x1234_5678);
+        soc.configure_otp_fuse_controller();
+
+        #[cfg(hw_capability = "named-soc-ifc-config")]
+        {
+            assert_eq!(
+                soc.registers.ss_otp_fc_status_cfg.get(),
+                (OTP_DAI_IDLE_BIT_OFFSET << 16) | OTP_STATUS_REG_OFFSET
+            );
+            assert_eq!(
+                soc.registers.ss_otp_fc_cmd_cfg.get(),
+                OTP_DIRECT_ACCESS_CMD_REG_OFFSET
+            );
+            assert_eq!(soc.registers.ss_strap_generic[0].get(), 0xdead_beef);
+            assert_eq!(soc.registers.ss_strap_generic[1].get(), 0x1234_5678);
+        }
+        #[cfg(not(hw_capability = "named-soc-ifc-config"))]
+        {
+            assert_eq!(
+                soc.registers.ss_strap_generic[0].get(),
+                (OTP_DAI_IDLE_BIT_OFFSET << 16) | OTP_STATUS_REG_OFFSET
+            );
+            assert_eq!(
+                soc.registers.ss_strap_generic[1].get(),
+                OTP_DIRECT_ACCESS_CMD_REG_OFFSET
+            );
+        }
+    }
+
+    #[test]
+    fn feature_configuration_preserves_unowned_bits() {
+        let soc = soc();
+        let initial = 0x4000_0002;
+        #[cfg(hw_capability = "named-soc-ifc-config")]
+        soc.registers.ss_fw_feature_cfg.set(initial);
+        #[cfg(not(hw_capability = "named-soc-ifc-config"))]
+        soc.registers.ss_strap_generic[3].set(initial);
+
+        soc.configure_fw_features(true, Some(true));
+
+        #[cfg(hw_capability = "named-soc-ifc-config")]
+        let configured = soc.registers.ss_fw_feature_cfg.get();
+        #[cfg(not(hw_capability = "named-soc-ifc-config"))]
+        let configured = soc.registers.ss_strap_generic[3].get();
+        assert_eq!(
+            configured,
+            initial | STABLE_OWNER_KEY_ENABLE | VENDOR_DEBUG_IMAGES_DISABLE
+        );
+
+        soc.configure_fw_features(false, Some(false));
+        #[cfg(hw_capability = "named-soc-ifc-config")]
+        let configured = soc.registers.ss_fw_feature_cfg.get();
+        #[cfg(not(hw_capability = "named-soc-ifc-config"))]
+        let configured = soc.registers.ss_strap_generic[3].get();
+        assert_eq!(configured, initial | STABLE_OWNER_KEY_ENABLE);
+    }
+
+    #[test]
+    fn routes_es0_configuration_for_selected_core() {
+        let soc = soc();
+        soc.registers.ss_strap_generic[2].set(0xdead_beef);
+        soc.configure_itrng(CptraItrngArgs {
+            bypass_mode: true,
+            window_size: 1024,
+            config0: 0x0310_00fa,
+            config1: 0x0003_0038,
+            #[cfg(hw_capability = "dedicated-itrng-config")]
+            es0_single_bit_lane: Some(CptraItrngLane::Lane2),
+            #[cfg(hw_capability = "dedicated-itrng-config")]
+            es1: None,
+        });
+
+        assert_eq!(
+            soc.registers.cptra_i_trng_entropy_config_0.get(),
+            0x0310_00fa
+        );
+        assert_eq!(
+            soc.registers.cptra_i_trng_entropy_config_1.get(),
+            0x0003_0038
+        );
+        #[cfg(hw_capability = "dedicated-itrng-config")]
+        {
+            assert_eq!(soc.registers.ss_strap_generic[2].get(), 0xdead_beef);
+            assert_eq!(
+                soc.registers.cptra_i_trng_entropy_config_2.get(),
+                0x8005_0400
+            );
+        }
+        #[cfg(not(hw_capability = "dedicated-itrng-config"))]
+        assert_eq!(soc.registers.ss_strap_generic[2].get(), 0x8000_0400);
+    }
+
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    #[test]
+    fn programs_es1_only_with_a_profile_and_dual_hardware() {
+        let profile = CptraItrngEs1Config {
+            low_threshold: 129,
+            high_threshold: 385,
+            repetition_count: 59,
+            alert_threshold: 4,
+            window_size: 512,
+            single_bit_lane: Some(CptraItrngLane::Lane3),
+        };
+        let existing = (0x0180_0080, 0x0002_0029, 0x0001_0200);
+        for (dual, es1, expected) in [
+            (true, Some(profile), (0x0181_0081, 0x0004_003b, 0x0007_0200)),
+            (true, None, existing),
+            (false, Some(profile), existing),
+        ] {
+            let hw_config = soc::bits::CptraHwConfig::DualItrngEn.val(u32::from(dual));
+            let soc = soc_with_hw_config(Some(hw_config));
+            soc.registers.cptra_i_trng1_entropy_config_0.set(existing.0);
+            soc.registers.cptra_i_trng1_entropy_config_1.set(existing.1);
+            soc.registers.cptra_i_trng1_entropy_config_2.set(existing.2);
+            soc.configure_itrng(CptraItrngArgs {
+                bypass_mode: false,
+                window_size: 1024,
+                config0: 0x0300_0000,
+                config1: 0x0002_0029,
+                es0_single_bit_lane: None,
+                es1,
+            });
+
+            assert_eq!(soc.registers.cptra_i_trng_entropy_config_2.get(), 1024);
+            assert_eq!(
+                (
+                    soc.registers.cptra_i_trng1_entropy_config_0.get(),
+                    soc.registers.cptra_i_trng1_entropy_config_1.get(),
+                    soc.registers.cptra_i_trng1_entropy_config_2.get(),
+                ),
+                expected
             );
         }
     }
@@ -116,6 +334,9 @@ pub struct FuseParams<'a, 'b> {
     /// programmed into the MCI PK hash register bank. When `None`, defaults
     /// to the number of entries in `PROD_DEBUG_UNLOCK_PK_ENTRIES`.
     pub prod_debug_unlock_auth_pk_hash_count: Option<u32>,
+    /// Optional platform policy for vendor-authorized debug images. `None`
+    /// preserves a value configured before MCU ROM runs.
+    pub vendor_debug_images_disabled: Option<bool>,
     // Used to prevent compiler warnings for unused lifetime.
     pub _inner: PhantomData<(&'a (), &'b ())>,
 }
@@ -134,6 +355,78 @@ impl Soc {
 
     pub const fn new(registers: StaticRef<soc::regs::Soc>) -> Self {
         Soc { registers }
+    }
+
+    fn configure_otp_fuse_controller(&self) {
+        #[cfg(hw_capability = "named-soc-ifc-config")]
+        {
+            self.registers
+                .ss_otp_fc_status_cfg
+                .set((OTP_DAI_IDLE_BIT_OFFSET << 16) | OTP_STATUS_REG_OFFSET);
+            self.registers
+                .ss_otp_fc_cmd_cfg
+                .set(OTP_DIRECT_ACCESS_CMD_REG_OFFSET);
+        }
+        #[cfg(not(hw_capability = "named-soc-ifc-config"))]
+        {
+            self.registers.ss_strap_generic[0]
+                .set((OTP_DAI_IDLE_BIT_OFFSET << 16) | OTP_STATUS_REG_OFFSET);
+            self.registers.ss_strap_generic[1].set(OTP_DIRECT_ACCESS_CMD_REG_OFFSET);
+        }
+    }
+
+    fn configure_fw_features(
+        &self,
+        stable_owner_key_enabled: bool,
+        vendor_debug_images_disabled: Option<bool>,
+    ) {
+        #[cfg(hw_capability = "named-soc-ifc-config")]
+        let register = &self.registers.ss_fw_feature_cfg;
+        #[cfg(not(hw_capability = "named-soc-ifc-config"))]
+        let register = &self.registers.ss_strap_generic[3];
+
+        let mut value = register.get();
+        if stable_owner_key_enabled {
+            value |= STABLE_OWNER_KEY_ENABLE;
+        }
+        if let Some(disabled) = vendor_debug_images_disabled {
+            if disabled {
+                value |= VENDOR_DEBUG_IMAGES_DISABLE;
+            } else {
+                value &= !VENDOR_DEBUG_IMAGES_DISABLE;
+            }
+        }
+        register.set(value);
+    }
+
+    #[cfg(hw_capability = "owner-pk-hash-registers")]
+    pub(crate) fn write_and_lock_owner_pk_hash_csrs(&self, digest: &[u32; 12]) -> McuResult<()> {
+        let matches = || {
+            self.registers
+                .cptra_owner_pk_hash
+                .iter()
+                .zip(digest)
+                .all(|(register, expected)| register.get() == *expected)
+        };
+        let lock = &self.registers.cptra_owner_pk_hash_lock;
+        if lock.is_set(CptraOwnerPkHashLock::Lock) {
+            return if matches() {
+                Ok(())
+            } else {
+                Err(McuError::ROM_DOT_INSTALL_OWNER_PK_HASH_FAILED)
+            };
+        }
+        for (register, word) in self.registers.cptra_owner_pk_hash.iter().zip(digest) {
+            register.set(*word);
+        }
+        if !matches() {
+            return Err(McuError::ROM_DOT_INSTALL_OWNER_PK_HASH_FAILED);
+        }
+        lock.write(CptraOwnerPkHashLock::Lock::SET);
+        if !lock.is_set(CptraOwnerPkHashLock::Lock) || !matches() {
+            return Err(McuError::ROM_DOT_INSTALL_OWNER_PK_HASH_FAILED);
+        }
+        Ok(())
     }
 
     pub fn ready_for_runtime(&self) -> bool {
@@ -188,6 +481,24 @@ impl Soc {
 
     pub fn cptra_fw_fatal_error(&self) -> bool {
         self.registers.cptra_fw_error_fatal.get() != 0
+    }
+
+    #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+    pub(crate) fn cptra_hw_fatal_error(&self) -> bool {
+        self.registers.cptra_hw_error_fatal.get() != 0
+    }
+
+    #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+    pub(crate) fn log_usb_recovery_errors(&self) {
+        caliptra_mcu_romtime::println!(
+            "[mcu-rom-usb] Core FW_FATAL={} FW_NON_FATAL={} HW_FATAL={} BOOT_STATUS={} FLOW_STATUS={} MCU_CYCLE={}",
+            HexWord(self.registers.cptra_fw_error_fatal.get()),
+            HexWord(self.registers.cptra_fw_error_non_fatal.get()),
+            HexWord(self.registers.cptra_hw_error_fatal.get()),
+            HexWord(self.registers.cptra_boot_status.get()),
+            HexWord(self.flow_status()),
+            caliptra_mcu_romtime::mcycle()
+        );
     }
 
     pub fn check_hw_errors(&self) {
@@ -280,9 +591,11 @@ impl Soc {
             OTP_STATUS_REG_OFFSET,
             OTP_DIRECT_ACCESS_CMD_REG_OFFSET
         );
-        self.registers.ss_strap_generic[0]
-            .set((OTP_DAI_IDLE_BIT_OFFSET << 16) | OTP_STATUS_REG_OFFSET);
-        self.registers.ss_strap_generic[1].set(OTP_DIRECT_ACCESS_CMD_REG_OFFSET);
+        self.configure_otp_fuse_controller();
+        self.configure_fw_features(
+            cfg!(feature = "stable-owner-key"),
+            params.vendor_debug_images_disabled,
+        );
 
         // Select the vendor public key slot to use.
         let default_policy = DefaultVendorKeyPolicy::new(
@@ -296,9 +609,6 @@ impl Soc {
             .unwrap_or_else(|_| fatal_error(McuError::ROM_PK_HASH_SELECTION_FAILED));
         let pk_hash_idx_expected = cfi_launder(pk_hash_idx);
         caliptra_mcu_romtime::println!("[mcu-fuse-write] Selected vendor PK slot {}", pk_hash_idx);
-
-        #[cfg(feature = "stable-owner-key")]
-        crate::stable_owner_key::enable_owner_key_strap(self.registers);
 
         // PQC Key Type.
         cfi_assert_eq(pk_hash_idx, pk_hash_idx_expected);
@@ -317,11 +627,13 @@ impl Soc {
             pqc_caliptra_val
         );
 
-        // FMC Key Manifest SVN.
-        let svn = otp
-            .read_u32_at(fuses::OTP_CPTRA_CORE_FMC_KEY_MANIFEST_SVN.byte_offset)
-            .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
-        self.registers.fuse_fmc_key_manifest_svn.set(svn);
+        #[cfg(hw_rev = "2.1")]
+        {
+            let svn = otp
+                .read_u32_at(fuses::OTP_CPTRA_CORE_FMC_KEY_MANIFEST_SVN.byte_offset)
+                .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            self.registers.fuse_fmc_key_manifest_svn.set(svn);
+        }
 
         // Vendor PK Hash.
 
@@ -352,7 +664,22 @@ impl Soc {
             self.registers.fuse_runtime_svn[i].set(word);
         }
 
-        // SoC Manifest SVN.
+        // SoC and owner manifest SVN floors.
+        #[cfg(hw_capability = "numeric-svn-floors")]
+        {
+            let bitmap = otp
+                .read_cptra_core_soc_manifest_svn()
+                .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            let owner_svn = otp
+                .read_owner_soc_manifest_min_svn()
+                .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            let words = soc_manifest_svn_fuse_words(bitmap, owner_svn);
+            for (reg, word) in self.registers.fuse_soc_manifest_svn.iter().zip(words) {
+                reg.set(word);
+            }
+        }
+
+        #[cfg(not(hw_capability = "numeric-svn-floors"))]
         for i in 0..self.registers.fuse_soc_manifest_svn.len() {
             let word = otp
                 .read_u32_at(fuses::OTP_CPTRA_CORE_SOC_MANIFEST_SVN.byte_offset + i * 4)
@@ -366,12 +693,16 @@ impl Soc {
             .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
         self.registers.fuse_soc_manifest_max_svn.set(word);
 
-        let owner_svn = otp
-            .read_owner_soc_manifest_min_svn()
-            .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
-        let strap = owner_manifest_svn_strap(self.registers.ss_strap_generic[3].get(), owner_svn)
-            .unwrap_or_else(|_| fatal_error(McuError::ROM_FUSE_VALUE_TOO_LARGE));
-        self.registers.ss_strap_generic[3].set(strap);
+        #[cfg(not(hw_capability = "numeric-svn-floors"))]
+        {
+            let owner_svn = otp
+                .read_owner_soc_manifest_min_svn()
+                .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            let strap =
+                owner_manifest_svn_strap(self.registers.ss_strap_generic[3].get(), owner_svn)
+                    .unwrap_or_else(|_| fatal_error(McuError::ROM_FUSE_VALUE_TOO_LARGE));
+            self.registers.ss_strap_generic[3].set(strap);
+        }
 
         // Manuf Debug Unlock Token.
         for i in 0..self.registers.fuse_manuf_dbg_unlock_token.len() {
@@ -404,8 +735,7 @@ impl Soc {
             .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
         self.registers.fuse_mldsa_revocation.set(word);
 
-        // Owner PK hash is sent via mailbox after the DOT flow; see
-        // device_ownership_transfer::install_owner_pk_hash().
+        // Owner PK hash is provisioned after DOT using the selected backend.
 
         // Stable owner key builds forward HEK for derivation here.
         // OCP LOCK keeps its HEK selection and handoff metadata in the OCP path below.
@@ -656,7 +986,13 @@ impl Soc {
                 "[mcu-fuse-write] Locking vendor PK hash slots from index {}",
                 selected_index
             );
-            otp.volatile_lock(selected_index as u32);
+            if let Err(err) = otp.volatile_lock(selected_index) {
+                caliptra_mcu_romtime::println!(
+                    "[mcu-rom] Vendor PK lock error: {}",
+                    HexWord(err.into())
+                );
+                fatal_error(err);
+            }
         }
     }
 
@@ -705,10 +1041,19 @@ impl Soc {
     /// Waits for Caliptra to indicate MCU firmware is ready through the `NotifCptraMcuResetReqSts`
     /// interrupt.
     pub fn wait_for_firmware_ready(&self, mci: &caliptra_mcu_romtime::Mci) {
+        self.wait_for_firmware_ready_with(mci, || {});
+    }
+
+    pub(crate) fn wait_for_firmware_ready_with(
+        &self,
+        mci: &caliptra_mcu_romtime::Mci,
+        mut service: impl FnMut(),
+    ) {
         let notif0 = &mci.registers.intr_block_rf_notif0_internal_intr_r;
         // TODO(zhalvorsen): use interrupt instead of fw_exec_ctrl register when the emulator supports it
         // Wait for a reset request from Caliptra
         while !self.fw_ready() {
+            service();
             if self.cptra_fw_fatal_error() {
                 caliptra_mcu_romtime::println!("[mcu-rom] Caliptra reported a fatal error");
                 fatal_error(McuError::ROM_SOC_CALIPTRA_FATAL_ERROR_BEFORE_FW_READY);
@@ -716,32 +1061,112 @@ impl Soc {
             self.check_hw_errors();
         }
         // Clear the reset request interrupt
-        notif0.modify(mci::bits::Notif0IntrT::NotifCptraMcuResetReqSts::SET);
+        notif0.write(mci::bits::Notif0IntrT::NotifCptraMcuResetReqSts::SET);
     }
 
-    /// Configure the Caliptra iTRNG parameters.
+    /// Configure the Caliptra iTRNG before `CPTRA_FUSE_WR_DONE`.
     pub fn configure_itrng(&self, args: CptraItrngArgs) {
-        let bypass_mode = u32::from(args.bypass_mode) << 31;
-        let window_size = u32::from(args.window_size);
-        self.registers.ss_strap_generic[2].set(bypass_mode | window_size);
+        #[cfg(not(hw_capability = "dedicated-itrng-config"))]
+        self.registers.ss_strap_generic[2]
+            .set((u32::from(args.bypass_mode) << 31) | u32::from(args.window_size));
         self.registers
             .cptra_i_trng_entropy_config_0
             .set(args.config0);
         self.registers
             .cptra_i_trng_entropy_config_1
             .set(args.config1);
+        #[cfg(hw_capability = "dedicated-itrng-config")]
+        {
+            use soc::bits::{CptraHwConfig, EntropyConfig0, EntropyConfig1};
+
+            self.registers
+                .cptra_i_trng_entropy_config_2
+                .write(itrng_config2(
+                    args.window_size,
+                    args.es0_single_bit_lane,
+                    args.bypass_mode,
+                ));
+
+            if let Some(es1) = args.es1.filter(|_| {
+                self.registers
+                    .cptra_hw_config
+                    .is_set(CptraHwConfig::DualItrngEn)
+            }) {
+                self.registers.cptra_i_trng1_entropy_config_0.write(
+                    EntropyConfig0::LowThreshold.val(u32::from(es1.low_threshold))
+                        + EntropyConfig0::HighThreshold.val(u32::from(es1.high_threshold)),
+                );
+                self.registers.cptra_i_trng1_entropy_config_1.write(
+                    EntropyConfig1::RepetitionCount.val(u32::from(es1.repetition_count))
+                        + EntropyConfig1::AlertThreshold.val(u32::from(es1.alert_threshold)),
+                );
+                self.registers
+                    .cptra_i_trng1_entropy_config_2
+                    .write(itrng_config2(es1.window_size, es1.single_bit_lane, false));
+            }
+        }
+    }
+}
+
+#[cfg(hw_capability = "dedicated-itrng-config")]
+fn itrng_config2(
+    window_size: u16,
+    single_bit_lane: Option<CptraItrngLane>,
+    bypass_mode: bool,
+) -> tock_registers::fields::FieldValue<u32, soc::bits::EntropyConfig2::Register> {
+    use soc::bits::EntropyConfig2;
+
+    let config = EntropyConfig2::FipsWindowSize.val(u32::from(window_size))
+        + EntropyConfig2::BypassMode.val(u32::from(bypass_mode));
+    match single_bit_lane {
+        Some(lane) => {
+            config + EntropyConfig2::SingleBitMode::SET + EntropyConfig2::RngBitSel.val(lane as u32)
+        }
+        None => config,
     }
 }
 
 /// Caliptra iTRNG configuration parameters.
 ///
-/// See the [spec](https://chipsalliance.github.io/caliptra-web/docs/2.1/firmware/rom_spec.html#entropy-source-configuration-registers)
-/// for more details.
+/// `config0` and `config1` come from the reference ES0 OTP fields.
 pub struct CptraItrngArgs {
     pub bypass_mode: bool,
     pub window_size: u16,
     pub config0: u32,
     pub config1: u32,
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    pub es0_single_bit_lane: Option<CptraItrngLane>,
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    pub es1: Option<CptraItrngEs1Config>,
+}
+
+/// A physical noise-source lane to select in 2.2 single-bit mode.
+#[cfg(hw_capability = "dedicated-itrng-config")]
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub enum CptraItrngLane {
+    Lane0 = 0,
+    Lane1 = 1,
+    Lane2 = 2,
+    Lane3 = 3,
+}
+
+/// Platform-qualified ES1 health-test settings for dual iTRNG.
+///
+/// Zero window or threshold values select Core ROM defaults where applicable.
+/// The adaptive-proportion low threshold must be zero in multi-channel mode.
+/// The window is in symbols (one bit in single-bit mode). Bypass is not
+/// supported with dual iTRNG.
+#[cfg(hw_capability = "dedicated-itrng-config")]
+#[derive(Clone, Copy, Debug)]
+pub struct CptraItrngEs1Config {
+    pub low_threshold: u16,
+    pub high_threshold: u16,
+    pub repetition_count: u16,
+    pub alert_threshold: u16,
+    pub window_size: u16,
+    /// `None` selects multi-channel mode.
+    pub single_bit_lane: Option<CptraItrngLane>,
 }
 
 /// Number of users supported by the MCU MBOX ACL mechanism.
@@ -923,11 +1348,108 @@ pub enum DotRecoveryPolicy {
     None,
 }
 
+/// Recovery register and signal routing presented to Caliptra Core.
+#[cfg(hw_capability = "recovery-interface-select")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecoveryInterface {
+    #[default]
+    I3c,
+    Usb,
+}
+
+#[cfg(hw_capability = "recovery-interface-select")]
+impl RecoveryInterface {
+    pub(crate) fn configure(
+        self,
+        capabilities: &(impl Readable<T = u32, R = mci::bits::HwCapabilities::Register>
+              + Writeable<T = u32, R = mci::bits::HwCapabilities::Register>),
+    ) -> McuResult<()> {
+        use mci::bits::HwCapabilities::StreamingBootSelect;
+
+        let selection = match self {
+            Self::I3c => StreamingBootSelect::I3c,
+            Self::Usb => StreamingBootSelect::Usb,
+        };
+        capabilities.modify(selection);
+        if !capabilities.matches_all(selection) {
+            return Err(McuError::ROM_SOC_RECOVERY_INTERFACE_VERIFY_FAILED);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, hw_capability = "recovery-interface-select"))]
+mod recovery_interface_tests {
+    use super::*;
+    use tock_registers::registers::InMemoryRegister;
+
+    struct LockedCapabilities(u32);
+
+    impl Readable for LockedCapabilities {
+        type T = u32;
+        type R = mci::bits::HwCapabilities::Register;
+
+        fn get(&self) -> u32 {
+            self.0
+        }
+    }
+
+    impl Writeable for LockedCapabilities {
+        type T = u32;
+        type R = mci::bits::HwCapabilities::Register;
+
+        fn set(&self, _value: u32) {}
+    }
+
+    #[test]
+    fn default_parameters_select_i3c_instead_of_the_usb_reset_default() {
+        let capabilities = InMemoryRegister::new(0);
+        RomParameters::default()
+            .recovery_interface
+            .configure(&capabilities)
+            .unwrap();
+        assert_eq!(capabilities.get(), 1);
+    }
+
+    #[test]
+    fn explicit_usb_and_default_i3c_preserve_other_capability_bits() {
+        for initial in [0, u32::MAX, 0xa5a5_5a5a] {
+            for (interface, expected) in [(RecoveryInterface::I3c, 1), (RecoveryInterface::Usb, 0)]
+            {
+                let capabilities = InMemoryRegister::new(initial);
+                interface.configure(&capabilities).unwrap();
+                assert_eq!(capabilities.get() & 3, expected);
+                assert_eq!(capabilities.get() & !3, initial & !3);
+            }
+        }
+    }
+
+    #[test]
+    fn locked_wrong_selection_is_an_error() {
+        for (interface, current) in [(RecoveryInterface::I3c, 0), (RecoveryInterface::Usb, 1)] {
+            assert_eq!(
+                interface.configure(&LockedCapabilities(current)),
+                Err(McuError::ROM_SOC_RECOVERY_INTERFACE_VERIFY_FAILED)
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct RomParameters<'a> {
+    /// Select Caliptra Core's recovery register backend before boot-go on cold
+    /// and warm boot.
+    /// Defaults to I3C, including flash and AXI-bypass boot. USB platforms must
+    /// opt in explicitly; this selects routing, not USB controller initialization.
+    #[cfg(hw_capability = "recovery-interface-select")]
+    pub recovery_interface: RecoveryInterface,
     pub lifecycle_transition: Option<(LifecycleControllerState, LifecycleToken)>,
     pub burn_lifecycle_tokens: Option<LifecycleHashedTokens>,
     pub image_provider_manager: Option<crate::recovery::ImageProviderManager<'a>>,
+    /// Platform-supplied Device 0 MMIO, USB identity and power configuration.
+    /// Required exactly when selecting hardware-assisted USB recovery.
+    #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+    pub usb: Option<caliptra_mcu_usb_common::UsbParams>,
     pub mcu_image_header_size: usize,
     pub mcu_image_verifier: Option<&'a dyn ImageVerifier>,
     /// The stable key type to use for DOT operations (IDevID or LDevID; IDevID is the default if not specified).
@@ -975,11 +1497,12 @@ pub struct RomParameters<'a> {
     /// `FW_ERROR_FATAL`. A subsequent cold boot with RESET_CTRL=0x10 forces the
     /// fused owner PK hash, while RESET_CTRL=0x11 continues the regular DOT
     /// verification flow.
+    /// Currently I3C-only; selecting USB recovery with this enabled is rejected.
     pub dot_recovery_reset_flow: bool,
     pub otp_enable_integrity_check: bool,
     pub otp_enable_consistency_check: bool,
     pub otp_check_timeout_override: Option<u32>,
-    /// Request recovery boot (AXI recovery bypass).
+    /// Request legacy provider-based recovery boot (I3C AXI recovery bypass).
     pub request_recovery_boot: bool,
     /// Request network boot through the Network Coprocessor.
     pub request_network_boot: bool,
@@ -1020,9 +1543,15 @@ pub struct RomParameters<'a> {
     /// Required to use `Otp::compute_sw_digest` and `Otp::write_sw_digest_and_lock`.
     pub otp_digest_iv: Option<u64>,
     pub otp_digest_const: Option<u128>,
-    /// Caliptra entropy bypass mode. See [spec](https://chipsalliance.github.io/caliptra-web/docs/2.1/firmware/rom_spec.html#entropy-source-configuration-registers)
-    /// for more details.
+    /// Caliptra ES0 characterization bypass. Not valid on dual-iTRNG hardware.
     pub itrng_entropy_bypass_mode: bool,
+    /// Optional 2.2 ES0 lane selection. `None` uses multi-channel mode.
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    pub itrng_es0_single_bit_lane: Option<CptraItrngLane>,
+    /// Optional 2.2 platform profile, used only when dual iTRNG is enabled.
+    /// `None` preserves the ES1 registers; reset-zero values use Core defaults.
+    #[cfg(hw_capability = "dedicated-itrng-config")]
+    pub itrng_es1_config: Option<CptraItrngEs1Config>,
     /// Optional bitmask of I3C service modes the ROM may enter.
     /// When `None`, no I3C services are available. When set, the ROM will
     /// enter the I3C mailbox handler for the enabled services when the
@@ -1042,6 +1571,10 @@ pub struct RomParameters<'a> {
     /// ROM uses the reference fuse map count (number of entries in
     /// `PROD_DEBUG_UNLOCK_PK_ENTRIES`).
     pub prod_debug_unlock_auth_pk_hash_count: Option<u32>,
+    /// Optional platform policy for vendor-authorized debug images. `None`
+    /// preserves `SS_FW_FEATURE_CFG.VENDOR_DEBUG_IMAGES_DIS` on 2.2 or the
+    /// legacy strap bit on 2.1.
+    pub vendor_debug_images_disabled: Option<bool>,
     /// An optional entropy source used for the initialization of CFI counters before Caliptra
     /// mailbox is available. If `None` and CFI is enabled, initialization will error out.
     pub cfi_entropy_source: Option<&'a mut dyn CfiEntropySource>,
@@ -1156,6 +1689,88 @@ impl From<&RomParameters<'_>> for AxiUsers {
             trng_user: params.cptra_trng_axi_user,
             dma_user: params.cptra_dma_axi_user,
         }
+    }
+}
+
+#[cfg(all(test, hw_capability = "owner-pk-hash-registers"))]
+mod owner_pk_hash_tests {
+    extern crate std;
+
+    use super::*;
+    use core::mem::{align_of, size_of};
+    use std::boxed::Box;
+
+    fn soc() -> Soc {
+        assert_eq!(align_of::<soc::regs::Soc>(), align_of::<u32>());
+        let words = Box::leak(Box::new([0u32; size_of::<soc::regs::Soc>() / 4]));
+        // The aligned, zero-initialized backing storage outlives the registers.
+        Soc::new(unsafe { StaticRef::new(words.as_ptr().cast()) })
+    }
+
+    fn digest(soc: &Soc) -> [u32; 12] {
+        core::array::from_fn(|i| soc.registers.cptra_owner_pk_hash[i].get())
+    }
+
+    #[test]
+    fn writes_and_locks_all_twelve_words() {
+        let soc = soc();
+        let expected = core::array::from_fn(|i| 0x1234_5678 + i as u32);
+        soc.write_and_lock_owner_pk_hash_csrs(&expected).unwrap();
+        assert_eq!(digest(&soc), expected);
+        assert!(soc
+            .registers
+            .cptra_owner_pk_hash_lock
+            .is_set(CptraOwnerPkHashLock::Lock));
+    }
+
+    #[test]
+    fn unpinned_owner_clears_and_locks_the_digest() {
+        let soc = soc();
+        for register in &soc.registers.cptra_owner_pk_hash {
+            register.set(u32::MAX);
+        }
+        soc.write_and_lock_owner_pk_hash_csrs(&[0; 12]).unwrap();
+        assert_eq!(digest(&soc), [0; 12]);
+        assert!(soc
+            .registers
+            .cptra_owner_pk_hash_lock
+            .is_set(CptraOwnerPkHashLock::Lock));
+    }
+
+    #[test]
+    fn accepts_an_already_locked_matching_owner() {
+        let soc = soc();
+        let expected = [0x1234_5678; 12];
+        soc.write_and_lock_owner_pk_hash_csrs(&expected).unwrap();
+        soc.write_and_lock_owner_pk_hash_csrs(&expected).unwrap();
+        assert_eq!(digest(&soc), expected);
+    }
+
+    #[test]
+    fn rejects_a_locked_mismatch_at_every_word_without_writing() {
+        for index in 0..12 {
+            let soc = soc();
+            let original = [0x1234_5678; 12];
+            soc.write_and_lock_owner_pk_hash_csrs(&original).unwrap();
+            let mut changed = original;
+            changed[index] ^= 1;
+            assert_eq!(
+                soc.write_and_lock_owner_pk_hash_csrs(&changed),
+                Err(McuError::ROM_DOT_INSTALL_OWNER_PK_HASH_FAILED)
+            );
+            assert_eq!(digest(&soc), original);
+        }
+    }
+
+    #[test]
+    fn debug_intent_cannot_clear_a_previously_locked_owner() {
+        let soc = soc();
+        soc.write_and_lock_owner_pk_hash_csrs(&[1; 12]).unwrap();
+        assert_eq!(
+            soc.write_and_lock_owner_pk_hash_csrs(&[0; 12]),
+            Err(McuError::ROM_DOT_INSTALL_OWNER_PK_HASH_FAILED)
+        );
+        assert_eq!(digest(&soc), [1; 12]);
     }
 }
 

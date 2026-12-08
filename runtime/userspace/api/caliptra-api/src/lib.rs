@@ -48,7 +48,6 @@ mod hmac;
 pub mod image_loader;
 #[cfg(feature = "mailbox-io")]
 mod import;
-pub mod mailbox;
 #[cfg(feature = "mailbox-io")]
 mod ml_kem;
 #[cfg(feature = "mailbox-io")]
@@ -106,7 +105,7 @@ pub use debug_unlock::{
     PRODUCTION_AUTH_DEBUG_UNLOCK_TOKEN_CMD, PRODUCTION_AUTH_DEBUG_UNLOCK_TOKEN_RSP_LEN,
 };
 #[cfg(feature = "mailbox-io")]
-pub use dma::{mcu_sram_to_axi_dma, AxiDmaTarget};
+pub use dma::AxiDmaTarget;
 #[cfg(feature = "mailbox-io")]
 pub use dpe::{
     dpe_certify_key, dpe_certify_key_cert_size, dpe_certify_key_cert_slice,

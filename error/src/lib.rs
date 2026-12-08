@@ -583,6 +583,11 @@ impl McuError {
             "MCU mailbox 0 AXI user verification failed after locking"
         ),
         (
+            ROM_SOC_RECOVERY_INTERFACE_VERIFY_FAILED,
+            0x5_001F,
+            "Caliptra recovery interface selection verification failed"
+        ),
+        (
             ROM_SOC_SS_CONFIG_DONE_VERIFY_FAILED,
             0x5_0010,
             "SS_CONFIG_DONE or SS_CONFIG_DONE_STICKY verification failed after setting"
@@ -870,6 +875,21 @@ impl McuError {
             "Caliptra runtime SVN fuse burn failed"
         ),
         (ROM_COLD_BOOT_DOT_ERROR, 0x1_0046, "DOT cold boot error"),
+        (
+            ROM_USB_RECOVERY_ERROR,
+            0x1_0048,
+            "USB recovery initialization or service failed"
+        ),
+        (
+            ROM_USB_RECOVERY_DMA_USER_ERROR,
+            0x1_0049,
+            "USB recovery DMA user does not match MCU SRAM configuration user"
+        ),
+        (
+            ROM_I3C_SERVICES_MBOX_LOCK_ERROR,
+            0x1_004A,
+            "I3C services failed to acquire MCU mailbox ownership"
+        ),
         (
             GENERIC_EXCEPTION,
             0xF_0000,

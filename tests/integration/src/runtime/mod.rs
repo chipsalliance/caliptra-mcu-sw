@@ -64,7 +64,8 @@ pub(crate) fn expected_mcu_mailbox_capabilities(core_capabilities: [u8; 16]) -> 
             | AuthorizedSubcommandCapabilities::DOT_LOCK
             | AuthorizedSubcommandCapabilities::DOT_DISABLE
             | AuthorizedSubcommandCapabilities::DOT_ROTATE
-            | AuthorizedSubcommandCapabilities::GET_DOT_BACKUP_BLOB)
+            | AuthorizedSubcommandCapabilities::GET_DOT_BACKUP_BLOB
+            | AuthorizedSubcommandCapabilities::AUTH_SET_CERT_CHAIN)
             .bits()
             .to_be_bytes(),
     );
@@ -76,6 +77,23 @@ pub(crate) fn expected_mcu_mailbox_capabilities(core_capabilities: [u8; 16]) -> 
         .populate_chksum()
         .expect("valid device capabilities response");
     response
+}
+
+// These isolated suites provision a new hash before testing its use/revocation.
+// Other suites must retain normal ROM vendor-hash locking.
+pub(crate) fn vendor_pk_hash_provisioning_test_wires(suite: Option<&str>) -> [u32; 2] {
+    let provisioning = matches!(
+        suite,
+        Some("provision-vendor-pk-hash" | "revoke-vendor-pub-key" | "revoke-vendor-pk-hash")
+    );
+    [
+        0,
+        if provisioning {
+            caliptra_mcu_rom_common::Soc::PK_HASH_SKIP_LOCK_STRAPPING_MASK
+        } else {
+            0
+        },
+    ]
 }
 
 pub(crate) fn start_command_authorized_runtime(
@@ -101,18 +119,25 @@ pub(crate) fn start_command_authorized_runtime(
     hw
 }
 
+/// Attempts to take the Core mailbox lock before `core_request` gives up.
+const CORE_LOCK_ATTEMPTS: usize = 10_000;
+/// Model steps between two attempts to take the Core mailbox lock.
+const CORE_LOCK_RETRY_STEPS: usize = 1_000;
+
+/// Sends a command to Caliptra Core and returns its response. Waits for the mailbox lock
+/// while the MCU firmware holds it.
 pub(crate) fn core_request(
     hw: &mut impl McuHwModel,
     command: caliptra_api::mailbox::CommandId,
     request: &[u8],
 ) -> Result<Vec<u8>> {
     let command = u32::from(command);
-    for _ in 0..10 {
+    for _ in 0..CORE_LOCK_ATTEMPTS {
         match hw.caliptra_mailbox_execute(command, request) {
             Ok(Some(response)) => return Ok(response),
             Ok(None) => bail!("Core command {command:#010x} did not return a response"),
             Err(caliptra_hw_model::ModelError::UnableToLockMailbox) => {
-                for _ in 0..1_000_000 {
+                for _ in 0..CORE_LOCK_RETRY_STEPS {
                     hw.step();
                 }
             }

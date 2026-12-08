@@ -14,7 +14,8 @@
 //! via [`From<McuErrorCode> for SpdmError`] — `?` does the lifting at
 //! every layer boundary, no `.map_err(...)` ever needed.
 
-use caliptra_mcu_spdm_errors::{as_spdm_wire, is_mctp_error, is_vdm_no_response};
+use caliptra_mcu_spdm_codec::errors::WIRE;
+use caliptra_mcu_spdm_errors::{is_mctp_error, is_pal_error, is_vdm_error};
 use mcu_error::{domain, McuErrorCode};
 
 /// SPDM permits up to 32 bytes of extended error data. Caliptra's generic
@@ -125,23 +126,18 @@ impl SpdmError {
 /// just use `?` and the conversion happens automatically.
 impl From<McuErrorCode> for SpdmError {
     fn from(e: McuErrorCode) -> Self {
-        if is_vdm_no_response(e) {
-            return Self::no_response();
+        if is_vdm_error(e) || is_pal_error(e) {
+            return Self::new(e.code() as u8);
         }
-        // Already a wire-encoded SPDM error: extract the byte.
-        if let Some(byte) = as_spdm_wire(e) {
-            return Self::new(byte);
-        }
-        // Transport framing failure → caller sent us something malformed.
-        if is_mctp_error(e) {
-            return Self::new(SPDM_INVALID_REQUEST.spec_byte);
+        if e == WIRE || is_mctp_error(e) {
+            return SPDM_INVALID_REQUEST;
         }
         // Map remaining domains to closest spec bucket.
         match e.domain() {
             // Allocator pool exhausted → ask the requester to retry.
             domain::MEMORY => SPDM_BUSY,
-            // Anything else (internal bugs, libtock errors, …) is a
-            // catch-all unspecified failure on the responder side.
+            // Anything else (codec buffer shortfall, internal bugs, libtock
+            // errors, …) is a catch-all unspecified failure on the responder side.
             _ => SPDM_UNSPECIFIED,
         }
     }
@@ -196,6 +192,9 @@ pub const SPDM_RESPONSE_NOT_READY: SpdmError = SpdmError::new(0x42);
 pub const SPDM_REQUEST_RESYNCH: SpdmError = SpdmError::new(0x43);
 /// `OperationFailed` — requested operation failed in the responder.
 pub const SPDM_OPERATION_FAILED: SpdmError = SpdmError::new(0x44);
+/// `RequestSessionTerminated` — responder policy terminated the session
+/// when `TerminationPolicy == 1`.
+pub const SPDM_REQUEST_SESSION_TERMINATED: SpdmError = SpdmError::new(0x46);
 /// `LargeResponse` — response exceeds the single-frame size; requester
 /// must use chunked reads.
 pub const SPDM_LARGE_RESPONSE: SpdmError = SpdmError::new(0x0F);

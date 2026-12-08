@@ -1,5 +1,5 @@
 // Licensed under the Apache-2.0 license
-use caliptra_emu_bus::{Clock, ReadWriteRegister, Timer};
+use caliptra_emu_bus::{ActionHandle, Clock, ReadWriteRegister, Timer};
 use caliptra_emu_cpu::Irq;
 use caliptra_mcu_emulator_registers_generated::doe_mbox::{DoeMboxGenerated, DoeMboxPeripheral};
 use caliptra_mcu_registers_generated::doe_mbox::bits::{DoeMboxEvent, DoeMboxStatus};
@@ -11,6 +11,8 @@ pub struct DummyDoeMbox {
     event_irq: Irq,
     periph: DoeMboxPeriph,
     generated: DoeMboxGenerated,
+    /// The scheduled periodic poll.
+    next_poll: Option<ActionHandle>,
 }
 
 struct PollScheduler {
@@ -40,7 +42,7 @@ impl DummyDoeMbox {
         step_lock: Arc<Mutex<()>>,
     ) -> Self {
         let timer = Timer::new(clock);
-        timer.schedule_poll_in(Self::DOE_MBOX_TICKS);
+        let next_poll = Some(timer.schedule_poll_in(Self::DOE_MBOX_TICKS));
         let poll_scheduler = PollScheduler {
             timer: timer.clone(),
             step_lock,
@@ -52,6 +54,7 @@ impl DummyDoeMbox {
             event_irq,
             periph,
             generated: DoeMboxGenerated::default(),
+            next_poll,
         }
     }
 }
@@ -64,7 +67,11 @@ impl DoeMboxPeripheral for DummyDoeMbox {
     fn poll(&mut self) {
         let irq_status = self.periph.inner.lock().unwrap().check_interrupts();
         self.event_irq.set_level(irq_status);
-        self.timer.schedule_poll_in(Self::DOE_MBOX_TICKS);
+        // Schedule the periodic poll only once the previous one has fired;
+        // other peripherals' poll requests also end up here.
+        if self.timer.fired(&mut self.next_poll) {
+            self.next_poll = Some(self.timer.schedule_poll_in(Self::DOE_MBOX_TICKS));
+        }
     }
 
     fn read_doe_mbox_dlen(&mut self) -> caliptra_emu_types::RvData {
@@ -500,7 +507,15 @@ mod tests {
             None,
             None,
             None,
+            #[cfg(hw_rev = "latest")]
+            None,
+            #[cfg(hw_rev = "latest")]
+            None,
             Some(doe_mbox),
+            #[cfg(hw_rev = "latest")]
+            None,
+            #[cfg(hw_rev = "latest")]
+            None,
             None,
             None,
             None,

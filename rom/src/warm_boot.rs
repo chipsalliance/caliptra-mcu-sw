@@ -19,6 +19,7 @@ use crate::{
     RomEnv, RomParameters, MCU_MEMORY_MAP,
 };
 use caliptra_api_types::{DeviceLifecycle, SecurityState};
+use caliptra_cfi_lib::{cfi_assert, cfi_assert_bool, cfi_launder};
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_romtime::{McuBootMilestones, McuRomBootStatus};
 use core::ops::Deref;
@@ -60,6 +61,36 @@ impl BootFlow for WarmBoot {
         }
         mci.set_flow_checkpoint(McuRomBootStatus::I3cInitialized.into());
 
+        #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+        if let Err(err) = crate::recovery::usb::validate(&params, mci) {
+            caliptra_mcu_romtime::println!(
+                "[mcu-rom] Invalid USB recovery configuration: {}",
+                caliptra_mcu_romtime::HexWord(err.into())
+            );
+            crate::fatal_error(err);
+        }
+
+        #[cfg(hw_capability = "recovery-interface-select")]
+        if let Err(err) = params
+            .recovery_interface
+            .configure(&mci.registers.mci_reg_hw_capabilities)
+        {
+            caliptra_mcu_romtime::println!(
+                "[mcu-rom] Recovery interface selection failed: {}",
+                caliptra_mcu_romtime::HexWord(err.into())
+            );
+            crate::fatal_error(err);
+        }
+        #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+        if let Some(usb) = params.usb.as_ref() {
+            crate::recovery::usb::finish(usb.registers, false);
+        }
+
+        #[cfg(hw_capability = "recovery-interface-select")]
+        caliptra_mcu_romtime::println!(
+            "[mcu-rom] Caliptra recovery interface: {:?}",
+            params.recovery_interface
+        );
         caliptra_mcu_romtime::println!("[mcu-rom] Setting Caliptra boot go");
         crate::call_hook(params.hooks, |h| h.pre_caliptra_boot());
         mci.caliptra_boot_go();
@@ -136,13 +167,24 @@ impl BootFlow for WarmBoot {
         mci.set_flow_checkpoint(McuRomBootStatus::SsConfigDoneSet.into());
 
         // Verify that SS_CONFIG_DONE_STICKY and SS_CONFIG_DONE are actually set
-        if !mci.is_ss_config_done_sticky() || !mci.is_ss_config_done() {
+        if cfi_launder(!mci.is_ss_config_done_sticky()) {
+            caliptra_mcu_romtime::println!("[mcu-rom] SS_CONFIG_DONE verification failed");
             fatal_error(McuError::ROM_SOC_SS_CONFIG_DONE_VERIFY_FAILED);
         }
+        if cfi_launder(!mci.is_ss_config_done()) {
+            caliptra_mcu_romtime::println!("[mcu-rom] SS_CONFIG_DONE verification failed");
+            fatal_error(McuError::ROM_SOC_SS_CONFIG_DONE_VERIFY_FAILED);
+        }
+        cfi_assert!(mci.is_ss_config_done_sticky());
+        cfi_assert!(mci.is_ss_config_done());
 
         // Verify MCU mailbox AXI users haven't been tampered with after locking
         caliptra_mcu_romtime::println!("[mcu-rom] Verifying MCU mailbox AXI users");
-        if let Err(err) = verify_mcu_mbox_axi_users(mci, &mcu_mbox_config) {
+        let result = verify_mcu_mbox_axi_users(mci, &mcu_mbox_config);
+        if cfi_launder(result.is_ok()) {
+            cfi_assert!(result.is_ok());
+        } else if let Err(err) = result {
+            caliptra_mcu_romtime::println!("[mcu-rom] MCU mailbox AXI user verification failed");
             fatal_error(err);
         }
         mci.set_flow_checkpoint(McuRomBootStatus::McuMboxAxiUsersVerified.into());

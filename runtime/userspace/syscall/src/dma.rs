@@ -8,7 +8,7 @@
 use crate::DefaultSyscalls;
 use caliptra_mcu_libtock_platform::{share, AllowRo, DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
-use core::marker::PhantomData;
+use core::{marker::PhantomData, ops::Range};
 /// DMA interface.
 pub struct DMA<S: Syscalls = DefaultSyscalls> {
     syscall: PhantomData<S>,
@@ -24,6 +24,9 @@ pub trait DMAMapping: Send + Sync {
     fn mcu_sram_to_mcu_axi(&self, addr: u32) -> Result<AXIAddr, ErrorCode>;
     /// Convert a Caliptra AXI address to the MCU DMA accessible address.
     fn cptra_axi_to_mcu_axi(&self, addr: AXIAddr) -> Result<AXIAddr, ErrorCode>;
+    /// Validate an entire SoC image range in Caliptra's AXI address space.
+    /// The range must be writable through the MCU mapping and readable by Caliptra.
+    fn validate_image_load_range(&self, range: Range<AXIAddr>) -> Result<(), ErrorCode>;
 }
 
 /// Configuration parameters for a DMA transfer.
@@ -223,5 +226,20 @@ mod tests {
         let buf = [0u32; 8];
         let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const u8, 7) };
         assert_eq!(dma.mcu_sram_to_cptra_axi(slice), Err(ErrorCode::Invalid));
+    }
+
+    #[test]
+    fn test_mcu_sram_to_cptra_axi_rejects_reserved_storage_region() {
+        let kernel = fake::Kernel::new();
+        let driver = Rc::new(fake::FakeDMADriver::new());
+        kernel.add_driver(&driver);
+
+        let dma = DMA::<crate::DefaultSyscalls>::new();
+        // Reserved storage starts at the last 4 KiB of SRAM (0x400F_F000 in 1 MiB layout,
+        // 0xA8C7_F000 in 512 KiB FPGA layout).
+        for storage_addr in [0x400F_F000usize, 0xA8C7_F000usize] {
+            let slice = unsafe { core::slice::from_raw_parts(storage_addr as *const u8, 32) };
+            assert_eq!(dma.mcu_sram_to_cptra_axi(slice), Err(ErrorCode::Size));
+        }
     }
 }

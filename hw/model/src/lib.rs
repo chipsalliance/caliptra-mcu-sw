@@ -36,6 +36,7 @@ pub use vmem::read_otp_vmem_data;
 use zerocopy::FromBytes;
 
 // Re-export flash image builder for creating flash images from firmware bytes
+#[cfg(feature = "builder")]
 pub use caliptra_mcu_builder::flash_image::build_flash_image_bytes;
 
 mod bus_logger;
@@ -44,6 +45,10 @@ pub mod debug_unlock;
 #[cfg(feature = "fpga_realtime")]
 pub mod flash_ctrl;
 mod fpga_regs;
+#[cfg(all(feature = "fpga_realtime", hw_rev = "latest"))]
+pub mod fpga_ulpi_usb;
+#[cfg(all(feature = "fpga_realtime", feature = "usb"))]
+pub mod fpga_usb;
 #[cfg(feature = "fpga_realtime")]
 pub mod jtag;
 #[cfg(feature = "fpga_realtime")]
@@ -227,6 +232,14 @@ pub struct InitParams<'a> {
     pub i3c_port: Option<u16>,
     /// Observe MCU emulator termination instead of exiting the test process.
     pub capture_mcu_exit: bool,
+    /// Send Caliptra's UART output to this model's `Output` (alongside the
+    /// MCU's) instead of printing it to stdout. Caliptra's test pass/fail
+    /// bytes then set the `Output` exit status rather than exiting the
+    /// process.
+    pub caliptra_uart_to_output: bool,
+    /// Log OTP DAI read / write / digest commands; drain the log with
+    /// `McuHwModel::take_otp_dai_log`.
+    pub log_otp_dai: bool,
 
     /// Initial contents of DOT flash.
     pub dot_flash_initial_contents: Option<Vec<u8>>,
@@ -243,9 +256,17 @@ pub struct InitParams<'a> {
     /// Use the MCU recovery interface for network-provided firmware.
     pub network_boot: bool,
 
+    /// Route emulated Caliptra recovery register/DMA events through Device 0.
+    /// Does not initialize USB or supply images; incompatible with I3C boot.
+    #[cfg(hw_rev = "latest")]
+    pub usb_recovery: bool,
+
     /// When true, the emulator pre-sets the `FC_FIPS_ZEROZATION_STS` register
     /// so that MCU ROM detects FIPS zeroization on cold boot.
     pub fips_zeroization: bool,
+
+    /// Initial MCU generic input straps. Leave boot-control bits to the model.
+    pub initial_mcu_generic_input_wires: [u32; 2],
 
     /// Override the default AXI user that the model uses to access the Caliptra SoC interface.
     pub caliptra_soc_axi_user: Option<u32>,
@@ -337,13 +358,18 @@ impl Default for InitParams<'_> {
             vendor_pqc_type: None,
             i3c_port: None,
             capture_mcu_exit: false,
+            caliptra_uart_to_output: false,
+            log_otp_dai: false,
             dot_flash_initial_contents: None,
             primary_flash_initial_contents: None,
             check_booted_to_runtime: true,
             rom_callback: None,
             flash_boot: false,
             network_boot: false,
+            #[cfg(hw_rev = "latest")]
+            usb_recovery: false,
             fips_zeroization: false,
+            initial_mcu_generic_input_wires: [0; 2],
             caliptra_soc_axi_user: None,
             force_fuse_owner_pk_hash: false,
             active_i3c1: false,
@@ -409,6 +435,27 @@ pub trait McuHwModel {
 
     fn save_otp_memory(&self, path: &Path) -> Result<()>;
     fn read_otp_memory(&self) -> Vec<u8>;
+
+    /// A snapshot of Caliptra's key vault (keys, PCRs and their control
+    /// registers), for models that can provide one. The emulated model does.
+    fn key_vault_snapshot(&self) -> Option<caliptra_emu_periph::KeyVaultSnapshot> {
+        None
+    }
+
+    /// The OTP DAI commands logged since the last call, when
+    /// `InitParams::log_otp_dai` is set. Empty otherwise, and by default.
+    fn take_otp_dai_log(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Latch Core hardware-fatal status bits for ROM response tests, without
+    /// corrupting memory. Models without fault-injection support return an error.
+    fn inject_caliptra_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        bail!(
+            "Caliptra hardware-fatal injection {mask:#x} is unsupported by {}",
+            self.type_name()
+        );
+    }
 
     fn read_dot_flash(&self) -> Vec<u8>;
     fn write_dot_flash(&mut self, data: &[u8]) -> Result<()>;
@@ -639,19 +686,16 @@ pub trait McuHwModel {
 
     /// Send a command to the mailbox but don't wait for the response
     fn start_mailbox_execute(&mut self, cmd: u32, buf: &[u8]) -> Result<()> {
-        // Read to acquire the lock (true when lock is successfully acquired)
-        let mut acquired = false;
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(5) {
-            if self.mcu_manager().mbox0().mbox_lock().read().lock() {
-                acquired = true;
-                break;
-            }
+        // A read of the lock register returns 0 when the read takes the lock and 1 when the lock
+        // is held. The MCU holds the lock from a reset until its firmware releases the mailbox,
+        // and the lock stays held while the hardware clears the SRAM after a release.
+        let mut timeout_cycles = 40000000; // The limit of finish_mailbox_execute
+        while self.mcu_manager().mbox0().mbox_lock().read().lock() {
             self.step();
-        }
-
-        if !acquired {
-            bail!("Mailbox lock is not set");
+            timeout_cycles -= 1;
+            if timeout_cycles == 0 {
+                bail!("Timed out waiting for the MCU mailbox lock");
+            }
         }
 
         println!(
@@ -795,11 +839,16 @@ pub trait McuHwModel {
     }
 
     fn set_i3c_recovery_device_reset_ctrl(&mut self, reset_ctrl: u32) {
-        self.mcu_manager()
-            .i3c()
-            .sec_fw_recovery_if()
-            .device_reset()
-            .write(|w| w.reset_ctrl(reset_ctrl));
+        // Inject a BMC result through the hardware-update aperture: a direct
+        // software write to DEVICE_RESET.RESET_CTRL only clears bits.
+        let mut manager = self.mcu_manager();
+        let i3c = manager.i3c();
+        let mgmt = i3c.so_cmgmt_if();
+        let bypass = mgmt.rec_intf_cfg().read().rec_intf_bypass();
+        mgmt.rec_intf_cfg().modify(|w| w.rec_intf_bypass(true));
+        mgmt.rec_intf_reg_w1_c_access()
+            .modify(|w| w.device_reset_ctrl(reset_ctrl));
+        mgmt.rec_intf_cfg().modify(|w| w.rec_intf_bypass(bypass));
     }
 
     fn network_manager(&mut self) -> impl NetworkManager;

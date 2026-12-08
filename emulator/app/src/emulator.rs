@@ -148,6 +148,17 @@ pub struct EmulatorArgs {
     #[arg(long, default_value_t = false)]
     pub flash_based_boot: bool,
 
+    /// Route Caliptra recovery register/DMA events through LPCIP Device 0.
+    /// Firmware must initialize USB; no host images are injected automatically.
+    #[cfg(hw_rev = "latest")]
+    #[arg(long, conflicts_with_all = ["flash_based_boot", "network_rom"])]
+    pub usb_recovery: bool,
+
+    /// Export Device 0 through the loopback USB/IP bridge; Linux owns enumeration.
+    #[cfg(hw_rev = "latest")]
+    #[arg(long, requires = "usb_recovery", conflicts_with = "gdb_port")]
+    pub usbip_listen: Option<std::net::SocketAddr>,
+
     /// The ROM path for the Caliptra CPU.
     #[arg(long)]
     pub caliptra_rom: PathBuf,
@@ -195,8 +206,8 @@ pub struct EmulatorArgs {
     #[arg(long, default_value_t = cfg!(feature = "ocp-lock"))]
     pub ocp_lock: bool,
 
-    /// HW revision in semver format (e.g., "2.0.0")
-    #[arg(long, value_parser = semver::Version::parse, default_value = "2.0.0")]
+    /// Runtime HW contract; must match the compiled register snapshot (currently 2.1.0).
+    #[arg(long, value_parser = semver::Version::parse, default_value = "2.1.0")]
     pub hw_revision: semver::Version,
 
     /// Override ROM offset
@@ -315,6 +326,79 @@ pub struct EmulatorArgs {
     pub active_i3c1: bool,
 }
 
+#[cfg(all(test, hw_rev = "latest"))]
+mod usb_recovery_args_tests {
+    use super::*;
+    use clap::{error::ErrorKind, CommandFactory};
+
+    const ARGS: [&str; 11] = [
+        "emulator",
+        "--rom",
+        "mcu.bin",
+        "--firmware",
+        "mcu-fw.bin",
+        "--caliptra-rom",
+        "core.bin",
+        "--caliptra-firmware",
+        "core-fw.bin",
+        "--soc-manifest",
+        "soc.bin",
+    ];
+
+    #[test]
+    fn usb_recovery_is_explicit_and_does_not_change_boot_defaults() {
+        EmulatorArgs::command().debug_assert();
+        assert!(!EmulatorArgs::try_parse_from(ARGS).unwrap().usb_recovery);
+        assert!(EmulatorArgs::try_parse_from(ARGS)
+            .unwrap()
+            .usbip_listen
+            .is_none());
+        assert!(
+            EmulatorArgs::try_parse_from(ARGS.into_iter().chain(["--usb-recovery"]))
+                .unwrap()
+                .usb_recovery
+        );
+    }
+
+    #[test]
+    fn usb_recovery_rejects_competing_i3c_transports() {
+        for extra in [
+            vec!["--flash-based-boot"],
+            vec!["--network-rom", "network.bin"],
+        ] {
+            let error = EmulatorArgs::try_parse_from(
+                ARGS.into_iter().chain(["--usb-recovery"]).chain(extra),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn usbip_export_requires_hardware_recovery_and_free_run() {
+        let error =
+            EmulatorArgs::try_parse_from(ARGS.into_iter().chain(["--usbip-listen", "127.0.0.1:0"]))
+                .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        let error = EmulatorArgs::try_parse_from(ARGS.into_iter().chain([
+            "--usb-recovery",
+            "--usbip-listen",
+            "127.0.0.1:0",
+            "--gdb-port",
+            "3333",
+        ]))
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        let args = EmulatorArgs::try_parse_from(ARGS.into_iter().chain([
+            "--usb-recovery",
+            "--usbip-listen",
+            "127.0.0.1:0",
+        ]))
+        .unwrap();
+        assert_eq!(args.usbip_listen, Some("127.0.0.1:0".parse().unwrap()));
+    }
+}
+
 pub struct Emulator {
     pub mcu_cpu: Cpu<AutoRootBus>,
     pub caliptra_cpu: Cpu<CaliptraMainRootBus>,
@@ -343,6 +427,14 @@ pub struct Emulator {
     pub step_lock: Arc<Mutex<()>>,
     #[allow(dead_code)]
     pub usb_host_controller: caliptra_mcu_emulator_periph::UsbHostController,
+    #[cfg(hw_rev = "latest")]
+    pub lpcip_usb_host_controller: caliptra_mcu_emulator_periph::LpcipUsbHostController,
+    #[cfg(hw_rev = "latest")]
+    pub lpcip_usb_hub_host_controller: caliptra_mcu_emulator_periph::LpcipUsbHubHostController,
+    #[cfg(hw_rev = "latest")]
+    pub usbip_server: Option<caliptra_mcu_emulator_periph::UsbIpServer>,
+    #[cfg(hw_rev = "latest")]
+    pub usbip_error: Option<io::Error>,
     /// Caliptra CPU is held until MCU ROM writes CPTRA_BOOT_GO
     pub cptra_boot_go: Rc<Cell<bool>>,
     mci_regs: Rc<RefCell<caliptra_emu_periph::mci::MciRegs>>,
@@ -365,6 +457,13 @@ impl Emulator {
         external_read_callback: Option<ExternalReadCallback>,
         external_write_callback: Option<ExternalWriteCallback>,
     ) -> std::io::Result<Self> {
+        let revision = caliptra_mcu_hw_revision::HardwareRevision::parse(
+            caliptra_mcu_emulator_registers_generated::HARDWARE_REVISION,
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        revision
+            .validate_emulator_version(&cli.hw_revision.to_string())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         // Install per-instance state on the calling thread BEFORE any worker
         // thread is spawned below (start_i3c_socket, doe_mbox_fsm.start, etc.
         // all spawn via spawn_with_emulator_state and inherit state from this
@@ -459,9 +558,13 @@ impl Emulator {
             None
         };
 
-        let use_mcu_recovery_interface = is_flash_based_boot;
+        #[cfg(hw_rev = "latest")]
+        let usb_recovery = cli.usb_recovery;
+        #[cfg(not(hw_rev = "latest"))]
+        let usb_recovery = false;
+        let use_mcu_recovery_interface = is_flash_based_boot || usb_recovery;
 
-        let (mut caliptra_cpu, soc_to_caliptra, _, ext_mci) = start_caliptra(&StartCaliptraArgs {
+        let (mut caliptra_cpu, soc_to_caliptra, _, ext_mci) = start_caliptra(StartCaliptraArgs {
             rom: BytesOrPath::Path(cli.caliptra_rom),
             device_lifecycle: device_lifecycle_str,
             req_idevid_csr,
@@ -471,6 +574,7 @@ impl Emulator {
             debug_intent: true, // Emulator app defaults to debug intent enabled
             prod_dbg_unlock_keypairs: vec![],
             cptra_obf_key: DEFAULT_CPTRA_OBF_KEY,
+            tb_services_cb: None,
         })
         .expect("Failed to start Caliptra CPU");
 
@@ -964,11 +1068,31 @@ impl Emulator {
         let usb_irq = pic.register_irq(McuRootBus::USB_IRQ);
         let usb_periph = caliptra_mcu_emulator_periph::UsbDevPeriph::new_with_irq(usb_irq);
         let usb_host_controller = usb_periph.host_controller();
+        #[cfg(hw_rev = "latest")]
+        let usb_combo = caliptra_mcu_emulator_periph::UsbCombo::new_with_irq(
+            &clock,
+            pic.register_irq(McuRootBus::USB_IRQ),
+            usb_host_controller.clone(),
+        );
+        #[cfg(hw_rev = "latest")]
+        let lpcip_usb_host_controller = usb_combo.host_controller();
+        #[cfg(hw_rev = "latest")]
+        let usb_dev0_memory = usb_combo.device0_memory();
+        #[cfg(hw_rev = "latest")]
+        let usb_dev1 = usb_combo.device1();
+        #[cfg(hw_rev = "latest")]
+        let usb_dev1_memory = usb_combo.device1_memory();
+        #[cfg(hw_rev = "latest")]
+        let lpcip_usb_hub_host_controller = usb_combo.hub_host_controller();
 
         let mut auto_root_bus = AutoRootBus::new(
             delegates,
             Some(auto_root_bus_offsets),
             Some(Box::new(usb_periph)),
+            #[cfg(hw_rev = "latest")]
+            Some(Box::new(usb_combo)),
+            #[cfg(hw_rev = "latest")]
+            Some(Box::new(usb_dev1)),
             Some(Box::new(i3c)),
             Some(Box::new(caliptra_mcu_emulator_periph::StubI3c1::new())),
             Some(Box::new(primary_flash_controller)),
@@ -976,6 +1100,10 @@ impl Emulator {
             None,
             Some(Box::new(mci)),
             Some(Box::new(doe_mbox)),
+            #[cfg(hw_rev = "latest")]
+            Some(Box::new(usb_dev0_memory)),
+            #[cfg(hw_rev = "latest")]
+            Some(Box::new(usb_dev1_memory)),
             None,
             Some(Box::new(otp)),
             Some(Box::new(lc)),
@@ -1085,7 +1213,26 @@ impl Emulator {
         };
 
         let mut bmc;
-        if is_flash_based_boot {
+        if usb_recovery {
+            bmc = None;
+            #[cfg(hw_rev = "latest")]
+            {
+                let (caliptra_event_sender, caliptra_event_receiver) =
+                    caliptra_cpu.register_events();
+                let (mcu_event_sender, mcu_event_receiver) = cpu.register_events();
+                cpu.bus
+                    .usb_combo_periph
+                    .as_mut()
+                    .unwrap()
+                    .periph
+                    .register_event_channels(
+                        caliptra_event_sender,
+                        caliptra_event_receiver,
+                        mcu_event_sender,
+                        mcu_event_receiver,
+                    );
+            }
+        } else if is_flash_based_boot {
             println!("Emulator is using MCU recovery interface");
             bmc = None;
             let (caliptra_event_sender, caliptra_event_receiver) = caliptra_cpu.register_events();
@@ -1236,7 +1383,8 @@ impl Emulator {
 
         // Create the emulator instance with the same per-instance state
         // we installed on this thread at the top of from_args_with_callbacks.
-        Ok(Self::new(
+        #[allow(unused_mut)]
+        let mut emulator = Self::new(
             cpu,
             caliptra_cpu,
             network_cpu,
@@ -1253,10 +1401,24 @@ impl Emulator {
             i3c_controller_join_handle,
             step_lock,
             usb_host_controller,
+            #[cfg(hw_rev = "latest")]
+            lpcip_usb_host_controller,
+            #[cfg(hw_rev = "latest")]
+            lpcip_usb_hub_host_controller,
             cptra_boot_go,
             mci_regs,
             state,
-        ))
+        );
+        #[cfg(hw_rev = "latest")]
+        if let Some(address) = cli.usbip_listen {
+            let server = caliptra_mcu_emulator_periph::UsbIpServer::bind(
+                address,
+                emulator.lpcip_usb_host_controller.clone(),
+            )?;
+            println!("USB/IP Device 0 listening at {}", server.local_addr()?);
+            emulator.usbip_server = Some(server);
+        }
+        Ok(emulator)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1277,6 +1439,10 @@ impl Emulator {
         i3c_controller_join_handle: Option<JoinHandle<()>>,
         step_lock: Arc<Mutex<()>>,
         usb_host_controller: caliptra_mcu_emulator_periph::UsbHostController,
+        #[cfg(hw_rev = "latest")]
+        lpcip_usb_host_controller: caliptra_mcu_emulator_periph::LpcipUsbHostController,
+        #[cfg(hw_rev = "latest")]
+        lpcip_usb_hub_host_controller: caliptra_mcu_emulator_periph::LpcipUsbHubHostController,
         cptra_boot_go: Rc<Cell<bool>>,
         mci_regs: Rc<RefCell<caliptra_emu_periph::mci::MciRegs>>,
         state: Arc<EmulatorState>,
@@ -1315,6 +1481,14 @@ impl Emulator {
             i3c_controller_join_handle,
             step_lock,
             usb_host_controller,
+            #[cfg(hw_rev = "latest")]
+            lpcip_usb_host_controller,
+            #[cfg(hw_rev = "latest")]
+            lpcip_usb_hub_host_controller,
+            #[cfg(hw_rev = "latest")]
+            usbip_server: None,
+            #[cfg(hw_rev = "latest")]
+            usbip_error: None,
             cptra_boot_go,
             mci_regs,
             state,
@@ -1323,6 +1497,10 @@ impl Emulator {
 
     pub fn get_i3c_addr(&self) -> Option<u8> {
         self.i3c_address
+    }
+
+    pub fn mcu_boot_milestones(&self) -> McuBootMilestones {
+        McuBootMilestones::from((self.mci_regs.borrow().flow_status >> 16) as u16)
     }
 
     pub fn start_i3c_controller(&mut self) {
@@ -1343,9 +1521,16 @@ impl Emulator {
         let now = self.mcu_cpu.clock.now();
         self.state.ticks.store(now, Ordering::Relaxed);
         if now.is_multiple_of(1000) {
+            #[cfg(hw_rev = "latest")]
+            if let Some(server) = &mut self.usbip_server {
+                if let Err(error) = server.poll() {
+                    eprintln!("USB/IP bridge failed: {error}");
+                    self.usbip_error = Some(error);
+                    return StepAction::Fatal;
+                }
+            }
             self.state.tick_cond.notify_all();
-            let milestones =
-                McuBootMilestones::from((self.mci_regs.borrow().flow_status >> 16) as u16);
+            let milestones = self.mcu_boot_milestones();
             self.state.set_spdm_responder_ready(
                 SpdmResponderTransport::Mctp,
                 milestones.contains(McuBootMilestones::FIRMWARE_SPDM_MCTP_READY),
@@ -1394,6 +1579,9 @@ impl Emulator {
         }
 
         if self.cptra_boot_go.get() {
+            #[cfg(hw_rev = "latest")]
+            caliptra_mcu_emulator_caliptra::complete_stash_measurements(&mut self.caliptra_cpu);
+
             let caliptra_action = if self.trace_file.is_some() {
                 let caliptra_trace_fn: &mut dyn FnMut(u32, caliptra_emu_cpu::RvInstr) =
                     &mut |pc, instr| match instr {

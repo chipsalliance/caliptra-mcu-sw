@@ -15,6 +15,20 @@ use caliptra_mcu_cert_store::{
 };
 use caliptra_mcu_spdm_traits::{SigningInput, SpdmPalAsymAlgo, SpdmPalCertStore, SpdmPalHashAlgo};
 use mcu_error::codes::{INTERNAL_BUG, INVARIANT};
+#[cfg(feature = "set-certificate")]
+use mcu_error::{domain, McuErrorCode};
+
+#[cfg(feature = "set-certificate")]
+const SUBDOMAIN_PAL: u8 = 0x02;
+#[cfg(feature = "set-certificate")]
+const PAL_CERT_INVALID: McuErrorCode = McuErrorCode::new(domain::SPDM, SUBDOMAIN_PAL, 0x0001);
+#[cfg(feature = "set-certificate")]
+const PAL_CERT_BUSY: McuErrorCode = McuErrorCode::new(domain::SPDM, SUBDOMAIN_PAL, 0x0003);
+#[cfg(feature = "set-certificate")]
+const PAL_CERT_UNAUTHORIZED: McuErrorCode = McuErrorCode::new(domain::SPDM, SUBDOMAIN_PAL, 0x000B);
+#[cfg(feature = "set-certificate")]
+const PAL_CERT_OPERATION_FAILED: McuErrorCode =
+    McuErrorCode::new(domain::SPDM, SUBDOMAIN_PAL, 0x0044);
 
 #[inline]
 const fn role_spdm_slot(role: EndorsementRole) -> u8 {
@@ -46,11 +60,13 @@ const fn cert_algo(algo: SpdmPalAsymAlgo) -> CertificateAlgorithm {
 #[cfg(feature = "set-certificate")]
 fn map_set_cert_error(err: mcu_error::McuErrorCode) -> mcu_error::McuErrorCode {
     if err == cert_errors::STORAGE_BUSY {
-        caliptra_mcu_spdm_codec::errors::SPDM_BUSY
+        PAL_CERT_BUSY
     } else if err == cert_errors::STORAGE_ERROR {
-        caliptra_mcu_spdm_codec::errors::SPDM_OPERATION_FAILED
+        PAL_CERT_OPERATION_FAILED
+    } else if err == cert_errors::UNAUTHORIZED {
+        PAL_CERT_UNAUTHORIZED
     } else if err.domain() == mcu_error::domain::CERT_STORE {
-        caliptra_mcu_spdm_codec::errors::SPDM_INVALID_REQUEST
+        PAL_CERT_INVALID
     } else {
         err
     }
@@ -105,7 +121,7 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalCertStore for McuSpdm
         _erase: bool,
     ) -> bool {
         slot_role(slot)
-            .map(|role| self.cert_store.cert_slot(role).is_writable())
+            .map(|role| self.cert_store.cert_slot(role).is_write_authorized())
             .unwrap_or(false)
     }
 
@@ -205,6 +221,7 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalCertStore for McuSpdm
         let role = slot_role(slot).ok_or(INVARIANT)?;
         self.cert_store
             .write_endorsement_chain(
+                self.allocator,
                 role,
                 cert_algo(algo),
                 key_pair_id,
@@ -397,21 +414,22 @@ mod tests {
     #[cfg(feature = "set-certificate")]
     #[test]
     fn map_set_cert_error_translates_storage_and_cert_store_errors() {
-        assert_eq!(
-            map_set_cert_error(cert_errors::STORAGE_BUSY),
-            caliptra_mcu_spdm_codec::errors::SPDM_BUSY
-        );
+        assert_eq!(map_set_cert_error(cert_errors::STORAGE_BUSY), PAL_CERT_BUSY);
         assert_eq!(
             map_set_cert_error(cert_errors::STORAGE_ERROR),
-            caliptra_mcu_spdm_codec::errors::SPDM_OPERATION_FAILED
+            PAL_CERT_OPERATION_FAILED
+        );
+        assert_eq!(
+            map_set_cert_error(cert_errors::UNAUTHORIZED),
+            PAL_CERT_UNAUTHORIZED
         );
         assert_eq!(
             map_set_cert_error(cert_errors::INVALID_ENDORSEMENT),
-            caliptra_mcu_spdm_codec::errors::SPDM_INVALID_REQUEST
+            PAL_CERT_INVALID
         );
         assert_eq!(
             map_set_cert_error(cert_errors::KEY_MISMATCH),
-            caliptra_mcu_spdm_codec::errors::SPDM_INVALID_REQUEST
+            PAL_CERT_INVALID
         );
     }
 }

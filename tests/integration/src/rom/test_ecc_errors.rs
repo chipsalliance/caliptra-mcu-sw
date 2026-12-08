@@ -2,9 +2,10 @@
 
 //! This file contains integration tests for the MCU ROM to verify it correctly
 //! detects and handles ICCM and DCCM ECC uncorrectable errors reported by Caliptra
-//! via the `cptra_hw_error_fatal` register.
+//! via the `cptra_hw_error_fatal` register. The hardware-model injection hook
+//! latches status independently of software writes; it does not corrupt memory.
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use caliptra_api::SocManager;
 use caliptra_image_types::FwVerificationPqcKeyType;
 use caliptra_mcu_builder::flash_image::build_flash_image_bytes;
@@ -75,22 +76,47 @@ fn test_rom_hw_error(inject_val: u32, expected_error: u32, expected_message: &st
     })?;
 
     // Step until Caliptra fuses are written, just before waiting for mailbox ready
+    let deadline = hw.cycle_count() + 100_000_000;
     hw.step_until(|hw| {
         hw.mci_boot_milestones()
             .contains(McuBootMilestones::CPTRA_FUSES_WRITTEN)
+            || hw.mci_fw_fatal_error().is_some()
+            || hw.cycle_count() >= deadline
     });
+    ensure!(
+        hw.mci_boot_milestones()
+            .contains(McuBootMilestones::CPTRA_FUSES_WRITTEN)
+            && hw.mci_fw_fatal_error().is_none(),
+        "Failed or timed out waiting for Core fuses before ECC injection: \
+         boot milestones={:#x}, fatal error={:?}",
+        u16::from(hw.mci_boot_milestones()),
+        hw.mci_fw_fatal_error(),
+    );
 
     // Inject the hardware error.
     println!("Injecting hardware error value: 0x{:x}", inject_val);
-    hw.caliptra_soc_manager()
-        .soc_ifc()
-        .cptra_hw_error_fatal()
-        .write(|_| inject_val.into());
+    hw.inject_caliptra_hw_fatal_error(inject_val)?;
+    let hw_error = u32::from(
+        hw.caliptra_soc_manager()
+            .soc_ifc()
+            .cptra_hw_error_fatal()
+            .read(),
+    );
+    ensure!(
+        hw_error & inject_val == inject_val,
+        "ECC injection did not latch: expected bits={inject_val:#x}, hardware error={hw_error:#x}",
+    );
 
     // Step until fatal error is reported in MCI
-    hw.step_until(|hw| hw.mci_fw_fatal_error().is_some());
-    let fatal_error = hw.mci_fw_fatal_error().unwrap();
-    assert_eq!(fatal_error, expected_error);
+    let deadline = hw.cycle_count() + 100_000_000;
+    hw.step_until(|hw| hw.mci_fw_fatal_error().is_some() || hw.cycle_count() >= deadline);
+    let fatal_error = hw.mci_fw_fatal_error();
+    ensure!(
+        fatal_error.is_some(),
+        "Timed out waiting for MCU ROM ECC error {expected_error:#x}: boot milestones={:#x}",
+        u16::from(hw.mci_boot_milestones()),
+    );
+    assert_eq!(fatal_error, Some(expected_error));
 
     // Verify UART output showing the hardware error was caught by the MCU ROM.
     let mut output = Vec::new();

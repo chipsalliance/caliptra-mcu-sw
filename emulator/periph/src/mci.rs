@@ -210,7 +210,10 @@ impl MciPeripheral for Mci {
         Self::cancel_poll(&mut self.timer, &mut self.op_wdt_timer2_expired_action);
 
         // Reset the mci_rst_b domain, retaining mci_pwrgood state (including errors).
+        #[cfg(hw_rev = "2.1")]
         self.generated.write_mci_reg_hw_capabilities(0);
+        #[cfg(hw_rev = "latest")]
+        self.generated.write_mci_reg_hw_capabilities(0.into());
         self.generated.write_mci_reg_fw_capabilities(0);
         self.generated.write_mci_reg_cap_lock(0.into());
         self.generated.write_mci_reg_ss_config_done(0.into());
@@ -281,6 +284,12 @@ impl MciPeripheral for Mci {
 
     fn read_mci_reg_generic_input_wires(&mut self, index: usize) -> caliptra_emu_types::RvData {
         self.ext_mci_regs.regs.borrow().generic_input_wires[index]
+    }
+
+    fn write_mci_reg_mcu_nmi_vector(&mut self, val: RvData) {
+        self.generated.write_mci_reg_mcu_nmi_vector(val);
+        self.timer
+            .schedule_action_in(0, TimerAction::SetNmiVec { addr: val });
     }
 
     // Bridge prod_debug_unlock_pk_hash_reg reads/writes to the Caliptra-side MCI
@@ -743,6 +752,8 @@ impl MciPeripheral for Mci {
             // Schedule the reset status assertion
             println!("MCI: MCU reset requested");
             self.reset_requested = true;
+            // poll() carries out the reset.
+            self.timer.schedule_poll_in(1);
         }
     }
 
@@ -1316,6 +1327,10 @@ impl MciPeripheral for Mci {
         };
         let cmd = (mask == 0xFFFF_FFFF) && self.fips_zeroization;
         self.fips_zeroization_cmd.set(cmd);
+        if cmd {
+            // The OTP controller zeroizes in its poll().
+            self.timer.schedule_poll_in(1);
+        }
     }
 
     fn read_mci_reg_hw_rev_id(
@@ -1609,6 +1624,10 @@ mod tests {
         mci.generated.write_mci_reg_ss_config_done(1.into());
         mci.generated.write_mci_reg_mbox0_axi_user_lock(1.into(), 0);
         mci.generated.write_mci_reg_mbox0_valid_axi_user(7, 0);
+        #[cfg(hw_rev = "2.1")]
+        mci.generated.write_mci_reg_hw_capabilities(u32::MAX);
+        #[cfg(hw_rev = "latest")]
+        mci.generated.write_mci_reg_hw_capabilities(u32::MAX.into());
         ext.regs.borrow_mut().fw_error_non_fatal = 0x1234;
         ext.regs.borrow_mut().flow_status = u32::MAX;
         mci.write_mci_reg_wdt_timer1_en(1.into());
@@ -1631,6 +1650,10 @@ mod tests {
             1
         );
         assert_eq!(mci.generated.read_mci_reg_ss_config_done().reg.get(), 0);
+        #[cfg(hw_rev = "2.1")]
+        assert_eq!(mci.generated.read_mci_reg_hw_capabilities(), 0);
+        #[cfg(hw_rev = "latest")]
+        assert_eq!(mci.generated.read_mci_reg_hw_capabilities().reg.get(), 0);
         assert_eq!(
             mci.generated.read_mci_reg_mbox0_axi_user_lock(0).reg.get(),
             0
@@ -1659,6 +1682,31 @@ mod tests {
             1 => actions.drain().next(),
             _ => panic!("More than one action scheduled; unexpected"),
         }
+    }
+
+    #[test]
+    fn test_nmi_vector_updates_cpu_target() {
+        let clock = Clock::new();
+        let ext_mci_regs = caliptra_emu_periph::mci::Mci::new(vec![]);
+        let pic = caliptra_emu_cpu::Pic::new();
+        let irq = pic.register_irq(1);
+        let mut mci = Mci::new(
+            &clock,
+            ext_mci_regs,
+            Rc::new(RefCell::new(irq)),
+            None,
+            None,
+            None,
+            [0, 0],
+            false,
+            Rc::new(Cell::new(true)),
+        );
+        mci.write_mci_reg_mcu_nmi_vector(0x8000_0000);
+        assert_eq!(mci.read_mci_reg_mcu_nmi_vector(), 0x8000_0000);
+        assert_eq!(
+            next_action(&clock),
+            Some(TimerAction::SetNmiVec { addr: 0x8000_0000 })
+        );
     }
 
     #[test]

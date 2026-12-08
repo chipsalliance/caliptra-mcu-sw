@@ -152,10 +152,16 @@ struct FeatureVariantTest {
 /// `--workspace` nextest run/archive passes no `--features`, so these tests
 /// would otherwise never be compiled in CI. Each entry runs as its own
 /// `cargo nextest run` pass.
-const FEATURE_VARIANT_TESTS: &[FeatureVariantTest] = &[FeatureVariantTest {
-    packages: &["caliptra-mcu-mbox-lib", "caliptra-mcu-spdm-vdm-handler"],
-    features: "caliptra-mcu-mbox-lib/attested-csr,caliptra-mcu-mbox-lib/unsafe-allow-mcu-signing-oracle,caliptra-mcu-spdm-vdm-handler/attested-csr",
-}];
+const FEATURE_VARIANT_TESTS: &[FeatureVariantTest] = &[
+    FeatureVariantTest {
+        packages: &["caliptra-mcu-mbox-lib", "caliptra-mcu-spdm-vdm-handler"],
+        features: "caliptra-mcu-mbox-lib/attested-csr,caliptra-mcu-mbox-lib/unsafe-allow-mcu-signing-oracle,caliptra-mcu-spdm-vdm-handler/attested-csr",
+    },
+    FeatureVariantTest {
+        packages: &["mcu-caliptra-api"],
+        features: "mcu-caliptra-api/ocp-lock",
+    },
+];
 
 pub(crate) fn feature_variant_tests() -> Result<()> {
     for FeatureVariantTest { packages, features } in FEATURE_VARIANT_TESTS {
@@ -196,7 +202,10 @@ pub(crate) fn test_xtask_runtime() -> Result<()> {
         }])?;
 
     crate::runtime::runtime_run(Commands::Runtime {
-        hw_revision: semver::Version::new(2, 0, 0),
+        hw_revision: caliptra_mcu_hw_revision::HardwareRevision::from_env()
+            .map_err(anyhow::Error::msg)?
+            .emulator_version()
+            .parse()?,
         trace: false,
         i3c_port: None,
         features: vec!["test-xtask-runtime".to_string()],

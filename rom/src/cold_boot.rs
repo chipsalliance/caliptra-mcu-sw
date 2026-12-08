@@ -179,7 +179,8 @@ fn mcu_rom_capabilities(
         if let Some(manager) = params.image_provider_manager.as_ref() {
             for entry in manager.entries.iter() {
                 capabilities |= match entry.boot_type {
-                    caliptra_mcu_romtime::handoff::FirmwareBootType::Unknown => {
+                    caliptra_mcu_romtime::handoff::FirmwareBootType::Unknown
+                    | caliptra_mcu_romtime::handoff::FirmwareBootType::HwOcpUsb => {
                         McuRomCapabilities::empty()
                     }
                     caliptra_mcu_romtime::handoff::FirmwareBootType::Flash => {
@@ -191,9 +192,16 @@ fn mcu_rom_capabilities(
                     caliptra_mcu_romtime::handoff::FirmwareBootType::Network => {
                         McuRomCapabilities::NETWORK_BOOT
                     }
+                    caliptra_mcu_romtime::handoff::FirmwareBootType::UsbStreaming => {
+                        McuRomCapabilities::AXI_STREAMING_USB_BOOT
+                    }
                 };
             }
         }
+    }
+    #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+    if params.recovery_interface == crate::RecoveryInterface::Usb {
+        capabilities |= McuRomCapabilities::HW_OCP_USB_BOOT;
     }
     if cfg!(feature = "ocp-lock") {
         capabilities |= McuRomCapabilities::OCP_LOCK;
@@ -401,6 +409,46 @@ mod capability_tests {
             assert!(capabilities.contains(McuRomCapabilities::FLASH_BOOT));
             assert!(capabilities.contains(McuRomCapabilities::NETWORK_BOOT));
         }
+    }
+
+    #[test]
+    fn usb_provider_capability_is_distinct_from_hardware_usb_boot() {
+        let mut provider = TestImageProvider;
+        let mut entries = [ImageProviderEntry {
+            provider: &mut provider,
+            policy: ErrorPolicy::Continue,
+            boot_type: FirmwareBootType::UsbStreaming,
+        }];
+        let params = RomParameters {
+            image_provider_manager: Some(ImageProviderManager::new(&mut entries)),
+            ..Default::default()
+        };
+        let capabilities = mcu_rom_capabilities(&params);
+
+        assert!(capabilities.contains(McuRomCapabilities::STREAMING_BOOT_I3C));
+        assert_eq!(
+            capabilities.contains(McuRomCapabilities::AXI_STREAMING_USB_BOOT),
+            cfg!(feature = "hw-2-1")
+        );
+        assert!(!capabilities.contains(McuRomCapabilities::HW_OCP_USB_BOOT));
+    }
+
+    #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+    #[test]
+    fn hardware_usb_capability_does_not_require_an_image_provider() {
+        let mut params = RomParameters {
+            recovery_interface: crate::RecoveryInterface::Usb,
+            ..Default::default()
+        };
+        assert!(params.image_provider_manager.is_none());
+        let capabilities = mcu_rom_capabilities(&params);
+        assert!(capabilities.contains(McuRomCapabilities::HW_OCP_USB_BOOT));
+        assert!(!capabilities.contains(McuRomCapabilities::AXI_STREAMING_USB_BOOT));
+
+        params.recovery_interface = crate::RecoveryInterface::I3c;
+        assert!(!mcu_rom_capabilities(&params).intersects(
+            McuRomCapabilities::HW_OCP_USB_BOOT | McuRomCapabilities::AXI_STREAMING_USB_BOOT
+        ));
     }
 }
 
@@ -1088,7 +1136,9 @@ impl crate::device_ownership_transfer::DotLockedRecoveryHandler for I3cDotLocked
 /// Enter I3C services mode if enabled in `RomParameters`.
 ///
 /// Runs the I3C mailbox handler loop, processing commands until completion
-/// or timeout. Sets boot status checkpoints on entry and exit.
+/// or timeout. Fails fatally before accessing mailbox SRAM if ownership cannot
+/// be acquired. Releases ownership after the handler returns, including on error.
+/// Sets boot status checkpoints on entry and successful exit.
 #[inline(never)]
 fn enter_i3c_services(
     mci: &caliptra_mcu_romtime::Mci,
@@ -1145,7 +1195,8 @@ fn enter_i3c_services(
         }
     }
     if !lock_acquired {
-        caliptra_mcu_romtime::println!("[mcu-rom-i3c-svc] Warning: could not acquire mailbox lock");
+        caliptra_mcu_romtime::println!("[mcu-rom-i3c-svc] Could not acquire mailbox lock");
+        fatal_error(McuError::ROM_I3C_SERVICES_MBOX_LOCK_ERROR);
     }
 
     let reassembly_buf = unsafe {
@@ -1166,11 +1217,101 @@ fn enter_i3c_services(
         }
     }
 
-    // Release mailbox lock if we acquired it
-    if lock_acquired {
+    // Drop zeroizes the SRAM buffer, so it must run while we still own the mailbox.
+    drop(handler);
+    // Release ownership and start SRAM zeroization on both success and error.
+    mci.registers
+        .mcu_mbox0_csr_mbox_execute
+        .write(MboxExecute::Execute::CLEAR);
+}
+
+#[cfg(test)]
+mod i3c_services_tests {
+    extern crate std;
+
+    use super::*;
+    use caliptra_mcu_registers_generated::{i3c, mci};
+    use caliptra_mcu_romtime::{Mci, StaticRef};
+    use std::boxed::Box;
+
+    #[test]
+    fn mailbox_ownership_failure_is_fatal_but_handler_timeout_is_not() {
+        let layout = std::alloc::Layout::new::<mci::regs::Mci>();
+        // Allocate directly on the heap: the register block includes megabytes of SRAM.
+        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+        if memory.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let lock = unsafe {
+            memory
+                .add(core::mem::offset_of!(
+                    mci::regs::Mci,
+                    mcu_mbox0_csr_mbox_lock
+                ))
+                .cast::<u32>()
+        };
+        unsafe {
+            lock.write(1);
+        }
+        let mci = Mci::new(unsafe { StaticRef::new(memory.cast()) });
+        let i3c = Box::leak(Box::new(unsafe { core::mem::zeroed::<i3c::regs::I3c>() }));
+        let i3c = unsafe { StaticRef::new(i3c) };
+        let sram = mci.registers.mcu_mbox0_csr_mbox_sram.as_ptr().cast::<u32>() as *mut u32;
+        const SENTINEL: u32 = 0xa5a5_5a5a;
+        unsafe {
+            core::slice::from_raw_parts_mut(sram, crate::i3c_mailbox::MAX_REASSEMBLY_WORDS)
+                .fill(SENTINEL);
+        }
         mci.registers
             .mcu_mbox0_csr_mbox_execute
-            .write(MboxExecute::Execute::CLEAR);
+            .write(MboxExecute::Execute::SET);
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            enter_i3c_services(&mci, i3c, I3cServicesModes::DOT_RECOVERY, 0x20, None);
+        }))
+        .expect_err("Mailbox ownership failure must be fatal");
+        assert_eq!(
+            *panic.downcast::<std::string::String>().unwrap(),
+            std::format!(
+                "ROM fatal error: {:#010x}",
+                u32::from(McuError::ROM_I3C_SERVICES_MBOX_LOCK_ERROR)
+            )
+        );
+        assert_eq!(
+            mci.flow_checkpoint(),
+            u16::from(McuRomBootStatus::I3cServicesStarted)
+        );
+        assert!(!mci
+            .registers
+            .mcu_mbox0_csr_mbox_execute
+            .is_set(MboxExecute::Execute));
+        assert!(unsafe {
+            core::slice::from_raw_parts(sram, crate::i3c_mailbox::MAX_REASSEMBLY_WORDS)
+        }
+        .iter()
+        .all(|word| *word == SENTINEL));
+
+        // Model a subsequent successful acquisition with no incoming I3C commands.
+        unsafe {
+            lock.write(0);
+        }
+        mci.registers
+            .mcu_mbox0_csr_mbox_execute
+            .write(MboxExecute::Execute::SET);
+        enter_i3c_services(&mci, i3c, I3cServicesModes::DOT_RECOVERY, 0x20, None);
+        assert_eq!(
+            mci.flow_checkpoint(),
+            u16::from(McuRomBootStatus::I3cServicesReady)
+        );
+        assert!(!mci
+            .registers
+            .mcu_mbox0_csr_mbox_execute
+            .is_set(MboxExecute::Execute));
+        assert!(unsafe {
+            core::slice::from_raw_parts(sram, crate::i3c_mailbox::MAX_REASSEMBLY_WORDS)
+        }
+        .iter()
+        .all(|word| *word == 0));
     }
 }
 
@@ -1218,6 +1359,37 @@ impl BootFlow for ColdBoot {
             straps.active_i3c
         );
 
+        #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+        let direct_usb = {
+            crate::recovery::usb::validate(&params, mci).unwrap_or_else(|err| {
+                caliptra_mcu_romtime::println!(
+                    "[mcu-rom] Invalid USB recovery configuration: {}",
+                    HexWord(err.into())
+                );
+                fatal_error(err);
+            });
+            params.recovery_interface == crate::RecoveryInterface::Usb
+        };
+        #[cfg(not(all(hw_rev = "latest", feature = "usb-recovery")))]
+        let direct_usb = false;
+
+        #[cfg(hw_capability = "recovery-interface-select")]
+        if let Err(err) = params
+            .recovery_interface
+            .configure(&mci.registers.mci_reg_hw_capabilities)
+        {
+            caliptra_mcu_romtime::println!(
+                "[mcu-rom] Recovery interface selection failed: {}",
+                HexWord(err.into())
+            );
+            fatal_error(err);
+        }
+
+        #[cfg(hw_capability = "recovery-interface-select")]
+        caliptra_mcu_romtime::println!(
+            "[mcu-rom] Caliptra recovery interface: {:?}",
+            params.recovery_interface
+        );
         caliptra_mcu_romtime::println!("[mcu-rom] Setting Caliptra boot go");
 
         crate::call_hook(params.hooks, |h| h.pre_caliptra_boot());
@@ -1314,7 +1486,7 @@ impl BootFlow for ColdBoot {
             fatal_error(McuError::ROM_COLD_BOOT_RECOVERY_NOT_CONFIGURED_ERROR);
         }
 
-        if recovery_boot {
+        if recovery_boot || direct_usb {
             caliptra_mcu_romtime::println!(
                 "[mcu-rom] Configuring Caliptra watchdog timers for recovery boot: {} {}",
                 straps.cptra_wdt_cfg0,
@@ -1360,14 +1532,14 @@ impl BootFlow for ColdBoot {
             caliptra_mcu_romtime::println!("[mcu-rom] Initializing I3C1 (active)");
             i3c1.configure(crate::I3cConfig {
                 static_addr: straps.i3c1_static_addr,
-                recovery_enabled: true,
+                recovery_enabled: !direct_usb,
                 dcr: crate::i3c::MCTP_DCR,
                 timings: params.i3c1_timings.unwrap_or_default(),
             });
         } else {
             i3c.configure(crate::I3cConfig {
                 static_addr: straps.i3c_static_addr,
-                recovery_enabled: true,
+                recovery_enabled: !direct_usb,
                 dcr: crate::i3c::MCTP_DCR,
                 timings: params.i3c_timings.unwrap_or_default(),
             });
@@ -1404,6 +1576,10 @@ impl BootFlow for ColdBoot {
             window_size: window_size as u16,
             config0,
             config1,
+            #[cfg(hw_capability = "dedicated-itrng-config")]
+            es0_single_bit_lane: params.itrng_es0_single_bit_lane,
+            #[cfg(hw_capability = "dedicated-itrng-config")]
+            es1: params.itrng_es1_config,
         });
 
         caliptra_mcu_romtime::println!("[mcu-rom] Populating fuses");
@@ -1418,6 +1594,7 @@ impl BootFlow for ColdBoot {
                 ocp_lock_config: Some(&mut params.ocp_lock_config),
                 vendor_key_policy: params.vendor_key_policy,
                 prod_debug_unlock_auth_pk_hash_count: params.prod_debug_unlock_auth_pk_hash_count,
+                vendor_debug_images_disabled: params.vendor_debug_images_disabled,
                 ..Default::default()
             },
         );
@@ -1429,7 +1606,9 @@ impl BootFlow for ColdBoot {
         // Create handoff data
         caliptra_mcu_romtime::handoff::HandoffData::write(
             caliptra_mcu_romtime::handoff::HandoffArgs {
-                firmware_boot_type: if recovery_boot {
+                firmware_boot_type: if direct_usb {
+                    caliptra_mcu_romtime::handoff::FirmwareBootType::HwOcpUsb
+                } else if recovery_boot {
                     caliptra_mcu_romtime::handoff::FirmwareBootType::Unknown
                 } else {
                     caliptra_mcu_romtime::handoff::FirmwareBootType::Streaming
@@ -1653,10 +1832,8 @@ impl BootFlow for ColdBoot {
             owner_pk_hash = None;
         }
 
-        // Deliver the owner PK hash via mailbox; the cptra_owner_pk_hash register
-        // is locked once fuse write done is set. An all-zero hash means no owner
-        // is provisioned and must not be installed (it would make Caliptra reject
-        // every image).
+        // The mailbox command rejects an all-zero owner digest.
+        #[cfg(hw_capability = "owner-pk-hash-mailbox")]
         if let Some(ref owner) = owner_pk_hash {
             if owner.0.iter().any(|&word| word != 0) {
                 if let Err(err) =
@@ -1665,6 +1842,20 @@ impl BootFlow for ColdBoot {
                     caliptra_mcu_romtime::println!("[mcu-rom] owner err: {}", HexWord(err.into()));
                     fatal_error(err);
                 }
+            }
+        }
+
+        #[cfg(hw_capability = "owner-pk-hash-registers")]
+        {
+            // The register backend installs a locked zero digest for an
+            // unpinned owner or debug intent.
+            let digest = owner_pk_hash
+                .as_ref()
+                .map(|owner| owner.0)
+                .unwrap_or([0; 12]);
+            if let Err(err) = env.soc.write_and_lock_owner_pk_hash_csrs(&digest) {
+                caliptra_mcu_romtime::println!("[mcu-rom] owner err: {}", HexWord(err.into()));
+                fatal_error(err);
             }
         }
 
@@ -1719,6 +1910,18 @@ impl BootFlow for ColdBoot {
         let encrypted_boot = cfg!(feature = "core_test")
             && mci.registers.mci_reg_generic_input_wires[1].get() & ENCRYPTED_BOOT_WIRE_BIT != 0;
 
+        #[cfg(all(hw_rev = "latest", not(feature = "core_test")))]
+        {
+            use caliptra_api::SocManager;
+
+            // ROM measurements use the runtime mailbox, so finish the register-bank
+            // handshake before Core waits for it on the way to runtime readiness.
+            env.soc_manager
+                .soc_ifc()
+                .stash_end_stash()
+                .write(|w| w.end_stash(true));
+        }
+
         // Tell Caliptra to download firmware from the recovery interface.
         // Use RI_DOWNLOAD_ENCRYPTED_FIRMWARE when encrypted boot is requested.
         caliptra_mcu_romtime::println!("[mcu-rom] Sending RI_DOWNLOAD_FIRMWARE command");
@@ -1729,6 +1932,12 @@ impl BootFlow for ColdBoot {
             //caliptra_mcu_romtime::println!("[mcu-rom] Sending RI_DOWNLOAD_FIRMWARE command");
             CommandId::RI_DOWNLOAD_FIRMWARE.into()
         };
+
+        #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+        let mut usb_recovery = params.usb.take().map(|usb| {
+            crate::recovery::usb::UsbRecovery::initialize(usb)
+                .unwrap_or_else(|err| fatal_error(err))
+        });
 
         crate::call_hook(params.hooks, |h| h.pre_load_firmware());
         if let Err(err) = env.soc_manager.start_mailbox_req_bytes(ri_cmd, &[]) {
@@ -1752,6 +1961,26 @@ impl BootFlow for ColdBoot {
 
         {
             let mut resp_buf = [0u8; core::mem::size_of::<MailboxRespHeader>()];
+            #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+            if let Some(recovery) = usb_recovery.as_mut() {
+                use caliptra_api::SocManager;
+                // Host enumeration/transfer is governed by recovery watchdogs,
+                // not the mailbox API's short command-response polling bound.
+                while env
+                    .soc_manager
+                    .soc_mbox()
+                    .status()
+                    .read()
+                    .status()
+                    .cmd_busy()
+                {
+                    recovery.poll(mci, soc);
+                    soc.check_hw_errors();
+                    if soc.cptra_fw_fatal_error() {
+                        fatal_error(McuError::ROM_SOC_CALIPTRA_FATAL_ERROR_BEFORE_FW_READY);
+                    }
+                }
+            }
             if let Err(err) = env.soc_manager.finish_mailbox_resp_bytes(&mut resp_buf) {
                 match err {
                     CaliptraApiError::MailboxCmdFailed(code) => {
@@ -1763,6 +1992,10 @@ impl BootFlow for ColdBoot {
                     _ => {
                         caliptra_mcu_romtime::println!("[mcu-rom] Error finishing mailbox command");
                     }
+                }
+                #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+                if let Some(recovery) = usb_recovery.as_mut() {
+                    recovery.serve_failed_recovery(mci, soc);
                 }
                 fatal_error(McuError::ROM_COLD_BOOT_FINISH_RI_DOWNLOAD_ERROR);
             }
@@ -1806,7 +2039,7 @@ impl BootFlow for ColdBoot {
                 .modify(RecIntfCfg::RecIntfBypass::SET);
 
             let driver = NetworkMboxDriver::new();
-            let image_provider = crate::recovery::network::NetworkImageProvider::new(&driver);
+            let image_provider = crate::recovery::network::NetworkImageProvider::new(&driver, &[]);
             driver.set_client(&image_provider);
             image_provider
                 .ensure_initiated()
@@ -1830,6 +2063,10 @@ impl BootFlow for ColdBoot {
                 "[mcu-rom] Encrypted boot: waiting for Caliptra RT to be ready"
             );
             while !soc.ready_for_runtime() {
+                #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+                if let Some(recovery) = usb_recovery.as_mut() {
+                    recovery.poll(mci, soc);
+                }
                 soc.check_hw_errors();
             }
             mci.set_flow_checkpoint(McuRomBootStatus::CaliptraRuntimeReady.into());
@@ -1861,7 +2098,12 @@ impl BootFlow for ColdBoot {
         } else {
             // --- Normal (unencrypted) firmware boot flow ---
             caliptra_mcu_romtime::println!("[mcu-rom] Waiting for MCU firmware to be ready");
-            soc.wait_for_firmware_ready(mci);
+            soc.wait_for_firmware_ready_with(mci, || {
+                #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+                if let Some(recovery) = usb_recovery.as_mut() {
+                    recovery.poll(mci, soc);
+                }
+            });
             caliptra_mcu_romtime::println!("[mcu-rom] Firmware is ready");
             mci.set_flow_checkpoint(McuRomBootStatus::FirmwareReadyDetected.into());
 
@@ -1898,6 +2140,10 @@ impl BootFlow for ColdBoot {
                 "[mcu-rom] Waiting for Caliptra RT to be ready for runtime mailbox commands"
             );
             while !soc.ready_for_runtime() {
+                #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+                if let Some(recovery) = usb_recovery.as_mut() {
+                    recovery.poll(mci, soc);
+                }
                 soc.check_hw_errors();
             }
             mci.set_flow_checkpoint(McuRomBootStatus::CaliptraRuntimeReady.into());
@@ -1924,11 +2170,16 @@ impl BootFlow for ColdBoot {
         // --- Common tail: disable recovery, reset ---
         caliptra_mcu_romtime::println!("[mcu-rom] Finished boot-mode-specific initialization");
 
-        if params.recovery_status_open {
+        #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+        if let Some(recovery) = usb_recovery.as_ref() {
+            recovery.finish(params.recovery_status_open);
+        }
+
+        if !direct_usb && params.recovery_status_open {
             caliptra_mcu_romtime::println!("[mcu-rom] Leaving recovery interface open");
             if env.straps.active_i3c == 1 {
                 env.i3c1.set_recovery_status_open();
-            } else {
+            } else if !direct_usb {
                 env.i3c.set_recovery_status_open();
             }
         } else {

@@ -48,6 +48,10 @@ fn test_emulator_args_creation() {
         _no_stdin_uart: false,
         allow_sideloaded_rom: false,
         flash_based_boot: false,
+        #[cfg(hw_rev = "latest")]
+        usb_recovery: false,
+        #[cfg(hw_rev = "latest")]
+        usbip_listen: None,
         i3c_port: None,
         device_security_state: DeviceLifecycle::Production as u32,
         test_feature: None,
@@ -57,7 +61,7 @@ fn test_emulator_args_creation() {
         streaming_boot: None,
         primary_flash_image: None,
         secondary_flash_image: None,
-        hw_revision: semver::Version::new(2, 0, 0),
+        hw_revision: semver::Version::new(2, 1, 0),
         ocp_lock: false,
         rom_offset: None,
         rom_size: None,

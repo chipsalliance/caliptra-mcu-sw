@@ -68,11 +68,57 @@ For example:
 
 #### Bitstream source
 
-The subsystem bitstream is pulled from the [subsystem.toml](../../hw/fpga/bitstream_manifests/subsystem.toml). The core bitstream is pulled from "core.toml" from the active `caliptra-sw` folder.
+`CALIPTRA_HW_REV=2.1` selects FPGA inputs in [hw/rev-2_1/fpga](../../hw/rev-2_1/fpga/); `CALIPTRA_HW_REV=latest` selects [hw/latest/fpga](../../hw/latest/fpga/).
+The subsystem bitstream is pulled from that directory's `bitstream_manifests/subsystem.toml`. The core bitstream is pulled from "core.toml" from the active `caliptra-sw` folder.
+
+General and SPDM FPGA CI execute both `2.1` and `latest` using separate
+revision-specific firmware, test binaries, bitstreams, fuse inputs and results.
+The required `test_artifacts` and `test_spdm` checks aggregate both revisions.
+Latest selects the published Caliptra Infra `8232648` subsystem segmented image;
+USB remains outside the general CI test selection.
+FPGA, SPDM and emulator pipelines use a reusable workflow per revision, so
+2.1 builds/tests do not wait for latest builds/tests or vice versa. Only final
+required-check aggregation waits for both revisions. Available runner capacity
+can still limit physical-board concurrency.
 
 ### Ubuntu Image
 
-Follow the instructions in `hw/fpga/README.md` on building and loading a bitstream.
+Follow the [2.1 FPGA instructions](../../hw/rev-2_1/fpga/README.md) or [latest FPGA instructions](../../hw/latest/fpga/README.md) on building and loading a bitstream. The [2.1 workflow](../../.github/workflows/bitstream-build_2.1.yml) and [2.2 workflow](../../.github/workflows/bitstream-build_2.2.yml) call the [shared bitstream build](../../.github/workflows/bitstream-build.yml) with the hardware version, repository, ref/SHA, FPGA and RTL paths, and target branch. Both callers support manual runs.
+
+### HTG-940 development ROM
+
+For standalone HTG-940 development on latest/2.2, build only the MCU ROM with:
+
+```shell
+CALIPTRA_HW_REV=latest cargo xtask rom-build --platform fpga --features htg940
+```
+
+This opt-in feature selects USB recovery, initializes vendor-hash slot 0 through
+FPGA OTP backing RAM at `0xB0080000` plus the generated fuse offset, and supplies
+no DOT flash backend. It installs the fixed development signing-key hash only
+when the slot is zero, accepts an existing matching hash, and fails on a
+different hash or failed readback. This is not physical OTP provisioning and
+must not be used with production hardware or different signing keys.
+
+On latest/2.2, this standalone development variant also owns the empty boot-time
+stash handoff. After Core ROM is mailbox-ready and out of reset, its platform
+hook verifies that no measurement slots are populated, asserts `END_STASH`, and
+verifies `STASH_BANK_STATUS.end_stash` before firmware recovery. Unexpected
+populated slots, inconsistent lock state, or failed readback halt with vendor
+error `0xf8540001`. This is not a general production measurement policy:
+platforms with early measurements must publish and lock their slots before
+finalizing the bank. Ordinary FPGA/2.1 ROM behavior is unchanged.
+
+The HTG variant uses a 3,600,000,000-cycle MCU recovery watchdog budget for GUI
+bring-up (60 seconds at 60 MHz) in production, manufacturing and debug states.
+Core watchdog settings and the ordinary FPGA MCU watchdog budget remain
+unchanged. No separate HTG fuse map, ROM repacking or hardware programming is
+performed by this build command.
+
+Latest FPGA CI bundles also include `mcu-test-rom-feature-htg940.bin` alongside
+the ordinary MCU ROM. This variant is not included in emulator or 2.1 bundles.
+See [hardware-assisted USB recovery](./rom.md#hardware-assisted-usb-recovery-22)
+for the common ROM behavior and platform prerequisites.
 
 ## FPGA bootstrap
 
