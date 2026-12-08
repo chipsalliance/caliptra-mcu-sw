@@ -23,6 +23,8 @@ pub enum SpdmPalKeyExAlgo {
 /// Generic over the platform's opaque key handle `K` ([`SpdmPalSessionCrypto::Key`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedSession<K: Clone> {
+    /// Persistent store slot index assigned by the PAL.
+    pub slot: u16,
     /// Combined session ID: `(rsp_session_id << 16) | req_session_id`.
     pub session_id: u32,
     /// Next expected request sequence number.
@@ -67,9 +69,10 @@ pub trait SpdmPalSessionStore: SpdmPalSessionCrypto + SpdmPalHash {
         false
     }
 
-    /// Persist a newly established session record when `TerminationPolicy == 1`.
-    fn save_session(&self, _session: &PersistedSession<Self::Key>) -> McuResult<()> {
-        Ok(())
+    /// Persist a newly established session record when `TerminationPolicy == 1`,
+    /// returning the assigned persistent slot index.
+    fn save_session(&self, _session: &PersistedSession<Self::Key>) -> McuResult<u16> {
+        Err(mcu_error::codes::NOT_IMPLEMENTED)
     }
 
     /// Persist the connection's running `VCA` transcript hash state.
@@ -77,19 +80,19 @@ pub trait SpdmPalSessionStore: SpdmPalSessionCrypto + SpdmPalHash {
         Ok(())
     }
 
-    /// Update the persisted sequence numbers for an established retained session.
+    /// Update the persisted sequence numbers for an established retained session at `slot`.
     fn update_seq_numbers(
         &self,
-        _session_id: u32,
+        _slot: u16,
         _request_seq: u64,
         _response_seq: u64,
     ) -> McuResult<()> {
         Ok(())
     }
 
-    /// Remove a single retained session record on `END_SESSION`, `DecryptError`,
-    /// or Responder policy termination.
-    fn remove_session(&self, _session_id: u32) -> McuResult<()> {
+    /// Remove a single retained session record at `slot` matching `session_id`
+    /// on `END_SESSION`, `DecryptError`, or Responder policy termination.
+    fn remove_session(&self, _slot: u16, _session_id: u32) -> McuResult<()> {
         Ok(())
     }
 

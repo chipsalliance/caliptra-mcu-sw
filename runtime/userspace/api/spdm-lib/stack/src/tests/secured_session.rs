@@ -654,6 +654,7 @@ fn decrypt_error_and_get_version_remove_persisted_sessions() {
     let pal = TestPal::default();
     let session_id = 0x0001_2222;
     pal.save_session(&PersistedSession {
+        slot: 0,
         session_id,
         version: SpdmVersion::V13.to_u8(),
         asym_algo: SpdmPalAsymAlgo::EccP384,
@@ -698,6 +699,7 @@ fn decrypt_error_and_get_version_remove_persisted_sessions() {
     stack
         .pal
         .save_session(&PersistedSession {
+            slot: 0,
             session_id,
             version: SpdmVersion::V13.to_u8(),
             asym_algo: SpdmPalAsymAlgo::EccP384,
@@ -748,6 +750,7 @@ fn decrypt_error_and_get_version_remove_persisted_sessions() {
         stack
             .pal
             .save_session(&PersistedSession {
+                slot: 0,
                 session_id,
                 version: ver.to_u8(),
                 asym_algo: SpdmPalAsymAlgo::EccP384,
@@ -906,6 +909,7 @@ fn persistence_failure_and_vdm_no_response_keep_store_consistent() {
     stack
         .pal
         .save_session(&PersistedSession {
+            slot: 0,
             session_id,
             version: SpdmVersion::V13.to_u8(),
             asym_algo: SpdmPalAsymAlgo::EccP384,
@@ -977,6 +981,7 @@ fn persistence_failure_and_vdm_no_response_keep_store_consistent() {
     stack
         .pal
         .save_session(&PersistedSession {
+            slot: 0,
             session_id,
             version: SpdmVersion::V13.to_u8(),
             asym_algo: SpdmPalAsymAlgo::EccP384,

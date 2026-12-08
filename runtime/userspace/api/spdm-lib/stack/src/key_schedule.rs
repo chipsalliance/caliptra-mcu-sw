@@ -123,6 +123,20 @@ impl<K: Clone> KeySchedule<K> {
         self.master_ctx.shared_secret = Some(secret);
     }
 
+    /// Populate data-phase traffic secrets and sequence numbers in place.
+    pub fn restore_data_keys(
+        &mut self,
+        request_data_secret: K,
+        response_data_secret: K,
+        request_seq: u64,
+        response_seq: u64,
+    ) {
+        self.data_ctx.request_data_secret = Some(request_data_secret);
+        self.data_ctx.response_data_secret = Some(response_data_secret);
+        self.data_ctx.request_seq = request_seq;
+        self.data_ctx.response_seq = response_seq;
+    }
+
     /// Construct an established `KeySchedule` from restored data-phase traffic secrets
     /// and sequence numbers.
     pub fn from_restored_data_keys(
@@ -133,10 +147,12 @@ impl<K: Clone> KeySchedule<K> {
         response_seq: u64,
     ) -> Self {
         let mut ks = Self::new(version_str);
-        ks.data_ctx.request_data_secret = Some(request_data_secret);
-        ks.data_ctx.response_data_secret = Some(response_data_secret);
-        ks.data_ctx.request_seq = request_seq;
-        ks.data_ctx.response_seq = response_seq;
+        ks.restore_data_keys(
+            request_data_secret,
+            response_data_secret,
+            request_seq,
+            response_seq,
+        );
         ks
     }
 
@@ -165,7 +181,6 @@ impl<K: Clone> KeySchedule<K> {
     /// - request / response finished keys (HMAC keys for verify_data)
     ///
     /// Destroys the shared secret handle on success.
-    #[inline(never)]
     pub async fn generate_handshake_keys<P: SpdmPalAlloc + SpdmPalSessionCrypto<Key = K>>(
         &mut self,
         pal: &P,
@@ -190,61 +205,61 @@ impl<K: Clone> KeySchedule<K> {
             .ok_or(mcu_error::codes::INVARIANT)?;
 
         // request_hs = HKDF-Expand(hs, bin_str1(th1_hash), Hash.Length)
-        self.handshake_ctx.request_handshake_secret = Some(
-            hkdf_expand_bin_str(
-                pal,
-                io,
-                self.version_str,
-                hs_ref,
-                BinStr::Str1,
-                Some(th1_hash),
-            )
-            .await?,
-        );
+        hkdf_expand_bin_str(
+            pal,
+            io,
+            self.version_str,
+            hs_ref,
+            BinStr::Str1,
+            Some(th1_hash),
+            &mut self.handshake_ctx.request_handshake_secret,
+        )
+        .await?;
 
         // response_hs = HKDF-Expand(hs, bin_str2(th1_hash), Hash.Length)
-        self.handshake_ctx.response_handshake_secret = Some(
-            hkdf_expand_bin_str(
-                pal,
-                io,
-                self.version_str,
-                hs_ref,
-                BinStr::Str2,
-                Some(th1_hash),
-            )
-            .await?,
-        );
+        hkdf_expand_bin_str(
+            pal,
+            io,
+            self.version_str,
+            hs_ref,
+            BinStr::Str2,
+            Some(th1_hash),
+            &mut self.handshake_ctx.response_handshake_secret,
+        )
+        .await?;
 
         // finished keys = HKDF-Expand(handshake_secret, bin_str7, Hash.Length)
-        self.handshake_ctx.request_finished_key = Some(
-            hkdf_expand_bin_str(
-                pal,
-                io,
-                self.version_str,
-                self.handshake_ctx
-                    .request_handshake_secret
-                    .as_ref()
-                    .ok_or(mcu_error::codes::INVARIANT)?,
-                BinStr::Str7,
-                None,
-            )
-            .await?,
-        );
+        let req_hs = self
+            .handshake_ctx
+            .request_handshake_secret
+            .as_ref()
+            .ok_or(mcu_error::codes::INVARIANT)?;
+        hkdf_expand_bin_str(
+            pal,
+            io,
+            self.version_str,
+            req_hs,
+            BinStr::Str7,
+            None,
+            &mut self.handshake_ctx.request_finished_key,
+        )
+        .await?;
 
-        self.handshake_ctx.response_finished_key = Some(
-            hkdf_expand_bin_str(
-                pal,
-                io,
-                self.version_str,
-                self.handshake_ctx
-                    .response_handshake_secret
-                    .as_ref()
-                    .ok_or(mcu_error::codes::INVARIANT)?,
-                BinStr::Str7,
-                None,
-            )
-            .await?,
-        );
+        let rsp_hs = self
+            .handshake_ctx
+            .response_handshake_secret
+            .as_ref()
+            .ok_or(mcu_error::codes::INVARIANT)?;
+        hkdf_expand_bin_str(
+            pal,
+            io,
+            self.version_str,
+            rsp_hs,
+            BinStr::Str7,
+            None,
+            &mut self.handshake_ctx.response_finished_key,
+        )
+        .await?;
 
         Ok(())
     }
@@ -256,7 +271,6 @@ impl<K: Clone> KeySchedule<K> {
     /// Produces:
     /// - master_secret (intermediate, kept for export if needed)
     /// - request / response data secrets (AEAD major secrets)
-    #[inline(never)]
     pub async fn generate_data_keys<P: SpdmPalAlloc + SpdmPalSessionCrypto<Key = K>>(
         &mut self,
         pal: &P,
@@ -270,12 +284,22 @@ impl<K: Clone> KeySchedule<K> {
             .ok_or(mcu_error::codes::INVARIANT)?;
 
         // Salt_1 = HKDF-Expand(hs, bin_str0, Hash.Length)
-        let salt_1 =
-            hkdf_expand_bin_str(pal, io, self.version_str, hs_ref, BinStr::Str0, None).await?;
+        let mut salt_1 = None;
+        hkdf_expand_bin_str(
+            pal,
+            io,
+            self.version_str,
+            hs_ref,
+            BinStr::Str0,
+            None,
+            &mut salt_1,
+        )
+        .await?;
+        let salt_1 = salt_1.as_ref().ok_or(mcu_error::codes::INVARIANT)?;
 
         // Master-Secret = HKDF-Extract(Salt_1, zero_filled)
         let zero_cmk = pal.import_key(io, &ZERO_HASH).await?;
-        self.master_ctx.master_secret = Some(pal.hkdf_extract_key(io, &salt_1, &zero_cmk).await?);
+        self.master_ctx.master_secret = Some(pal.hkdf_extract_key(io, salt_1, &zero_cmk).await?);
 
         let ms_ref = self
             .master_ctx
@@ -284,30 +308,28 @@ impl<K: Clone> KeySchedule<K> {
             .ok_or(mcu_error::codes::INVARIANT)?;
 
         // req_data = HKDF-Expand(ms, bin_str3(th2), Hash.Length)
-        self.data_ctx.request_data_secret = Some(
-            hkdf_expand_bin_str(
-                pal,
-                io,
-                self.version_str,
-                ms_ref,
-                BinStr::Str3,
-                Some(th2_hash),
-            )
-            .await?,
-        );
+        hkdf_expand_bin_str(
+            pal,
+            io,
+            self.version_str,
+            ms_ref,
+            BinStr::Str3,
+            Some(th2_hash),
+            &mut self.data_ctx.request_data_secret,
+        )
+        .await?;
 
         // rsp_data = HKDF-Expand(ms, bin_str4(th2), Hash.Length)
-        self.data_ctx.response_data_secret = Some(
-            hkdf_expand_bin_str(
-                pal,
-                io,
-                self.version_str,
-                ms_ref,
-                BinStr::Str4,
-                Some(th2_hash),
-            )
-            .await?,
-        );
+        hkdf_expand_bin_str(
+            pal,
+            io,
+            self.version_str,
+            ms_ref,
+            BinStr::Str4,
+            Some(th2_hash),
+            &mut self.data_ctx.response_data_secret,
+        )
+        .await?;
 
         Ok(())
     }
@@ -482,26 +504,31 @@ impl BinStr {
     }
 }
 
-#[inline(never)]
-async fn hkdf_expand_bin_str<P: SpdmPalAlloc + SpdmPalSessionCrypto>(
-    pal: &P,
-    io: &impl SpdmPalIo,
-    version_str: &[u8],
-    prk: &P::Key,
+fn hkdf_expand_bin_str<'a, P: SpdmPalAlloc + SpdmPalSessionCrypto>(
+    pal: &'a P,
+    io: &'a impl SpdmPalIo,
+    version_str: &'a [u8],
+    prk: &'a P::Key,
     bin_str: BinStr,
-    context: Option<&[u8]>,
-) -> McuResult<P::Key> {
-    let mut info = pal.alloc_bytes(io, MAX_BIN_STR_LEN)?;
-    let len = bin_concat(
-        version_str,
-        bin_str,
-        SHA384_HASH_SIZE as u16,
-        context,
-        &mut info,
-    )?;
-    let info = info.get(..len).ok_or(mcu_error::codes::INVARIANT)?;
-    pal.hkdf_expand(io, prk, SHA384_HASH_SIZE as u32, info)
-        .await
+    context: Option<&'a [u8]>,
+    out: &'a mut Option<P::Key>,
+) -> impl core::future::Future<Output = McuResult<()>> + 'a {
+    crate::transcript::NoInlineFut(async move {
+        let mut info = pal.alloc_bytes(io, MAX_BIN_STR_LEN)?;
+        let len = bin_concat(
+            version_str,
+            bin_str,
+            SHA384_HASH_SIZE as u16,
+            context,
+            &mut info,
+        )?;
+        let info = info.get(..len).ok_or(mcu_error::codes::INVARIANT)?;
+        *out = Some(
+            pal.hkdf_expand(io, prk, SHA384_HASH_SIZE as u32, info)
+                .await?,
+        );
+        Ok(())
+    })
 }
 
 /// Build the SPDM HKDF info field in caller-provided scratch.
