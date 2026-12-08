@@ -63,7 +63,7 @@ impl TestIo {
     }
 
     /// Tags this IO with an interface id, as a multiplexing transport does.
-    pub fn from_transport(mut self, transport_id: u8) -> Self {
+    pub fn with_transport(mut self, transport_id: u8) -> Self {
         self.transport_id = Some(transport_id);
         self
     }

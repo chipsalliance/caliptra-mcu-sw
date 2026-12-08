@@ -70,7 +70,7 @@ fn get_version_claims_ownership() {
     let mut sessions: Sessions<TestPal, 1> = crate::session::SessionManager::new();
     assert_eq!(state.active_transport_id, None);
 
-    let io = TestIo::message(get_version_request()).from_transport(TID_OWNER);
+    let io = TestIo::message(get_version_request()).with_transport(TID_OWNER);
     dispatch_plain(
         &mut state,
         &mut sessions,
@@ -93,7 +93,7 @@ fn owning_transport_may_issue_post_vca_request() {
     let mut sessions: Sessions<TestPal, 1> = crate::session::SessionManager::new();
 
     let io = TestIo::message(plain_request(SpdmVersion::V12, ReqRespCode::GET_DIGESTS))
-        .from_transport(TID_OWNER);
+        .with_transport(TID_OWNER);
     dispatch_plain(
         &mut state,
         &mut sessions,
@@ -115,7 +115,7 @@ fn foreign_transport_get_digests_rejected() {
     let mut sessions: Sessions<TestPal, 1> = crate::session::SessionManager::new();
 
     let io = TestIo::message(plain_request(SpdmVersion::V12, ReqRespCode::GET_DIGESTS))
-        .from_transport(TID_OTHER);
+        .with_transport(TID_OTHER);
     let err = dispatch_plain(
         &mut state,
         &mut sessions,
@@ -140,7 +140,7 @@ fn foreign_transport_key_exchange_rejected() {
     let mut sessions: Sessions<TestPal, 1> = crate::session::SessionManager::new();
 
     let io = TestIo::message(plain_request(SpdmVersion::V12, ReqRespCode::KEY_EXCHANGE))
-        .from_transport(TID_OTHER);
+        .with_transport(TID_OTHER);
     let err = dispatch_plain(
         &mut state,
         &mut sessions,
@@ -163,7 +163,7 @@ fn get_version_from_second_transport_takes_ownership() {
     let mut state = owned_state(&pal, Some(TID_OWNER));
     let mut sessions: Sessions<TestPal, 1> = crate::session::SessionManager::new();
 
-    let io = TestIo::message(get_version_request()).from_transport(TID_OTHER);
+    let io = TestIo::message(get_version_request()).with_transport(TID_OTHER);
     dispatch_plain(
         &mut state,
         &mut sessions,
@@ -187,7 +187,7 @@ fn foreign_transport_secured_message_dropped_silently() {
     state.active_transport_id = Some(TID_OWNER);
 
     let heartbeat = plain_request(SpdmVersion::V12, ReqRespCode::HEARTBEAT);
-    let io = secured_io(session_id, &heartbeat).from_transport(TID_OTHER);
+    let io = secured_io(session_id, &heartbeat).with_transport(TID_OTHER);
     let result = block_on(handle_secured_request(
         &mut state,
         &mut sessions,
@@ -216,7 +216,7 @@ fn owning_transport_secured_message_reaches_session_lookup() {
     state.active_transport_id = Some(TID_OWNER);
 
     let heartbeat = plain_request(SpdmVersion::V12, ReqRespCode::HEARTBEAT);
-    let io = secured_io(session_id, &heartbeat).from_transport(TID_OWNER);
+    let io = secured_io(session_id, &heartbeat).with_transport(TID_OWNER);
     // Not asserting the HEARTBEAT_ACK body here — only that the gate does not
     // stand in the owner's way.
     let result = block_on(handle_secured_request(
@@ -294,7 +294,7 @@ fn identified_transport_cannot_inherit_unclaimed_connection() {
     let mut sessions: Sessions<TestPal, 1> = crate::session::SessionManager::new();
 
     let io = TestIo::message(plain_request(SpdmVersion::V12, ReqRespCode::GET_DIGESTS))
-        .from_transport(TID_OWNER);
+        .with_transport(TID_OWNER);
     let err = dispatch_plain(
         &mut state,
         &mut sessions,
@@ -319,7 +319,7 @@ fn evicted_owner_is_refused_after_takeover() {
     let mut state = owned_state(&pal, Some(TID_OWNER));
     let mut sessions: Sessions<TestPal, 1> = crate::session::SessionManager::new();
 
-    let io = TestIo::message(get_version_request()).from_transport(TID_OTHER);
+    let io = TestIo::message(get_version_request()).with_transport(TID_OTHER);
     dispatch_plain(
         &mut state,
         &mut sessions,
@@ -331,7 +331,7 @@ fn evicted_owner_is_refused_after_takeover() {
     assert_eq!(state.active_transport_id, Some(TID_OTHER));
 
     let io = TestIo::message(plain_request(SpdmVersion::V12, ReqRespCode::GET_DIGESTS))
-        .from_transport(TID_OWNER);
+        .with_transport(TID_OWNER);
     let err = dispatch_plain(
         &mut state,
         &mut sessions,
@@ -355,7 +355,7 @@ fn error_pdu_reports_request_resynch_at_requester_version() {
     stack.state = owned_state(&stack.pal, Some(TID_OWNER));
 
     let request = plain_request(SpdmVersion::V13, ReqRespCode::GET_DIGESTS);
-    let io = TestIo::message(request).from_transport(TID_OTHER);
+    let io = TestIo::message(request).with_transport(TID_OTHER);
     let (code, req_version) = decode_header(io.request());
     assert_eq!(req_version, SpdmVersion::V13);
 
@@ -401,7 +401,7 @@ fn foreign_transport_leaves_owner_chunk_response_in_progress() {
         .expect("idle context must accept a response");
 
     let io = TestIo::message(plain_request(SpdmVersion::V12, ReqRespCode::GET_DIGESTS))
-        .from_transport(TID_OTHER);
+        .with_transport(TID_OTHER);
     let err = dispatch_plain(
         &mut state,
         &mut sessions,
