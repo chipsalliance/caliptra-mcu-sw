@@ -255,16 +255,74 @@ impl InterfaceDescriptor {
     ///   bAlternateSetting = 0, bNumEndpoints = 0,
     ///   class/subclass/protocol = 0xEF/0x08/0x01.
     pub const fn ocp(b_interface_number: u8, i_interface: u8) -> Self {
+        Self::new(
+            b_interface_number,
+            0,
+            [
+                OCP_INTERFACE_CLASS,
+                OCP_INTERFACE_SUBCLASS,
+                OCP_INTERFACE_PROTOCOL,
+            ],
+            i_interface,
+        )
+    }
+
+    /// Construct an Interface Descriptor with alternate setting 0 and
+    /// `[class, subclass, protocol]` codes.
+    pub const fn new(
+        b_interface_number: u8,
+        b_num_endpoints: u8,
+        [class, sub_class, protocol]: [u8; 3],
+        i_interface: u8,
+    ) -> Self {
         Self {
             b_length: INTERFACE_DESCRIPTOR_LEN as u8,
             b_descriptor_type: DescriptorType::Interface,
             b_interface_number,
             b_alternate_setting: 0,
-            b_num_endpoints: 0,
-            b_interface_class: OCP_INTERFACE_CLASS,
-            b_interface_sub_class: OCP_INTERFACE_SUBCLASS,
-            b_interface_protocol: OCP_INTERFACE_PROTOCOL,
+            b_num_endpoints,
+            b_interface_class: class,
+            b_interface_sub_class: sub_class,
+            b_interface_protocol: protocol,
             i_interface,
+        }
+    }
+}
+
+/// USB Endpoint Descriptor (7 bytes, USB 2.0 Table 9-13).
+pub const ENDPOINT_DESCRIPTOR_LEN: usize = 7;
+
+const _: () = assert!(ENDPOINT_DESCRIPTOR_LEN == size_of::<EndpointDescriptor>());
+
+/// `bmAttributes` transfer type for Bulk endpoints.
+pub const ENDPOINT_TRANSFER_BULK: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoBytes, Immutable)]
+#[repr(C, packed)]
+pub struct EndpointDescriptor {
+    /// Size of this descriptor in bytes (7).
+    pub b_length: u8,
+    /// Descriptor type (ENDPOINT).
+    pub b_descriptor_type: DescriptorType,
+    /// Endpoint number in bits 3:0, direction (1 = IN) in bit 7.
+    pub b_endpoint_address: u8,
+    /// Transfer type in bits 1:0.
+    pub bm_attributes: u8,
+    /// Maximum packet size in bytes.
+    pub w_max_packet_size: u16,
+    /// Polling interval, or maximum NAK rate for High-Speed Bulk OUT.
+    pub b_interval: u8,
+}
+
+impl EndpointDescriptor {
+    pub const fn bulk(b_endpoint_address: u8, w_max_packet_size: u16, b_interval: u8) -> Self {
+        Self {
+            b_length: ENDPOINT_DESCRIPTOR_LEN as u8,
+            b_descriptor_type: DescriptorType::Endpoint,
+            b_endpoint_address,
+            bm_attributes: ENDPOINT_TRANSFER_BULK,
+            w_max_packet_size: w_max_packet_size.to_le(),
+            b_interval,
         }
     }
 }
