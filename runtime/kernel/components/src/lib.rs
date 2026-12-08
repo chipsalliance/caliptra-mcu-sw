@@ -17,5 +17,6 @@ pub mod memory_flash_partition;
 pub mod mock_mctp;
 pub mod mux_mctp;
 pub mod otp;
+pub mod persistent_sram_store;
 pub mod soft_pcr_store;
 pub mod system;

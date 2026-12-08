@@ -10,6 +10,57 @@ The ROM's main responsibilities to the overall Caliptra subsystem are to:
 
 It can also handle any other custom SoC-specific initialization that needs to happen early.
 
+## Caliptra Core 2.2 integration contract
+
+The following requirements apply when pairing the `CALIPTRA_HW_REV=latest`
+MCU ROM with Caliptra Core 2.2 firmware. The 2.1 build retains its legacy
+configuration and fuse handoff.
+
+### Fuse and configuration handoff
+
+On cold boot, MCU ROM supplies the OTP-controller layout through
+`SS_OTP_FC_STATUS_CFG` and `SS_OTP_FC_CMD_CFG`, and the firmware feature policy
+through `SS_FW_FEATURE_CFG`. See [OTP controller layout and firmware feature
+policy](rom-fuses.md#fuse-field-reference) for the reference values and
+platform overrides. Zero reset values are not defaults for the OTP-controller
+layout.
+
+The SoC and owner manifest floors use the [four independent numeric SVN
+words](svn.md#core-register-handoff-on-22), not a 128-bit register bitmap or
+an owner-SVN field in generic strap 3. This register handoff does not change
+the physical OTP encoding or enable independent MCU Runtime SVN enforcement.
+Generic strap 2 remains the entropy-configuration handoff.
+
+Complete the named configuration and SVN writes before asserting
+`CPTRA_FUSE_WR_DONE`. The named configuration registers are then locked,
+retain their values across warm reset, and clear on `cptra_pwrgood`.
+Warm boot must not attempt to reprovision these locked values, but must
+still complete the ready-for-fuses/fuse-write-done handshake described below.
+
+### Boot-time stash handoff
+
+Caliptra Core 2.2 rejects the ROM `STASH_MEASUREMENT` mailbox command.
+Boot-time measurements instead use the [Core stash register
+bank](https://github.com/chipsalliance/caliptra-sw/blob/caliptra-2.2-dev/runtime/README.md#stash_measurement):
+
+1. The platform must assign a trusted early-boot producer, either an MCU ROM
+   integration or a SoC agent, to populate slots consecutively from slot 0
+   and lock each populated slot after writing its complete contents.
+   Non-sequential locked slots are invalid.
+1. That producer must assert `END_STASH` after the last slot, including when
+   there are no measurements, before waiting for runtime mailbox readiness.
+1. Caliptra Runtime waits for `END_STASH`, drains the locked slots into DPE
+   and PCR31, and locks the bank before accepting mailbox commands. With
+   debug locked, the wait is guarded by the Core watchdog.
+
+**Reference MCU integration status:** the current MCU ROM does not populate
+this bank or assert `END_STASH`. Platforms using the 2.2 Core stash contract
+must supply and validate that producer/finalization path. The current MCU
+ROM hashes measurements with the cryptographic mailbox and submits them
+through runtime `STASH_MEASUREMENT` after runtime mailbox readiness. Those
+later commands remain distinct from, and do not complete, the boot-time
+bank handoff.
+
 ## Boot Flows
 
 There are four main boot flows for its role in the Caliptra subsystem:
@@ -34,10 +85,10 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
 1. Read non-secret fuses from the OTP controller. The authoritative fuse map is contained in [the main Caliptra specification](https://github.com/chipsalliance/Caliptra/blob/main/doc/Caliptra.md#fuse-map).
 1. Write fuse data to Caliptra SoC interface fuse registers. The following fuses are written to the corresponding Caliptra registers:
     * [`FUSE_PQC_KEY_TYPE`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_pqc_key_type): Vendor PQC key type (2 bits)
-    * [`FUSE_FMC_KEY_MANIFEST_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_soc_manifest_svn%5B0%5D): FMC key manifest SVN (32 bits)
+    * [2.1] `FUSE_FMC_KEY_MANIFEST_SVN`: reserved FMC key manifest SVN (32 bits); not forwarded on 2.2.
     * [`FUSE_VENDOR_PK_HASH`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_vendor_pk_hash%5B0%5D): Vendor public key hash (384 bits)
     * [`FUSE_RUNTIME_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_runtime_svn%5B0%5D): Runtime SVN (128 bits)
-    * [`FUSE_SOC_MANIFEST_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_soc_manifest_svn): SoC manifest SVN (128 bits)
+    * [`FUSE_SOC_MANIFEST_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_soc_manifest_svn): four independent numeric words on 2.2; a 128-bit bitmap on 2.1. See [Core register handoff on 2.2](svn.md#core-register-handoff-on-22).
     * [`FUSE_SOC_MANIFEST_MAX_SVN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_soc_manifest_max_svn): SoC manifest max SVN (32 bits)
     * [`FUSE_MANUF_DBG_UNLOCK_TOKEN`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_manuf_dbg_unlock_token): Manufacturing debug unlock token (128 bits)
     * [`FUSE_ECC_REVOCATION`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.fuse_ecc_revocation): Vendor ECC key revocation (4 bits)
@@ -52,11 +103,13 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
     * [2.2] `SS_OTP_FC_CMD_CFG`: OTP direct-access command-register offset used by Caliptra ROM during UDS/FE programming.
     * [2.1] [`SS_STRAP_GENERIC[0]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): legacy OTP status-register offset and DAI-idle bit index.
     * [2.1] [`SS_STRAP_GENERIC[1]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): legacy OTP direct-access command-register offset.
-    * [`SS_STRAP_GENERIC[2]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): iTRNG health test window size from OTP (bits\[15:0\]) and bypass mode flag (bit\[31\], from ROM parameters)
+    * [2.1] [`SS_STRAP_GENERIC[2]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): iTRNG health test window size from OTP (bits\[15:0\]) and bypass mode flag (bit\[31\], from ROM parameters).
     * [2.2] `SS_FW_FEATURE_CFG`: bit 0 is set when MCU ROM is built with `stable-owner-key`. `RomParameters::vendor_debug_images_disabled` can explicitly set or clear bit 31; `None` preserves platform initialization.
     * [2.1] [`SS_STRAP_GENERIC[3]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): legacy stable-owner-key enable, vendor-debug policy, and owner-SVN handoff.
     * [`CPTRA_I_TRNG_ENTROPY_CONFIG_0`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.CPTRA_I_TRNG_ENTROPY_CONFIG_0): iTRNG entropy configuration word 0, from OTP `cptra_itrng_entropy_config_0`
     * [`CPTRA_I_TRNG_ENTROPY_CONFIG_1`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.CPTRA_I_TRNG_ENTROPY_CONFIG_1): iTRNG entropy configuration word 1, from OTP `cptra_itrng_entropy_config_1`
+    * [2.2] `CPTRA_I_TRNG_ENTROPY_CONFIG_2`: ES0 window from OTP, with the bypass flag and optional single-bit lane from ROM parameters. The ROM does not write `SS_STRAP_GENERIC[2]` for entropy configuration on 2.2.
+    * [2.2] `CPTRA_I_TRNG1_ENTROPY_CONFIG_0/1/2`: on dual-iTRNG hardware, program ES1 independently if `RomParameters::itrng_es1_config` supplies a platform profile. Otherwise preserve the registers (zeros select Core defaults). Dual iTRNG does not allow characterization bypass on either source.
     * [MCI] [`PROD_DEBUG_UNLOCK_PK_HASH_REG`](https://chipsalliance.github.io/caliptra-ss/main/regs/?p=soc.mci_top.mci_reg.PROD_DEBUG_UNLOCK_PK_HASH_REG%5B0%5D%5B0%5D) Production debug unlock public key hashes (384 bytes total for 8 key hashes)
     * [`SS_PROD_DEBUG_UNLOCK_AUTH_PK_HASH_REG_BANK_OFFSET`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_PROD_DEBUG_UNLOCK_AUTH_PK_HASH_REG_BANK_OFFSET): Offset of `PROD_DEBUG_UNLOCK_PK_HASH_REG` within the MCI register bank (`0x480`). Caliptra ROM reads the expected hash for debug level `N` from `MCI_BASE + offset + (N - 1) * 48`.
     * [`SS_NUM_OF_PROD_DEBUG_UNLOCK_AUTH_PK_HASHES`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_NUM_OF_PROD_DEBUG_UNLOCK_AUTH_PK_HASHES): Number of production debug unlock PK hashes available (defaults to the number of entries in the reference fuse map, 8; overridable via the `prod_debug_unlock_auth_pk_hash_count` ROM parameter).
@@ -67,6 +120,7 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
 1. [2.1] Set [FC_FIPS_ZEROZATION](https://chipsalliance.github.io/caliptra-ss/main/regs/?p=soc.mci_top.mci_reg.FC_FIPS_ZEROZATION) to the value provided by `RomParameters::fips_zeroization_mask`. This must happen before `SS_CONFIG_DONE` is set because the register becomes read-only once configuration is locked. Platform integrators detect the FIPS PPD signal and supply the appropriate mask; if `None`, the register is left at its reset-default value.
 1. Set `SS_CONFIG_DONE_STICKY`, `SS_CONFIG_DONE` registers to lock MCI configuration.
 1. Verify PK hashes and MCU mailbox AXI users after locking (see [Security Configuration](#security-configuration) below).
+1. Signal `CPTRA_FUSE_WR_DONE` after completing fuse and configuration writes.
 1. Poll on Caliptra `FLOW_STATUS` registers for Caliptra to deassert the Ready for Fuses state.
 1. **Determine and install the owner public key hash.** After Caliptra completes fuse initialization, the MCU ROM selects the owner public key hash. On 2.1 it sends a nonzero digest through Caliptra's `INSTALL_OWNER_PK_HASH` mailbox command. On latest (2.2) it writes and verifies all twelve `CPTRA_OWNER_PK_HASH` words, then sets and verifies `CPTRA_OWNER_PK_HASH_LOCK` before firmware download. Latest also locks an all-zero digest when no owner is pinned or debug intent suppresses owner authentication. An already locked matching digest is accepted; a locked mismatch or failed readback is fatal. The source depends on whether [Device Ownership Transfer (DOT)](./dot.md) is configured and the current DOT state:
     1. **DOT configured and DOT blob present**: The ROM runs the full DOT flow — derives the `DOT_EFFECTIVE_KEY`, verifies the DOT blob's HMAC, and determines the owner from the blob's state:
@@ -80,6 +134,7 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
 
     > **Note:** Revocation or rotation of the `CPTRA_SS_OWNER_PK_HASH` fuse value is outside the scope of DOT. DOT provides its own key lifecycle (install, lock, unlock, disable) through the DOT blob and fuse array. If an integrator needs to revoke or rotate the fuse-based owner key independently, that must be managed through a separate platform-specific mechanism.
 
+1. [2.2] Assert `END_STASH` to finish the boot measurement-register handshake before Caliptra Runtime waits for it. In `core_test` builds, the test host controls this handshake instead. MCU ROM's optional ROM digest measurement is sent later through the runtime mailbox.
 1. Send the `RI_DOWNLOAD_FIRMWARE` command to Caliptra to start the firmware loading process. Caliptra will:
    1. Follow all of the [steps](https://github.com/chipsalliance/caliptra-sw/blob/main/rom/dev/README.md#firmware-processor-stage) in the Caliptra ROM documentation for firmware loading in the ROM cold reset.
    1. Transition to Caliptra runtime firmware.
@@ -93,7 +148,7 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
       1. MCU issues the `ACTIVATE_FIRMWARE` command to Caliptra (with the `INITIAL_ACTIVATE` flag) to publish `FW_EXEC_CTRL[2]` without triggering the hitless update reset sequence.
    1. Caliptra sets the MCI [`FW_EXEC_CTRL[2]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_GENERIC_FW_EXEC_CTRL%5B0%5D) bit to indicate that MCU firmware is ready
 1. Wait for Caliptra to indicate MCU firmware is ready by polling the firmware ready status.
-1. Stash the MCU ROM and other security-sensitive measurements after Caliptra Runtime is available, using `CM_SHA_{INIT,UPDATE,FINAL}`.
+1. Wait for Caliptra Runtime mailbox readiness. Hash measurement data with the cryptographic mailbox, then submit the field-entropy-state measurement and optional MCU ROM digest through runtime `STASH_MEASUREMENT`. This is separate from the [2.2 boot-time stash handoff](#boot-time-stash-handoff), which must already be complete.
 1. MCU ROM triggers a reset by writing `0x1` to the MCI `RESET_REQUEST` register. This generates a hardware reset of the MCU core while maintaining power. The MCI hardware automatically sets `RESET_REASON` to `FirmwareBootReset`, causing the MCU to restart and enter the Firmware Boot Reset flow, which will jump to the loaded firmware.
 
 ```mermaid
@@ -115,6 +170,7 @@ sequenceDiagram
     mcu->>mci: set SS_CONFIG_DONE
     mcu->>mci: verify PK hashes
     mcu->>mci: verify MCU mailbox AXI users
+    mcu->>caliptra: signal CPTRA_FUSE_WR_DONE
     loop wait for NOT ready for fuses
     mcu->>caliptra: read flow status
     end
@@ -134,9 +190,116 @@ sequenceDiagram
     loop wait for firmware ready
     mcu->>mci: check FW_EXEC_CTL
     end
+    mcu->>caliptra: wait for runtime mailbox readiness
+    mcu->>caliptra: hash measurements via cryptographic mailbox
+    mcu->>caliptra: STASH_MEASUREMENT (runtime)
     mcu->>mci: write RESET_REQUEST (0x1)
     note right of mcu: resets to Firmware Boot flow
 ```
+
+### Hardware-assisted USB Recovery (2.2)
+
+With `CALIPTRA_HW_REV=latest`, enable the common ROM's `usb-recovery` feature,
+select `RomParameters::recovery_interface = RecoveryInterface::Usb`, and provide
+`RomParameters::usb` with the platform's generated Device 0 CSR/SRAM mappings,
+approved USB identity and VBUS power budget. The platform must release its PHY
+reset and supply the required clocks. There are no production identity or power
+defaults. Hub topology and Device 1 remain platform responsibilities.
+
+The subsystem USB controller does not mandate a particular PHY. Integrators
+choose the PHY, supported controller interface and board-level configuration.
+The supplied reference driver uses ULPI and checks the reference PHY identity;
+a different PHY or interface requires corresponding initialization and driver
+support. Reference platform configurations are not subsystem requirements.
+
+On 2.2, cold and warm boot explicitly select the hardware recovery interface
+before Caliptra boot-go and verify readback, preserving other capability bits.
+ROM logs the selected Caliptra recovery interface before boot-go on both flows.
+The default remains I3C, including flash/provider and network recovery.
+USB cannot be combined with an image provider, forced provider-recovery wire,
+network boot, forced I3C services, or `dot_recovery_reset_flow`. Invalid
+combinations fail with `ROM_COLD_BOOT_RECOVERY_NOT_CONFIGURED_ERROR` before
+Caliptra boot-go. The DOT reset-recovery handshake is currently I3C-only;
+transporting it over USB is not supported. USB does not use I3C AXI bypass.
+
+Normal lifecycle initialization, fuse provisioning, DOT owner policy, mailbox
+allowlists and SRAM execution-region configuration remain in effect. Caliptra's
+outgoing DMA user defaults to the MCU SRAM-configuration user; a USB override
+must match it. DMA configuration precedes `CPTRA_FUSE_WR_DONE` and MCI locks.
+
+ROM initializes the shared LPCIP driver before requesting firmware download.
+While waiting for the mailbox response and MCU firmware activation, ROM polls
+standard USB requests. The hardware handles OCP commands and FIFO streaming;
+Caliptra requests, consumes and authenticates image 0 (Caliptra FMC/runtime),
+image 1 (SoC manifest), then image 2 (MCU runtime). Image lengths, authentication,
+activation and recovery status are owned by the existing Caliptra recovery flow,
+not a second MCU-side image loader. Firmware-ready and runtime-ready checks,
+optional MCU header verification and reset handoff are unchanged.
+
+USB uses the existing **recovery watchdog strap policy**: Caliptra timers use
+`cptra_wdt_cfg0/1`; MCU timers select debug, manufacturing or production values
+according to security state. These are platform build-time constants, not USB
+host commands. During normal recovery, ROM does not disable watchdogs or
+refresh them indefinitely.
+Missing images remain awaiting recovery until the configured watchdog expires;
+authentication and hardware errors fail explicitly. PHY/service failures
+report `ROM_USB_RECOVERY_ERROR`. An interrupted FIFO batch is
+reported through the hardware's general protocol-error mechanism.
+
+If VBUS is lost during USB recovery, MCU ROM stops the boot flow and disables
+its own recovery watchdog, but continues servicing USB control requests until
+cold reset. Reconnection resets the USB address/configuration and permits
+enumeration and OCP status reads. Recovery remains failed; MCU does not resume
+image loading or jump to partially transferred firmware. Existing Core
+authentication/fatal status and its watchdog policy are preserved. Caliptra Core
+may still enter fatal error independently. This diagnostic service does not
+promise a firmware recovery retry without cold reset.
+In this state ROM disables hardware OCP claims and serves read-only protocol
+capabilities, device identity, device/recovery/hardware status and FIFO status
+from the existing CSRs through firmware EP0. OCP writes, including activation
+and image data, STALL; a subsequent status SETUP remains serviceable.
+
+`UsbParams::enable_hub` optionally selects the hardware-serviced upstream hub,
+with Device 0 on port 1. The shared driver applies power policy while the hub is
+disconnected and connects it only after PHY initialization and VBUS readiness.
+Direct-device fixtures leave this option disabled.
+`UsbParams::enable_logs` enables bring-up/link-state messages, without payload
+or per-poll logging. Error reporting is independent of verbose logging.
+ROM records one read-only failure snapshot of OCP and Core error/status
+registers, including hardware-only Core faults with zero firmware fatal status.
+The diagnostic never clears errors, resets Core or changes monitoring policy.
+
+At successful completion, `recovery_status_open` leaves USB recovery status in
+the booting/open state; otherwise ROM publishes recovery success and healthy
+device status without disabling OCP status reads. Warm boot closes recovery.
+Handoff reports boot source `HwOcpUsb` (4) and capability `HW_OCP_USB_BOOT`
+(bit 11), independently of the image-provider manager.
+The software `OcpImageProvider` path instead reports `UsbStreaming` (5) and
+`AXI_STREAMING_USB_BOOT` (bit 10): MCU ROM forwards its USB image bytes into
+the I3C AXI-bypass FIFO. That path retains the Runtime PLDM streaming loader
+for additional SoC images.
+The emulator preserves USB configuration and recovery status across MCU-only
+firmware reset, matching the RTL's subsystem reset domain; a full subsystem
+warm reset still clears the USB controller.
+Runtime does not silently select the I3C/PLDM loader for additional images after
+hardware OCP USB boot; loading additional SoC images over USB is not implemented
+here.
+
+The emulator and FPGA `test-lpcip-usb-ocp-recovery` ROM feature supplies explicitly
+test-only identity/power values and exercises this common path:
+
+```sh
+CALIPTRA_HW_REV=latest cargo xtask rom-build --features test-lpcip-usb-ocp-recovery
+CALIPTRA_HW_REV=latest cargo xtask rom-build --platform fpga --features test-lpcip-usb-ocp-recovery
+CALIPTRA_HW_REV=latest cargo test -p caliptra-mcu-tests-integration test_lpcip_usb_common_rom
+```
+
+The fixture is prebuilt only for latest hardware. It is distinct from the legacy
+emulator-only `test-usb-ocp-recovery` provider. The
+[USB recovery host tests](../../emulator/bmc/usb-recovery/README.md#linux-usbip-complete-rom-recovery-tests)
+exercise complete Linux USB/IP/libusb recovery with the external CLI.
+FPGA execution requires a bitstream exposing the USB CSR/SRAM windows and an
+operational PHY connection.
 
 ### Firmware Boot Flow
 
@@ -312,14 +475,19 @@ The verification process:
 
 ### Vendor PK Hash Volatile Lock
 
-The MCU ROM supports locking the selected vendor public key hash slot (and all higher order slots) to prevent post-ROM manipulation. This is controlled by writing to the `VENDOR_PK_HASH_VOLATILE_LOCK` register.
+The MCU ROM supports locking the selected vendor public key hash slot (and all higher order slots) to prevent post-ROM manipulation. The lock registers differ by hardware revision:
+
+*   **Caliptra 2.2**: `MANUF_PK_HASH_VOLATILE_LOCK` bit 0 locks slot 0, and `VENDOR_PK_HASH_VOLATILE_LOCK` bit i locks slot i + 1. Both registers are sticky write-one-to-set: once set, a lock bit stays set until the next subsystem reset.
+*   **Caliptra 2.1**: `VENDOR_PK_HASH_VOLATILE_LOCK` holds the 1-based index of the first locked slot. The ROM writes the selected slot index plus one.
+
+On 2.2, a locked slot rejects DAI writes to both its hash and its PQC key type with `AccessError`, without modifying OTP. These locks do not restrict reads or writes outside the locked slot ranges.
 
 **Strapping Override**:
 The locking behavior is gated by bit 0 of the MCI generic input wires (`mci_reg_generic_input_wires[1]`).
 *   **Production Mode** (Bit 0 is `0`): The ROM automatically applies the volatile lock to the selected key slot index (locking that slot and all higher slots).
 *   **Provisioning Mode** (Bit 0 is `1`): The ROM skips applying the lock, allowing potential post-ROM code to provision higher order hash slots.
 
-> **Note:** In the current version, the lock register remains mutable past the ROM; therefore, the runtime firmware must be trusted to not overwrite the lock and corrupt the hashes.
+> **Note:** On 2.1 the lock register remains mutable past ROM, so runtime firmware must be trusted not to overwrite it. On 2.2 the lock registers are write-one-to-set: later software can add locks, but cannot clear them by writing the registers. Provisioning mode skips setting these locks; it does not clear locks that are already set.
 
 
 ### Warm Reset Considerations

@@ -18,6 +18,12 @@ fn run() -> ! {
         .intr_block_rf_notif0_intr_en_r
         .modify(mci::bits::Notif0IntrEnT::NotifMbox0CmdAvailEn::SET);
 
+    // The MCU holds the lock of the mailbox after a reset, and a requester
+    // cannot take it until the MCU has released the mailbox.
+    mci.registers
+        .mcu_mbox0_csr_mbox_execute
+        .write(mci::bits::MboxExecute::Execute::CLEAR);
+
     mci.caliptra_boot_go();
 
     // This is used to tell the hardware model it is ready to start testing
@@ -32,7 +38,7 @@ fn run() -> ! {
         while notif0.read(mci::bits::Notif0IntrT::NotifMbox0CmdAvailSts) == 0 {
             // Wait for a request from the SoC.
         }
-        notif0.modify(mci::bits::Notif0IntrT::NotifMbox0CmdAvailSts::SET);
+        notif0.write(mci::bits::Notif0IntrT::NotifMbox0CmdAvailSts::SET);
         let cmd = mci.registers.mcu_mbox0_csr_mbox_cmd.get();
 
         let dlen = &mci.registers.mcu_mbox0_csr_mbox_dlen;

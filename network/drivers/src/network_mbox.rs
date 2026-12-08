@@ -143,13 +143,20 @@ impl NetworkMboxDriver<'_> {
 
     /// Write data to the mailbox SRAM from an iterator.
     fn write_sram_data(&self, data: impl Iterator<Item = u32>, dw_len: usize, dlen: usize) {
-        for (i, dword) in data.take(dw_len).enumerate() {
+        for (i, (reg, dword)) in self
+            .regs
+            .network_mbox_sram
+            .iter()
+            .zip(data)
+            .take(dw_len)
+            .enumerate()
+        {
             // If this is the last dword and dlen is not 4-byte aligned, mask it.
             if i == dw_len - 1 && !dlen.is_multiple_of(4) {
                 let mask = (1u32 << (dlen % 4 * 8)) - 1;
-                self.regs.network_mbox_sram[i].set(dword & mask);
+                reg.set(dword & mask);
             } else {
-                self.regs.network_mbox_sram[i].set(dword);
+                reg.set(dword);
             }
         }
     }

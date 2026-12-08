@@ -16,6 +16,8 @@ pub enum Capability {
     MboxStatusCompletion,
     NumericSvnFloors,
     NamedSocIfcConfig,
+    DedicatedItrngConfig,
+    VendorPkHashLockMasks,
 }
 
 impl Capability {
@@ -28,6 +30,8 @@ impl Capability {
         Self::MboxStatusCompletion,
         Self::NumericSvnFloors,
         Self::NamedSocIfcConfig,
+        Self::DedicatedItrngConfig,
+        Self::VendorPkHashLockMasks,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -40,6 +44,8 @@ impl Capability {
             Self::MboxStatusCompletion => "mbox-status-completion",
             Self::NumericSvnFloors => "numeric-svn-floors",
             Self::NamedSocIfcConfig => "named-soc-ifc-config",
+            Self::DedicatedItrngConfig => "dedicated-itrng-config",
+            Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
         }
     }
 }
@@ -61,6 +67,8 @@ impl HardwareRevision {
                 Capability::MboxStatusCompletion,
                 Capability::NumericSvnFloors,
                 Capability::NamedSocIfcConfig,
+                Capability::DedicatedItrngConfig,
+                Capability::VendorPkHashLockMasks,
             ],
         }
     }
@@ -206,6 +214,8 @@ mod tests {
                 MboxStatusCompletion,
                 NumericSvnFloors,
                 NamedSocIfcConfig,
+                DedicatedItrngConfig,
+                VendorPkHashLockMasks,
             ]
         );
         for revision in [HardwareRevision::V2_1, HardwareRevision::Latest] {
@@ -223,6 +233,10 @@ mod tests {
             );
             assert_eq!(
                 revision.supports(NamedSocIfcConfig),
+                revision == HardwareRevision::Latest
+            );
+            assert_eq!(
+                revision.supports(VendorPkHashLockMasks),
                 revision == HardwareRevision::Latest
             );
         }

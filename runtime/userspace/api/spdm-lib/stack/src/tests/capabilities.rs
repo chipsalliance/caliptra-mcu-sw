@@ -15,7 +15,7 @@ use std::vec::Vec;
 mod support;
 use support::{TestHashState, TestIo, TestPal};
 
-fn capabilities_request(
+pub(super) fn capabilities_request(
     version: SpdmVersion,
     param1: u8,
     ext_flags: u16,

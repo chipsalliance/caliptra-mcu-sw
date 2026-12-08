@@ -10,9 +10,9 @@ use caliptra_mcu_spdm_codec::{
     CHUNK_ATTR_LAST_CHUNK, LARGE_RESPONSE_SIZE_FIELD_SIZE, SECURED_MSG_HDR_SIZE,
 };
 use caliptra_mcu_spdm_traits::{
-    MeasurementInfo, SigningInput, SpdmPalAlloc, SpdmPalAsymAlgo, SpdmPalCertStore, SpdmPalHash,
-    SpdmPalHashAlgo, SpdmPalIo, SpdmPalIoKind, SpdmPalIoTransport, SpdmPalMeasurements,
-    SpdmPalSessionCrypto, SPDM_NONCE_LEN,
+    MeasurementInfo, PersistedSession, SigningInput, SpdmPalAlloc, SpdmPalAsymAlgo,
+    SpdmPalCertStore, SpdmPalHash, SpdmPalHashAlgo, SpdmPalIo, SpdmPalIoKind, SpdmPalIoTransport,
+    SpdmPalMeasurements, SpdmPalSessionCrypto, SpdmPalSessionStore, SPDM_NONCE_LEN,
 };
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
@@ -150,6 +150,11 @@ pub struct TestPal {
     pub hash_finishes: RefCell<Vec<Vec<u8>>>,
     pub aead_decrypt_error: Cell<Option<McuErrorCode>>,
     pub last_aead_decrypt_sequence: Cell<Option<u64>>,
+    pub persisted_sessions: RefCell<Vec<PersistedSession<u8>>>,
+    pub persisted_vca: RefCell<Option<TestHashState>>,
+    pub retain_session: Cell<bool>,
+    pub save_session_error: Cell<Option<McuErrorCode>>,
+    pub update_seq_error: Cell<Option<McuErrorCode>>,
 }
 
 /// Signing input captured by [`TestPal::sign`], owned so tests can assert on it
@@ -198,6 +203,11 @@ impl Default for TestPal {
             hash_finishes: RefCell::new(Vec::new()),
             aead_decrypt_error: Cell::new(None),
             last_aead_decrypt_sequence: Cell::new(None),
+            persisted_sessions: RefCell::new(Vec::new()),
+            persisted_vca: RefCell::new(None),
+            retain_session: Cell::new(true),
+            save_session_error: Cell::new(None),
+            update_seq_error: Cell::new(None),
         }
     }
 }
@@ -736,6 +746,98 @@ impl SpdmPalSessionCrypto for TestPal {
     ) -> McuResult<Self::Key> {
         ciphertext.fill(0x6b);
         Ok(1)
+    }
+}
+
+impl SpdmPalSessionStore for TestPal {
+    fn retain_session(&self, _session_id: u32) -> bool {
+        self.retain_session.get()
+    }
+
+    fn save_session(&self, session: &PersistedSession<Self::Key>) -> McuResult<u16> {
+        if let Some(err) = self.save_session_error.get() {
+            return Err(err);
+        }
+        let mut sessions = self.persisted_sessions.borrow_mut();
+        let slot = if let Some(existing) = sessions
+            .iter_mut()
+            .find(|s| s.session_id == session.session_id)
+        {
+            let slot = existing.slot;
+            let mut updated = session.clone();
+            updated.slot = slot;
+            *existing = updated;
+            slot
+        } else {
+            let mut free_slot = 0u16;
+            while sessions.iter().any(|s| s.slot == free_slot) {
+                free_slot += 1;
+            }
+            let mut stored = session.clone();
+            stored.slot = free_slot;
+            sessions.push(stored);
+            free_slot
+        };
+        if self.persisted_vca.borrow().is_none() {
+            *self.persisted_vca.borrow_mut() = Some(TestHashState {
+                digest: [0u8; SHA384_DIGEST_SIZE],
+                bytes: Vec::new(),
+            });
+        }
+        Ok(slot)
+    }
+
+    fn save_vca(&self, vca: &Self::State) -> McuResult<()> {
+        *self.persisted_vca.borrow_mut() = Some(vca.clone());
+        Ok(())
+    }
+
+    fn update_seq_numbers(&self, slot: u16, request_seq: u64, response_seq: u64) -> McuResult<()> {
+        if let Some(err) = self.update_seq_error.get() {
+            return Err(err);
+        }
+        let mut sessions = self.persisted_sessions.borrow_mut();
+        let entry = sessions
+            .iter_mut()
+            .find(|s| s.slot == slot)
+            .ok_or(mcu_error::codes::INVARIANT)?;
+        entry.request_seq = request_seq;
+        entry.response_seq = response_seq;
+        Ok(())
+    }
+
+    fn remove_session(&self, slot: u16, session_id: u32) -> McuResult<()> {
+        let mut sessions = self.persisted_sessions.borrow_mut();
+        let Some(pos) = sessions
+            .iter()
+            .position(|s| s.slot == slot && s.session_id == session_id)
+        else {
+            return Err(mcu_error::codes::INVARIANT);
+        };
+        sessions.remove(pos);
+        Ok(())
+    }
+
+    fn clear_sessions(&self) -> McuResult<()> {
+        self.persisted_sessions.borrow_mut().clear();
+        *self.persisted_vca.borrow_mut() = None;
+        Ok(())
+    }
+
+    fn restore_sessions(
+        &self,
+        out: &mut [Option<PersistedSession<Self::Key>>],
+    ) -> McuResult<usize> {
+        let sessions = self.persisted_sessions.borrow();
+        let count = sessions.len().min(out.len());
+        for (slot, entry) in out.iter_mut().zip(sessions.iter()).take(count) {
+            *slot = Some(entry.clone());
+        }
+        Ok(count)
+    }
+
+    fn restore_vca(&self) -> McuResult<Option<Self::State>> {
+        Ok(self.persisted_vca.borrow().clone())
     }
 }
 

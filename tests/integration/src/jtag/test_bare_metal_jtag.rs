@@ -10,6 +10,10 @@ mod test {
     use crate::jtag::test::{connect_mcu_tap, ss_setup};
     use crate::test::finish_runtime_hw_model;
 
+    /// Steps that empty both UART FIFOs of the FPGA wrapper: each holds 8192 characters and a
+    /// step reads up to 16 from each.
+    const UART_DRAIN_STEPS: usize = 1024;
+
     #[test]
     fn test_bare_metal_jtag_sideload() {
         let mut model = ss_setup(
@@ -46,7 +50,12 @@ mod test {
 
         // the ROM throws an error and the sim attempts to exit due to the lack
         // of MCU runtime firmware. This is not relevant to us, as we are about
-        // to jump to our sideloaded binary, so clear the error and exit status
+        // to jump to our sideloaded binary, so clear the error and exit status.
+        // First process the UART output that is still queued in the FPGA: a failure
+        // marker handled after the clear would set the exit status again.
+        for _ in 0..UART_DRAIN_STEPS {
+            model.step();
+        }
         model.clear_mci_fw_fatal_error();
         model.output().clear_exit_status();
 

@@ -45,6 +45,8 @@ pub mod debug_unlock;
 #[cfg(feature = "fpga_realtime")]
 pub mod flash_ctrl;
 mod fpga_regs;
+#[cfg(all(feature = "fpga_realtime", hw_rev = "latest"))]
+pub mod fpga_ulpi_usb;
 #[cfg(all(feature = "fpga_realtime", feature = "usb"))]
 pub mod fpga_usb;
 #[cfg(feature = "fpga_realtime")]
@@ -254,9 +256,17 @@ pub struct InitParams<'a> {
     /// Use the MCU recovery interface for network-provided firmware.
     pub network_boot: bool,
 
+    /// Route emulated Caliptra recovery register/DMA events through Device 0.
+    /// Does not initialize USB or supply images; incompatible with I3C boot.
+    #[cfg(hw_rev = "latest")]
+    pub usb_recovery: bool,
+
     /// When true, the emulator pre-sets the `FC_FIPS_ZEROZATION_STS` register
     /// so that MCU ROM detects FIPS zeroization on cold boot.
     pub fips_zeroization: bool,
+
+    /// Initial MCU generic input straps. Leave boot-control bits to the model.
+    pub initial_mcu_generic_input_wires: [u32; 2],
 
     /// Override the default AXI user that the model uses to access the Caliptra SoC interface.
     pub caliptra_soc_axi_user: Option<u32>,
@@ -356,7 +366,10 @@ impl Default for InitParams<'_> {
             rom_callback: None,
             flash_boot: false,
             network_boot: false,
+            #[cfg(hw_rev = "latest")]
+            usb_recovery: false,
             fips_zeroization: false,
+            initial_mcu_generic_input_wires: [0; 2],
             caliptra_soc_axi_user: None,
             force_fuse_owner_pk_hash: false,
             active_i3c1: false,
@@ -433,6 +446,15 @@ pub trait McuHwModel {
     /// `InitParams::log_otp_dai` is set. Empty otherwise, and by default.
     fn take_otp_dai_log(&mut self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Latch Core hardware-fatal status bits for ROM response tests, without
+    /// corrupting memory. Models without fault-injection support return an error.
+    fn inject_caliptra_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        bail!(
+            "Caliptra hardware-fatal injection {mask:#x} is unsupported by {}",
+            self.type_name()
+        );
     }
 
     fn read_dot_flash(&self) -> Vec<u8>;
@@ -664,19 +686,16 @@ pub trait McuHwModel {
 
     /// Send a command to the mailbox but don't wait for the response
     fn start_mailbox_execute(&mut self, cmd: u32, buf: &[u8]) -> Result<()> {
-        // Read to acquire the lock (true when lock is successfully acquired)
-        let mut acquired = false;
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(5) {
-            if self.mcu_manager().mbox0().mbox_lock().read().lock() {
-                acquired = true;
-                break;
-            }
+        // A read of the lock register returns 0 when the read takes the lock and 1 when the lock
+        // is held. The MCU holds the lock from a reset until its firmware releases the mailbox,
+        // and the lock stays held while the hardware clears the SRAM after a release.
+        let mut timeout_cycles = 40000000; // The limit of finish_mailbox_execute
+        while self.mcu_manager().mbox0().mbox_lock().read().lock() {
             self.step();
-        }
-
-        if !acquired {
-            bail!("Mailbox lock is not set");
+            timeout_cycles -= 1;
+            if timeout_cycles == 0 {
+                bail!("Timed out waiting for the MCU mailbox lock");
+            }
         }
 
         println!(

@@ -362,6 +362,9 @@ mod test {
         let mut hw = start_command_authorized_runtime(TestParams {
             feature: Some(TEST_FEATURE),
             rom_feature: ocp_lock_en.then_some("ocp-lock"),
+            initial_mcu_generic_input_wires: crate::runtime::vendor_pk_hash_provisioning_test_wires(
+                Some(suite),
+            ),
             custom_caliptra_fw: (!ocp_lock_en).then(caliptra_fw_svn7),
             ocp_lock_en,
             otp_memory,

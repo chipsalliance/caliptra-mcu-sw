@@ -7,15 +7,14 @@ use caliptra_mcu_spdm_codec::{
     IDE_KM_PROTOCOL_ID,
 };
 
-use caliptra_mcu_spdm_codec::errors::{
-    SPDM_INVALID_REQUEST, SPDM_UNSPECIFIED, SPDM_UNSUPPORTED_REQUEST,
-};
-use caliptra_mcu_spdm_errors::VDM_NO_RESPONSE;
 use caliptra_mcu_spdm_traits::{
     McuResult, SpdmPalAlloc, SpdmPalIo, SpdmVdmBackend, VdmRegistry, VdmResponse, VdmResponseBuffer,
 };
 
-use super::{handle_tdisp_protocol_payload, pci_sig_envelope_matches, tdisp, TDISP_PROTOCOL_ID};
+use super::{
+    handle_tdisp_protocol_payload, pci_sig_envelope_matches, tdisp, TDISP_PROTOCOL_ID,
+    VDM_BUFFER_TOO_SMALL, VDM_INVALID_REQUEST, VDM_NO_RESPONSE, VDM_UNSUPPORTED_REQUEST,
+};
 
 mod commands;
 mod driver;
@@ -52,15 +51,13 @@ impl<D: IdeDriver> IdeKmResponder<D> {
         Alloc: SpdmPalAlloc,
     {
         let mut reader = WireReader::new(req);
-        let hdr = *reader
-            .read::<IdeKmHdr>()
-            .map_err(|_| SPDM_INVALID_REQUEST)?;
-        let command = IdeKmCommand::from_u8(hdr.object_id).ok_or(SPDM_INVALID_REQUEST)?;
+        let hdr = *reader.read::<IdeKmHdr>().map_err(|_| VDM_INVALID_REQUEST)?;
+        let command = IdeKmCommand::from_u8(hdr.object_id).ok_or(VDM_INVALID_REQUEST)?;
 
         // Decode object ID, check the command payload length, then reject
         // response-only object IDs.
         if reader.remaining() != command.payload_len() {
-            return Err(SPDM_INVALID_REQUEST);
+            return Err(VDM_INVALID_REQUEST);
         }
 
         let mut writer = WireWriter::new(rsp);
@@ -77,7 +74,7 @@ impl<D: IdeDriver> IdeKmResponder<D> {
             IdeKmCommand::KeySetStop => {
                 commands::handle_key_set_stop(&self.driver, scratch, &mut reader, &mut writer).await
             }
-            _ => Err(SPDM_INVALID_REQUEST),
+            _ => Err(VDM_INVALID_REQUEST),
         }
     }
 }
@@ -120,7 +117,7 @@ impl<D: IdeDriver> PciSigIdeKmVdm<D> {
         Alloc: SpdmPalAlloc,
     {
         let Some((protocol_out, ide_out)) = out.split_first_mut() else {
-            return Err(SPDM_UNSPECIFIED);
+            return Err(VDM_BUFFER_TOO_SMALL);
         };
         *protocol_out = protocol_id;
         let ide_len = self.ide_km.handle_request(req, ide_out, scratch).await?;
@@ -209,7 +206,7 @@ where
         Io: SpdmPalIo,
     {
         let Some((&protocol_id, payload)) = req.split_first() else {
-            return Err(SPDM_INVALID_REQUEST);
+            return Err(VDM_INVALID_REQUEST);
         };
         match protocol_id {
             IDE_KM_PROTOCOL_ID => self.ide_km.handle_request(req, rsp).await,
@@ -218,7 +215,7 @@ where
                 handle_tdisp_protocol_payload(&self.tdisp, protocol_id, payload, inline, alloc)
                     .await
             }
-            _ => Err(SPDM_UNSUPPORTED_REQUEST),
+            _ => Err(VDM_UNSUPPORTED_REQUEST),
         }
     }
 }
@@ -1093,7 +1090,7 @@ mod tests {
 
         assert_eq!(
             block_on(responder.handle_request(&[0xff], &mut rsp, scratch())).unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
         assert_eq!(
             block_on(responder.handle_request(
@@ -1102,7 +1099,7 @@ mod tests {
                 scratch()
             ))
             .unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
     }
 
@@ -1136,7 +1133,7 @@ mod tests {
                 scratch()
             ))
             .unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
         assert_eq!(
             block_on(responder.handle_request(
@@ -1145,7 +1142,7 @@ mod tests {
                 scratch()
             ))
             .unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
     }
 
@@ -1157,7 +1154,7 @@ mod tests {
 
         assert_eq!(
             block_on(responder.handle_request(&req, &mut rsp, scratch())).unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
     }
 }

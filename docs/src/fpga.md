@@ -85,6 +85,41 @@ can still limit physical-board concurrency.
 
 Follow the [2.1 FPGA instructions](../../hw/rev-2_1/fpga/README.md) or [latest FPGA instructions](../../hw/latest/fpga/README.md) on building and loading a bitstream. The [2.1 workflow](../../.github/workflows/bitstream-build_2.1.yml) and [2.2 workflow](../../.github/workflows/bitstream-build_2.2.yml) call the [shared bitstream build](../../.github/workflows/bitstream-build.yml) with the hardware version, repository, ref/SHA, FPGA and RTL paths, and target branch. Both callers support manual runs.
 
+### HTG-940 development ROM
+
+For standalone HTG-940 development on latest/2.2, build only the MCU ROM with:
+
+```shell
+CALIPTRA_HW_REV=latest cargo xtask rom-build --platform fpga --features htg940
+```
+
+This opt-in feature selects USB recovery, initializes vendor-hash slot 0 through
+FPGA OTP backing RAM at `0xB0080000` plus the generated fuse offset, and supplies
+no DOT flash backend. It installs the fixed development signing-key hash only
+when the slot is zero, accepts an existing matching hash, and fails on a
+different hash or failed readback. This is not physical OTP provisioning and
+must not be used with production hardware or different signing keys.
+
+On latest/2.2, this standalone development variant also owns the empty boot-time
+stash handoff. After Core ROM is mailbox-ready and out of reset, its platform
+hook verifies that no measurement slots are populated, asserts `END_STASH`, and
+verifies `STASH_BANK_STATUS.end_stash` before firmware recovery. Unexpected
+populated slots, inconsistent lock state, or failed readback halt with vendor
+error `0xf8540001`. This is not a general production measurement policy:
+platforms with early measurements must publish and lock their slots before
+finalizing the bank. Ordinary FPGA/2.1 ROM behavior is unchanged.
+
+The HTG variant uses a 3,600,000,000-cycle MCU recovery watchdog budget for GUI
+bring-up (60 seconds at 60 MHz) in production, manufacturing and debug states.
+Core watchdog settings and the ordinary FPGA MCU watchdog budget remain
+unchanged. No separate HTG fuse map, ROM repacking or hardware programming is
+performed by this build command.
+
+Latest FPGA CI bundles also include `mcu-test-rom-feature-htg940.bin` alongside
+the ordinary MCU ROM. This variant is not included in emulator or 2.1 bundles.
+See [hardware-assisted USB recovery](./rom.md#hardware-assisted-usb-recovery-22)
+for the common ROM behavior and platform prerequisites.
+
 ## FPGA bootstrap
 
 The FPGA needs to be bootstrapped each time it is booted. This ensures that the kernel modules we use in this repo are present.

@@ -40,6 +40,13 @@ every cold boot. These are read by MCU ROM from OTP, transformed if needed,
 and written to Caliptra's `FUSE_*` registers or `SS_STRAP_GENERIC[*]` /
 `CPTRA_I_TRNG_*` registers.
 
+On 2.2, the named OTP-controller layout and firmware-feature configuration
+are also required, but are platform configuration rather than additional
+OTP fuse storage. See the [fuse and configuration
+handoff](rom.md#fuse-and-configuration-handoff) for programming order and
+warm-reset behavior, and the [numeric SVN word
+layout](svn.md#core-register-handoff-on-22) for the OTP-to-register conversion.
+
 | Fuse | Logical size | Notes |
 |---|---|---|
 | `CPTRA_CORE_VENDOR_PK_HASH_{0..N}` | 384 bits each | One slot active per boot; reference map has 16 slots |
@@ -53,7 +60,7 @@ and written to Caliptra's `FUSE_*` registers or `SS_STRAP_GENERIC[*]` /
 | `CPTRA_CORE_MLDSA_REVOCATION_{0..N}` | 4 bits each | Per-slot MLDSA key revocation bitmask |
 | `CPTRA_SS_MANUF_DEBUG_UNLOCK_TOKEN` | 512 bits | Manufacturing debug unlock token (provision to all-zeros if unused) |
 | `CPTRA_CORE_IDEVID_CERT_IDEVID_ATTR` | 512 bits used (768 bits allocated) | IDevID certificate attributes. The Caliptra register array is 24×u32 (96 B), but Caliptra ROM only consumes the first 16 entries (64 B): `Flags` (1), ECC `SubjectKeyId` (5), MLDSA `SubjectKeyId` (5), `UeidType` (1), `ManufacturerSerialNumber` (4). The remaining 8 u32 are reserved |
-| `cptra_itrng_health_test_window_size` | 16 bits | Written to `SS_STRAP_GENERIC[2]` bits\[15:0\] |
+| `cptra_itrng_health_test_window_size` | 16 bits | ES0 window, written to `CPTRA_I_TRNG_ENTROPY_CONFIG_2` on 2.2 or `SS_STRAP_GENERIC[2]` bits\[15:0\] on 2.1 |
 | `cptra_itrng_entropy_config_0` | 32 bits | Written to `CPTRA_I_TRNG_ENTROPY_CONFIG_0` |
 | `cptra_itrng_entropy_config_1` | 32 bits | Written to `CPTRA_I_TRNG_ENTROPY_CONFIG_1` |
 | `owner_soc_manifest_min_svn` | 64 OTP bits | Owner manifest minimum SVN (0-64); decoded to numeric `FUSE_SOC_MANIFEST_SVN[2]` on 2.2, or `SS_STRAP_GENERIC[3][15:8]` on 2.1, on full subsystem cold boot |
@@ -163,14 +170,21 @@ transformation from raw OTP bytes to written value. ✓ = Caliptra core fuse reg
 - **`CPTRA_SS_PROD_DEBUG_UNLOCK_PKS_{0..7}`** ✓ → `MCI_PROD_DEBUG_UNLOCK_PK_HASH_REG[0..95]`:
   raw u32 × 12 per hash (8 hashes)
 
-- **`cptra_itrng_health_test_window_size`** ✓ → `SS_STRAP_GENERIC[2]` bits\[15:0\]. `Single{bits:16}` raw u16. Bit\[31\] of the same word is
-  the bypass mode flag (from ROM parameters, not OTP).
+- **`cptra_itrng_health_test_window_size`** ✓ → `CPTRA_I_TRNG_ENTROPY_CONFIG_2.FIPS_WINDOW_SIZE` on 2.2
+  or `SS_STRAP_GENERIC[2]` bits\[15:0\] on 2.1. `Single{bits:16}` raw u16.
+  The ES0 bypass flag and optional 2.2 single-bit lane selection come from
+  ROM parameters, not OTP.
 
 - **`cptra_itrng_entropy_config_0`** ✓ →
   `CPTRA_I_TRNG_ENTROPY_CONFIG_0`: `Single{bits:32}` raw u32.
 
 - **`cptra_itrng_entropy_config_1`** ✓ →
   `CPTRA_I_TRNG_ENTROPY_CONFIG_1`: `Single{bits:32}` raw u32.
+
+The reference fuse map does not allocate ES1 settings. On 2.2, a dual-iTRNG
+platform can supply its qualified ES1 settings through
+`RomParameters::itrng_es1_config`. Without a profile, MCU ROM leaves ES1
+registers untouched, so values left at reset use Core ROM defaults.
 
 - **`owner_soc_manifest_min_svn`** ✓ → `FUSE_SOC_MANIFEST_SVN[2]` on 2.2
   (`CALIPTRA_HW_REV=latest`): count programmed bits in the 64-bit OTP counter

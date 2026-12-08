@@ -2,7 +2,7 @@
 
 # Immutable caliptra-sw commits. The submodule gitlink defaults to latest.
 # 2.1 preserves main-2.1's Core baseline. Latest pins caliptra-2.2-dev
-# after merging the functional backports in chipsalliance/caliptra-sw#4444.
+# with the dedicated entropy configuration handoff (chipsalliance/caliptra-sw#4448).
 [versions]
 "2.1" = "757b7445b18483d624612f03b195cbff2b415963"
-latest = "dd76cbc0efd8bab57e9105bbda40cb3c6e71ea44"
+latest = "9c4d5473dc0f6e6136f52dc7b61cf1c9b59bf8c2"

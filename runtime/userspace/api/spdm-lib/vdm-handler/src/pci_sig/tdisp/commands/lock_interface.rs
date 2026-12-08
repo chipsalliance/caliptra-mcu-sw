@@ -2,7 +2,7 @@
 
 //! LOCK_INTERFACE command handler.
 
-use caliptra_mcu_spdm_codec::errors::SPDM_UNSPECIFIED;
+use crate::pci_sig::VDM_BUFFER_TOO_SMALL;
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
 use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder};
@@ -29,9 +29,9 @@ where
 
     let nonce = out
         .get_mut(TDISP_HEADER_LEN..TDISP_HEADER_LEN + START_INTERFACE_NONCE_SIZE)
-        .ok_or(SPDM_UNSPECIFIED)?;
+        .ok_or(VDM_BUFFER_TOO_SMALL)?;
     let nonce: &mut [u8; START_INTERFACE_NONCE_SIZE] =
-        nonce.try_into().map_err(|_| SPDM_UNSPECIFIED)?;
+        nonce.try_into().map_err(|_| VDM_BUFFER_TOO_SMALL)?;
     if tdisp
         .driver
         .generate_start_interface_nonce(scratch, nonce)

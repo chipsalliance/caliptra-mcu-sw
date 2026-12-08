@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::iter;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use thiserror::Error;
@@ -57,15 +57,32 @@ pub fn lc_token_to_words(bytes: &[u8; 16]) -> [u32; 4] {
     out_words
 }
 
-/// Read the LC state.
-pub fn read_lc_state(tap: &mut OpenOcdJtagTap) -> Result<LifecycleControllerState> {
-    // Check the LCC is initialized and ready.
-    let lcc_status = tap.read_reg(&LcCtrlReg::Status)?;
-    if LcCtrlStatus::from_bits_truncate(lcc_status)
-        != LcCtrlStatus::INITIALIZED | LcCtrlStatus::READY
-    {
-        bail!(LccUtilError::NotInitialized(lcc_status));
+/// Longest wait for the LCC to report that it is initialized and ready after a reset.
+const LCC_INIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Waits until the LCC is initialized and ready, which takes a moment after a reset.
+fn wait_for_initialized(tap: &mut OpenOcdJtagTap) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let lcc_status = tap.read_reg(&LcCtrlReg::Status)?;
+        if LcCtrlStatus::from_bits_truncate(lcc_status)
+            == LcCtrlStatus::INITIALIZED | LcCtrlStatus::READY
+        {
+            return Ok(());
+        }
+        if start.elapsed() > LCC_INIT_TIMEOUT {
+            bail!(LccUtilError::NotInitialized(lcc_status));
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Read the LC state.
+///
+/// Waits up to `LCC_INIT_TIMEOUT` for the LCC to be initialized and ready, and fails with
+/// `LccUtilError::NotInitialized` if it is not by then.
+pub fn read_lc_state(tap: &mut OpenOcdJtagTap) -> Result<LifecycleControllerState> {
+    wait_for_initialized(tap)?;
 
     // Read the state register.
     let lc_state = LifecycleControllerState::from(tap.read_reg(&LcCtrlReg::LcState)?);
@@ -74,18 +91,14 @@ pub fn read_lc_state(tap: &mut OpenOcdJtagTap) -> Result<LifecycleControllerStat
 }
 
 /// Perform an LC transition.
+///
+/// Waits up to `LCC_INIT_TIMEOUT` for the LCC to be initialized and ready before it starts.
 pub fn lc_transition(
     tap: &mut OpenOcdJtagTap,
     target_lc_state: LifecycleControllerState,
     token: Option<[u32; 4]>,
 ) -> Result<LifecycleControllerState> {
-    // Check the LCC is initialized and ready.
-    let lcc_status = tap.read_reg(&LcCtrlReg::Status)?;
-    if LcCtrlStatus::from_bits_truncate(lcc_status)
-        != LcCtrlStatus::INITIALIZED | LcCtrlStatus::READY
-    {
-        bail!(LccUtilError::NotInitialized(lcc_status));
-    }
+    wait_for_initialized(tap)?;
 
     // Attempt to claim the LC transition mutex if it has not been claimed yet.
     const MULTI_TRUE: u32 = 0x96;
