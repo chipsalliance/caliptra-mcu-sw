@@ -22,9 +22,15 @@
 //! counts (16 bytes, little-endian). Schedule OUT, poll ready, then IN; this
 //! is a one-packet echo, not streaming/high-bandwidth qualification.
 
+use super::ep0::needs_zlp;
+use super::hw::{
+    ACTIVE, DISABLED, EP0_IN_OFFSET as IN_OFFSET, EP0_OUT_OFFSET as OUT_OFFSET,
+    EP0_PACKET_SIZE as PACKET_SIZE, SETUP_OFFSET, STALL, TOGGLE_RESET,
+};
 use super::*;
-use tock_registers::interfaces::ReadWriteable;
-use usb_combo::bits::CaliptraCtrl;
+use tock_registers::interfaces::{ReadWriteable, Writeable};
+use usb_combo::bits::{CaliptraCtrl, ConfigT};
+use zerocopy::IntoBytes;
 
 #[cfg(test)]
 const BULK_OUT: usize = 4;
@@ -38,7 +44,6 @@ const RESPONSE_MAX: usize = 2048;
 const TRACE_CAPACITY: usize = 32;
 const TRACE_WORDS: usize = 16;
 const TOGGLE: u32 = 1 << 27;
-const TOGGLE_RESET: u32 = 1 << 28;
 const ENDPOINT_TYPE: u32 = 1 << 26;
 // Bit 27 selects interrupt behavior when T=1; TR no longer loads it as a toggle.
 const INTERRUPT_TYPE: u32 = ENDPOINT_TYPE | (1 << 27);
@@ -256,7 +261,7 @@ impl UsbStressDriver {
     }
 
     pub fn initialize(&mut self) -> Result<(), UsbError> {
-        let params = &self.driver.params;
+        let params = &self.driver.hw.params;
         if params.packet_memory.usb_dev0_mem.len() * 4 < BULK_IN_BUFFER + BULK_MAX
             || (&*params.packet_memory as *const _ as usize) & 0x1ffff
                 > 0x20000 - BULK_IN_BUFFER - BULK_MAX
@@ -282,8 +287,8 @@ impl UsbStressDriver {
     }
 
     fn packet_size(&self) -> usize {
-        if !self.driver.params.force_full_speed
-            && (self.driver.params.registers.dev0_csr_devcmdstat.get() >> 22) & 3 == 2
+        if !self.driver.hw.params.force_full_speed
+            && (self.driver.hw.params.registers.dev0_csr_devcmdstat.get() >> 22) & 3 == 2
         {
             512
         } else {
@@ -294,6 +299,7 @@ impl UsbStressDriver {
     fn physical_endpoints(&self) -> u32 {
         // INTSTAT[30:31] are frame/device events, not endpoint completions.
         self.driver
+            .hw
             .params
             .registers
             .dev0_csr_config
@@ -325,7 +331,7 @@ impl UsbStressDriver {
         if !self.trace_enabled || self.trace_count == TRACE_CAPACITY {
             return Ok(());
         }
-        let regs = self.driver.params.registers;
+        let regs = self.driver.hw.params.registers;
         let record = [
             self.trace_count as u32,
             event,
@@ -335,12 +341,12 @@ impl UsbStressDriver {
             regs.dev0_csr_inten.get(),
             regs.dev0_csr_epskip.get(),
             regs.dev0_csr_eptoggle.get(),
-            self.driver.read_word(self.descriptor_index(false))?,
-            self.driver.read_word(self.descriptor_index(true))?,
-            self.driver.read_word(BULK_OUT_BUFFER / 4)?,
-            self.driver.read_word(BULK_OUT_BUFFER / 4 + 1)?,
-            self.driver.read_word(BULK_IN_BUFFER / 4)?,
-            self.driver.read_word(BULK_IN_BUFFER / 4 + 1)?,
+            self.driver.hw.read_word(self.descriptor_index(false))?,
+            self.driver.hw.read_word(self.descriptor_index(true))?,
+            self.driver.hw.read_word(BULK_OUT_BUFFER / 4)?,
+            self.driver.hw.read_word(BULK_OUT_BUFFER / 4 + 1)?,
+            self.driver.hw.read_word(BULK_IN_BUFFER / 4)?,
+            self.driver.hw.read_word(BULK_IN_BUFFER / 4 + 1)?,
             regs.dev0_csr_devcmdstat.get(),
             caliptra_mcu_romtime::mcycle() as u32,
         ];
@@ -368,12 +374,12 @@ impl UsbStressDriver {
             1,
             1,
             0,
-            if self.driver.params.self_powered {
+            if self.driver.hw.params.self_powered {
                 0xc0
             } else {
                 0x80
             },
-            self.driver.params.max_power_2ma,
+            self.driver.hw.params.max_power_2ma,
             9,
             4,
             0,
@@ -454,6 +460,7 @@ impl UsbStressDriver {
             let mut word = [0; 4];
             word[..chunk.len()].copy_from_slice(chunk);
             self.driver
+                .hw
                 .write_word(offset / 4 + index, u32::from_le_bytes(word))?;
         }
         Ok(())
@@ -461,7 +468,7 @@ impl UsbStressDriver {
 
     fn buffer_read(&self, offset: usize, bytes: &mut [u8]) -> Result<(), UsbError> {
         for (index, chunk) in bytes.chunks_mut(4).enumerate() {
-            let word = self.driver.read_word(offset / 4 + index)?.to_le_bytes();
+            let word = self.driver.hw.read_word(offset / 4 + index)?.to_le_bytes();
             chunk.copy_from_slice(&word[..chunk.len()]);
         }
         Ok(())
@@ -473,8 +480,10 @@ impl UsbStressDriver {
         } else {
             (0, OUT_OFFSET)
         };
-        self.driver
-            .write_word(descriptor, self.driver.descriptor(offset, length)? | ACTIVE)
+        self.driver.hw.write_word(
+            descriptor,
+            self.driver.hw.descriptor(offset, length, PACKET_SIZE)? | ACTIVE,
+        )
     }
 
     fn endpoint_type_bits(&self, input: bool) -> u32 {
@@ -529,12 +538,12 @@ impl UsbStressDriver {
         } else {
             BULK_OUT_BUFFER
         };
-        let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
+        let base = self.driver.hw.descriptor(offset, 0, BULK_MAX)?;
         // PR199 treats T=1/TR=1/RF=0 as interrupt and resets DATA0.
         // Keep it inactive until NAK/EPTOGGLE confirms reset, then drop TR.
-        self.driver.write_word(
+        self.driver.hw.write_word(
             self.descriptor_index(input),
-            (address as u32 >> 6) | ENDPOINT_TYPE | TOGGLE_RESET,
+            base | ENDPOINT_TYPE | TOGGLE_RESET,
         )?;
         self.toggle_reset_pending[usize::from(input)] = true;
         self.update_nak_interrupts();
@@ -546,20 +555,20 @@ impl UsbStressDriver {
             let direction = usize::from(input);
             let bit = self.endpoint_bit(input);
             if self.toggle_reset_pending[direction]
-                && self.driver.params.registers.dev0_csr_intstat.get() & bit != 0
-                && self.driver.params.registers.dev0_csr_eptoggle.get() & bit == 0
+                && self.driver.hw.params.registers.dev0_csr_intstat.get() & bit != 0
+                && self.driver.hw.params.registers.dev0_csr_eptoggle.get() & bit == 0
             {
                 let offset = if input {
                     BULK_IN_BUFFER
                 } else {
                     BULK_OUT_BUFFER
                 };
-                let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
-                self.driver.write_word(
+                let base = self.driver.hw.descriptor(offset, 0, BULK_MAX)?;
+                self.driver.hw.write_word(
                     self.descriptor_index(input),
-                    (address as u32 >> 6) | self.endpoint_type_bits(input),
+                    base | self.endpoint_type_bits(input),
                 )?;
-                self.driver.params.registers.dev0_csr_intstat.set(bit);
+                self.driver.hw.params.registers.dev0_csr_intstat.set(bit);
                 self.nak_reset_events = self.nak_reset_events.wrapping_add(1);
                 self.toggle_reset_pending[direction] = false;
                 self.update_nak_interrupts();
@@ -573,14 +582,15 @@ impl UsbStressDriver {
         let descriptor = self.descriptor_index(input);
         let bit = self.endpoint_bit(input);
         if self.armed[direction] {
-            self.driver.params.registers.dev0_csr_epskip.set(bit);
-            self.driver.wait(
-                || self.driver.params.registers.dev0_csr_epskip.get() & bit == 0,
+            self.driver.hw.params.registers.dev0_csr_epskip.set(bit);
+            self.driver.hw.wait(
+                || self.driver.hw.params.registers.dev0_csr_epskip.get() & bit == 0,
                 UsbError::CancellationTimeout,
             )?;
         }
-        self.driver.params.registers.dev0_csr_intstat.set(bit);
+        self.driver.hw.params.registers.dev0_csr_intstat.set(bit);
         self.driver
+            .hw
             .write_word(descriptor, DISABLED | self.endpoint_reset_bits(input))?;
         self.armed[direction] = false;
         if self.toggle_reset_pending[direction] {
@@ -605,15 +615,11 @@ impl UsbStressDriver {
         } else {
             (self.descriptor_index(false), BULK_OUT_BUFFER)
         };
-        if length > BULK_MAX {
-            return Err(UsbError::InvalidPacketMemory);
-        }
-        let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
-        let state = self.endpoint_state_bits(input, self.driver.read_word(descriptor)?);
-        self.driver.write_word(
-            descriptor,
-            (address as u32 >> 6) | ((length as u32) << 11) | ACTIVE | state,
-        )?;
+        let base = self.driver.hw.descriptor(offset, length, BULK_MAX)?;
+        let state = self.endpoint_state_bits(input, self.driver.hw.read_word(descriptor)?);
+        self.driver
+            .hw
+            .write_word(descriptor, base | ACTIVE | state)?;
         self.armed[direction] = true;
         if input {
             self.in_length = length;
@@ -628,13 +634,12 @@ impl UsbStressDriver {
         } else {
             (self.descriptor_index(false), BULK_OUT_BUFFER)
         };
-        let word = self.driver.read_word(descriptor)?;
+        let word = self.driver.hw.read_word(descriptor)?;
         if word & DISABLED != 0 {
-            let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
-            self.driver.write_word(
-                descriptor,
-                (address as u32 >> 6) | self.endpoint_state_bits(input, word),
-            )?;
+            let base = self.driver.hw.descriptor(offset, 0, BULK_MAX)?;
+            self.driver
+                .hw
+                .write_word(descriptor, base | self.endpoint_state_bits(input, word))?;
         }
         Ok(())
     }
@@ -646,8 +651,8 @@ impl UsbStressDriver {
         let packet = self.packet_size();
         self.poll_toggle_resets()?;
         if self.armed[1]
-            && self.driver.params.registers.dev0_csr_intstat.get() & self.endpoint_bit(true) != 0
-            && self.driver.read_word(self.descriptor_index(true))? & ACTIVE == 0
+            && self.driver.hw.params.registers.dev0_csr_intstat.get() & self.endpoint_bit(true) != 0
+            && self.driver.hw.read_word(self.descriptor_index(true))? & ACTIVE == 0
         {
             self.trace_event(6)?;
             self.armed[1] = false;
@@ -655,40 +660,43 @@ impl UsbStressDriver {
             self.counters[1] = self.counters[1].wrapping_add(self.in_length as u32);
             self.counters[3] = self.counters[3].wrapping_add(1);
             self.driver
+                .hw
                 .params
                 .registers
                 .dev0_csr_intstat
                 .set(self.endpoint_bit(true));
         }
         if self.armed[0]
-            && self.driver.params.registers.dev0_csr_intstat.get() & self.endpoint_bit(false) != 0
-            && self.driver.read_word(self.descriptor_index(false))? & ACTIVE == 0
+            && self.driver.hw.params.registers.dev0_csr_intstat.get() & self.endpoint_bit(false)
+                != 0
+            && self.driver.hw.read_word(self.descriptor_index(false))? & ACTIVE == 0
         {
             self.trace_event(4)?;
             self.armed[0] = false;
-            let residual = (self.driver.read_word(self.descriptor_index(false))? >> 11) & 0x7fff;
+            let residual = (self.driver.hw.read_word(self.descriptor_index(false))? >> 11) & 0x7fff;
             let received = packet
                 .checked_sub(residual as usize)
                 .ok_or(UsbError::InvalidPacketMemory)?;
             self.counters[0] = self.counters[0].wrapping_add(received as u32);
             self.counters[2] = self.counters[2].wrapping_add(1);
             for offset in (0..received).step_by(4) {
-                let word = self.driver.read_word((BULK_OUT_BUFFER + offset) / 4)?;
+                let word = self.driver.hw.read_word((BULK_OUT_BUFFER + offset) / 4)?;
                 let count = (received - offset).min(4);
                 self.sink_data[offset..offset + count]
                     .copy_from_slice(&word.to_le_bytes()[..count]);
             }
             self.sink_length = received;
             self.driver
+                .hw
                 .params
                 .registers
                 .dev0_csr_intstat
                 .set(self.endpoint_bit(false));
             if self.mode == 1 {
                 for index in 0..received.div_ceil(4) {
-                    self.driver.write_word(
+                    self.driver.hw.write_word(
                         BULK_IN_BUFFER / 4 + index,
-                        self.driver.read_word(BULK_OUT_BUFFER / 4 + index)?,
+                        self.driver.hw.read_word(BULK_OUT_BUFFER / 4 + index)?,
                     )?;
                 }
                 self.loopback_pending = true;
@@ -699,7 +707,7 @@ impl UsbStressDriver {
         if !self.halted[1] && !self.armed[1] && !self.toggle_reset_pending[1] {
             if self.mode == 0 {
                 for index in 0..packet / 4 {
-                    self.driver.write_word(BULK_IN_BUFFER / 4 + index, 0)?;
+                    self.driver.hw.write_word(BULK_IN_BUFFER / 4 + index, 0)?;
                 }
                 self.arm_bulk(true, packet.min(self.source_length))?;
             } else if self.loopback_pending {
@@ -725,7 +733,7 @@ impl UsbStressDriver {
             ControlAction::Standard(Action::Address(address)) => {
                 self.driver.address = address;
                 self.driver.command(true, 0);
-                if self.driver.params.enable_logs {
+                if self.driver.hw.params.enable_logs {
                     caliptra_mcu_romtime::println!("[usb-stress] Address set to {}", address);
                 }
             }
@@ -765,6 +773,7 @@ impl UsbStressDriver {
                 if halted {
                     self.cancel_bulk_endpoint(input)?;
                     self.driver
+                        .hw
                         .write_word(descriptor, STALL | self.endpoint_reset_bits(input))?;
                     if input && self.mode == 1 {
                         if !self.toggle_reset_pending[0] {
@@ -776,11 +785,12 @@ impl UsbStressDriver {
                     self.start_toggle_reset(input)?;
                 } else if self.halted[direction] {
                     self.driver
+                        .hw
                         .write_word(descriptor, self.endpoint_reset_bits(input))?;
                 } else {
                     // Reset DATA0 without abandoning a queued transfer.
-                    let word = self.driver.read_word(descriptor)?;
-                    self.driver.write_word(
+                    let word = self.driver.hw.read_word(descriptor)?;
+                    self.driver.hw.write_word(
                         descriptor,
                         (word & !(TOGGLE | TOGGLE_RESET)) | self.endpoint_reset_bits(input),
                     )?;
@@ -820,9 +830,9 @@ impl UsbStressDriver {
                 1 if value == 0x100 && index == 0 => {
                     let descriptor = DeviceDescriptor::ocp(
                         0x200,
-                        self.driver.params.vendor_id,
-                        self.driver.params.product_id,
-                        self.driver.params.device_revision,
+                        self.driver.hw.params.vendor_id,
+                        self.driver.hw.params.product_id,
+                        self.driver.hw.params.device_revision,
                         0,
                         0,
                         0,
@@ -833,7 +843,7 @@ impl UsbStressDriver {
                 kind @ (2 | 7)
                     if value & 0xff == 0
                         && index == 0
-                        && (kind == 2 || !self.driver.params.force_full_speed) =>
+                        && (kind == 2 || !self.driver.hw.params.force_full_speed) =>
                 {
                     let length = self.configuration_descriptor(kind);
                     return Ok(Response::Read(length));
@@ -969,7 +979,7 @@ impl UsbStressDriver {
                 // LE u32s: version, mask, pending, set_seen, clear_seen, saved/restored
                 // enables, NAK resets. Synthetic EP0/frame/device events are excluded.
                 if self.alternate == 0 {
-                    let regs = self.driver.params.registers;
+                    let regs = self.driver.hw.params.registers;
                     let mask = ((1u32 << self.physical_endpoints()) - 1) << 2;
                     let enabled = regs.dev0_csr_inten.get();
                     regs.dev0_csr_inten.set(0);
@@ -1016,6 +1026,7 @@ impl UsbStressDriver {
                 // Observation only; no SOF injection or frame-rate qualification.
                 let frame = self
                     .driver
+                    .hw
                     .params
                     .registers
                     .dev0_csr_info
@@ -1063,7 +1074,7 @@ impl UsbStressDriver {
             _ => {}
         }
         let reply = request(
-            &self.driver.params,
+            &self.driver.hw.params,
             setup,
             self.driver.address,
             self.driver.configuration,
@@ -1076,26 +1087,31 @@ impl UsbStressDriver {
         }
     }
 
+    fn stall_ep0(&self) -> Result<UsbPoll, UsbError> {
+        self.driver.ep0.stall(&self.driver.hw)?;
+        Ok(UsbPoll::Stalled)
+    }
+
     fn setup(&mut self) -> Result<UsbPoll, UsbError> {
         let mut bytes = [0; 8];
         self.buffer_read(SETUP_OFFSET, &mut bytes)?;
         let setup: SetupPacket = zerocopy::transmute!(bytes);
-        self.driver.cancel()?;
+        self.driver.ep0.cancel(&self.driver.hw)?;
         match self.request(&setup) {
             Ok(Response::Status(action)) => {
-                self.driver.arm(true, 0)?;
+                self.driver.hw.arm_ep0(true, 0)?;
                 self.control = ControlStage::StatusIn(action);
             }
             Ok(Response::Read(total)) => {
                 let requested = usize::from(setup.data_length());
                 let total = total.min(requested);
                 if requested == 0 {
-                    self.driver.arm(true, 0)?;
+                    self.driver.hw.arm_ep0(true, 0)?;
                     self.control = ControlStage::StatusIn(ControlAction::Standard(Action::None));
                 } else {
                     let sent = total.min(PACKET_SIZE);
                     self.buffer_write(IN_OFFSET, &self.data[..sent])?;
-                    self.driver.arm(true, sent)?;
+                    self.driver.hw.arm_ep0(true, sent)?;
                     self.control = ControlStage::Read {
                         total,
                         sent,
@@ -1106,7 +1122,7 @@ impl UsbStressDriver {
             }
             Ok(Response::Write(total)) => {
                 let armed = total.min(PACKET_SIZE);
-                self.driver.arm(false, armed)?;
+                self.driver.hw.arm_ep0(false, armed)?;
                 self.control = ControlStage::Write {
                     total,
                     received: 0,
@@ -1115,7 +1131,7 @@ impl UsbStressDriver {
             }
             Err(UsbError::UnsupportedRequest) => {
                 self.control = ControlStage::Idle;
-                let result = self.driver.stall()?;
+                let result = self.stall_ep0()?;
                 self.driver.command(true, DevcmdstatT::Setup::SET.value);
                 return Ok(result);
             }
@@ -1132,10 +1148,10 @@ impl UsbStressDriver {
                 sent,
                 requested,
                 zlp,
-            } if self.driver.params.registers.dev0_csr_intstat.get() & 2 != 0
-                && self.driver.read_word(2)? & ACTIVE == 0 =>
+            } if self.driver.hw.params.registers.dev0_csr_intstat.get() & 2 != 0
+                && self.driver.hw.read_word(2)? & ACTIVE == 0 =>
             {
-                self.driver.params.registers.dev0_csr_intstat.set(2);
+                self.driver.hw.params.registers.dev0_csr_intstat.set(2);
                 if sent < total {
                     let next = (total - sent).min(PACKET_SIZE);
                     self.buffer_write(IN_OFFSET, &self.data[sent..sent + next])?;
@@ -1155,7 +1171,7 @@ impl UsbStressDriver {
                         zlp: false,
                     };
                 } else {
-                    self.driver.arm(false, PACKET_SIZE)?;
+                    self.driver.hw.arm_ep0(false, PACKET_SIZE)?;
                     self.control = ControlStage::StatusOut;
                 }
                 Ok(UsbPoll::Progress)
@@ -1164,21 +1180,21 @@ impl UsbStressDriver {
                 total,
                 received,
                 armed,
-            } if self.driver.params.registers.dev0_csr_intstat.get() & 1 != 0
-                && self.driver.read_word(0)? & ACTIVE == 0 =>
+            } if self.driver.hw.params.registers.dev0_csr_intstat.get() & 1 != 0
+                && self.driver.hw.read_word(0)? & ACTIVE == 0 =>
             {
-                self.driver.params.registers.dev0_csr_intstat.set(1);
-                let residual = (self.driver.read_word(0)? >> 11) & 0x7fff;
+                self.driver.hw.params.registers.dev0_csr_intstat.set(1);
+                let residual = (self.driver.hw.read_word(0)? >> 11) & 0x7fff;
                 if residual != 0 {
                     self.control = ControlStage::Idle;
-                    return self.driver.stall();
+                    return self.stall_ep0();
                 }
                 let mut packet = [0; PACKET_SIZE];
                 self.buffer_read(OUT_OFFSET, &mut packet[..armed])?;
                 self.data[received..received + armed].copy_from_slice(&packet[..armed]);
                 let received = received + armed;
                 if received == total {
-                    self.driver.arm(true, 0)?;
+                    self.driver.hw.arm_ep0(true, 0)?;
                     self.control = ControlStage::StatusIn(ControlAction::Store(total));
                 } else {
                     let armed = (total - received).min(PACKET_SIZE);
@@ -1192,22 +1208,22 @@ impl UsbStressDriver {
                 Ok(UsbPoll::Progress)
             }
             ControlStage::StatusOut
-                if self.driver.params.registers.dev0_csr_intstat.get() & 1 != 0
-                    && self.driver.read_word(0)? & ACTIVE == 0 =>
+                if self.driver.hw.params.registers.dev0_csr_intstat.get() & 1 != 0
+                    && self.driver.hw.read_word(0)? & ACTIVE == 0 =>
             {
-                self.driver.params.registers.dev0_csr_intstat.set(1);
-                if (self.driver.read_word(0)? >> 11) & 0x7fff != PACKET_SIZE as u32 {
+                self.driver.hw.params.registers.dev0_csr_intstat.set(1);
+                if (self.driver.hw.read_word(0)? >> 11) & 0x7fff != PACKET_SIZE as u32 {
                     self.control = ControlStage::Idle;
-                    return self.driver.stall();
+                    return self.stall_ep0();
                 }
                 self.control = ControlStage::Idle;
                 Ok(UsbPoll::Progress)
             }
             ControlStage::StatusIn(action)
-                if self.driver.params.registers.dev0_csr_intstat.get() & 2 != 0
-                    && self.driver.read_word(2)? & ACTIVE == 0 =>
+                if self.driver.hw.params.registers.dev0_csr_intstat.get() & 2 != 0
+                    && self.driver.hw.read_word(2)? & ACTIVE == 0 =>
             {
-                self.driver.params.registers.dev0_csr_intstat.set(2);
+                self.driver.hw.params.registers.dev0_csr_intstat.set(2);
                 self.control = ControlStage::Idle;
                 self.apply(action)
             }
@@ -1221,11 +1237,12 @@ impl UsbStressDriver {
             return Err(UsbError::NotInitialized);
         }
         self.driver
+            .hw
             .params
             .registers
             .dev0_csr_intstat
             .set(usb_combo::bits::IntstatT::DevInt::SET.value);
-        let command = self.driver.params.registers.dev0_csr_devcmdstat.get();
+        let command = self.driver.hw.params.registers.dev0_csr_devcmdstat.get();
         let changes = command & (DevcmdstatT::DconC::SET.value | DevcmdstatT::DsusC::SET.value);
         if changes != 0 {
             let clear = DevcmdstatT::Setup::SET.value
@@ -1233,6 +1250,7 @@ impl UsbStressDriver {
                 | DevcmdstatT::DsusC::SET.value
                 | DevcmdstatT::DresC::SET.value;
             self.driver
+                .hw
                 .params
                 .registers
                 .dev0_csr_devcmdstat
@@ -1245,12 +1263,12 @@ impl UsbStressDriver {
         if !self.driver.initialized {
             return Err(UsbError::NotInitialized);
         }
-        let command = self.driver.params.registers.dev0_csr_devcmdstat.get();
+        let command = self.driver.hw.params.registers.dev0_csr_devcmdstat.get();
         if command & DevcmdstatT::VbusDebounced::SET.value == 0 {
             if !self.driver.connected {
                 return Ok(UsbPoll::Idle);
             }
-            self.driver.cancel()?;
+            self.driver.ep0.cancel(&self.driver.hw)?;
             self.reset_bulk()?;
             self.driver.connected = false;
             self.driver.address = 0;
@@ -1261,14 +1279,14 @@ impl UsbStressDriver {
             return Ok(UsbPoll::Disconnected);
         }
         if command & DevcmdstatT::DresC::SET.value != 0 {
-            self.driver.cancel()?;
+            self.driver.ep0.cancel(&self.driver.hw)?;
             self.reset_bulk()?;
             self.driver.address = 0;
             self.driver.configuration = 0;
             self.reset_session();
             self.driver.connected = true;
             self.driver.command(true, DevcmdstatT::DresC::SET.value);
-            if self.driver.params.enable_logs {
+            if self.driver.hw.params.enable_logs {
                 caliptra_mcu_romtime::println!("[usb-stress] Bus reset");
             }
             return Ok(UsbPoll::BusReset);
@@ -1278,13 +1296,13 @@ impl UsbStressDriver {
         }
         let mut event = UsbPoll::Idle;
         if matches!(self.control, ControlStage::StatusIn(_))
-            && self.driver.read_word(2)? & ACTIVE == 0
-            && self.driver.params.registers.dev0_csr_intstat.get() & 2 != 0
+            && self.driver.hw.read_word(2)? & ACTIVE == 0
+            && self.driver.hw.params.registers.dev0_csr_intstat.get() & 2 != 0
         {
             event = self.poll_control()?;
         }
         self.poll_bulk()?;
-        if self.driver.params.registers.dev0_csr_devcmdstat.get() & DevcmdstatT::Setup::SET.value
+        if self.driver.hw.params.registers.dev0_csr_devcmdstat.get() & DevcmdstatT::Setup::SET.value
             != 0
         {
             self.setup()

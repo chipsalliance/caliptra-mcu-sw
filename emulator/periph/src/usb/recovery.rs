@@ -22,6 +22,8 @@ use std::sync::mpsc::{Receiver, Sender};
 const FIFO_DEPTH: usize = 64;
 const MAX_DMA_BYTES: u32 = 1024 * 1024;
 const FIFO_DATA: u8 = 0x2f;
+/// CALIPTRA_SETUP_DEBUG: accepted SETUP generation and OCP ownership.
+const SETUP_DEBUG: usize = 0x208 / 4;
 
 /// Opt-in observations of the existing hardware recovery path, not injected data.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,7 +60,7 @@ enum Transfer {
 }
 
 pub(super) struct Recovery {
-    registers: [u32; 130],
+    registers: [u32; 131],
     transfer: Transfer,
     fifo: VecDeque<u32>,
     accepted: u32,
@@ -76,7 +78,7 @@ pub(super) struct Recovery {
 
 impl Default for Recovery {
     fn default() -> Self {
-        let mut registers = [0; 130];
+        let mut registers = [0; 131];
         registers[1] = 0x2050_434f;
         registers[2] = 0x5643_4552;
         registers[3] = 0x1a9a_0101;
@@ -279,7 +281,21 @@ impl Recovery {
         self.transfer = Transfer::Stall;
     }
 
+    /// Accept a SETUP and return whether OCP Recovery claims it.
     pub(super) fn setup(&mut self, setup: &[u8]) -> bool {
+        let claimed = self.claim(setup);
+        let generation = self.registers[SETUP_DEBUG].wrapping_add(1) & 0xfff;
+        self.registers[SETUP_DEBUG] = generation | u32::from(claimed) << 12;
+        claimed
+    }
+
+    /// Device 0 bus reset or disconnect.
+    pub(super) fn bus_reset(&mut self) {
+        self.abort();
+        self.registers[SETUP_DEBUG] = 0;
+    }
+
+    fn claim(&mut self, setup: &[u8]) -> bool {
         self.abort();
         if self.registers[0x200 / 4] & 1 != 0
             || !matches!(setup[0], 0x21 | 0xa1)
