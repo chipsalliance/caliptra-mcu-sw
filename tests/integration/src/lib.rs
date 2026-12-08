@@ -246,7 +246,9 @@ mod test {
                     format!("mcu_rom_prebuilt_{}.bin", safe_name)
                 };
                 let output = target_binary(&filename);
-                if !output.exists() {
+                // A file left by a run with another bundle or hardware revision is replaced.
+                let up_to_date = std::fs::read(&output).is_ok_and(|old| old == rom_data);
+                if !up_to_date {
                     if let Some(parent) = output.parent() {
                         std::fs::create_dir_all(parent).ok();
                     }

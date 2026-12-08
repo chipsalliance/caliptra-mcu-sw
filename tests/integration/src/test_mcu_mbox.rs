@@ -247,7 +247,12 @@ pub mod test {
         // sending a command over mbox0. If this host service is not running to process
         // the read, the MCU will hold the mailbox lock forever, causing the integration
         // test thread to time out waiting for the lock.
-        crate::test_fpga_flash_ctrl::test::run_imaginary_flash_controller_service(mci_ptr);
+        // The flash file outlives a test run, so write the contents this test expects: an
+        // erased flash with the seeded log entries.
+        crate::test_fpga_flash_ctrl::test::run_imaginary_flash_controller_service_with_log(
+            mci_ptr,
+            caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES,
+        );
         let caliptra_runtime_version = hw
             .caliptra_soc_manager()
             .soc_ifc()
@@ -257,10 +262,10 @@ pub mod test {
         let core_req = CoreReqHeader {
             chksum: calc_checksum(CommandId::CAPABILITIES.into(), &[]),
         };
-        let core_resp = hw
-            .caliptra_mailbox_execute(CommandId::CAPABILITIES.into(), core_req.as_bytes())
-            .expect("Core CAPABILITIES command failed")
-            .expect("Core CAPABILITIES returned no response");
+        // The MCU runtime uses the Caliptra mailbox while it starts, so the lock can be held.
+        let core_resp =
+            crate::runtime::core_request(&mut hw, CommandId::CAPABILITIES, core_req.as_bytes())
+                .expect("Core CAPABILITIES command failed");
         let core_capabilities = CapabilitiesResp::read_from_bytes(&core_resp)
             .expect("invalid Core CAPABILITIES response")
             .capabilities;
@@ -1038,8 +1043,9 @@ pub mod test {
                     .map_err(|_| ())?;
                 assert_eq!(resp_hdr.data_len as usize, req_len);
 
-                // Check random data generated is non-zero for lengths > 0
-                if req_len > 0 {
+                // Check random data generated is non-zero. Short outputs are skipped: a single
+                // random byte is zero once in 256 runs.
+                if req_len >= 16 {
                     let random_data = &resp[VAR_HEADER_SIZE..VAR_HEADER_SIZE + req_len];
                     assert!(
                         random_data.iter().copied().reduce(|a, b| (a | b)).unwrap() != 0,

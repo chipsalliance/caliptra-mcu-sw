@@ -778,7 +778,6 @@ impl McuHwModel for ModelFpgaRealtime {
             assert!(self
                 .mci_boot_milestones()
                 .contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE));
-            caliptra_mcu_testing_common::set_runtime_started(true);
             // turn off recovery
             self.base.recovery_started = false;
             println!("Resetting I3C controller");
@@ -788,6 +787,9 @@ impl McuHwModel for ModelFpgaRealtime {
                 ctrl.ready.set(false);
             }
             self.base.i3c_controller().unwrap().configure();
+            // Test threads start to use the I3C bus when they see this flag, so set it only
+            // after the controller has been set up again.
+            caliptra_mcu_testing_common::set_runtime_started(true);
         } else {
             // ROM-only mode: wait for recovery to deliver firmware, but don't
             // assert FIRMWARE_BOOT_FLOW_COMPLETE since the ROM may stay in a
