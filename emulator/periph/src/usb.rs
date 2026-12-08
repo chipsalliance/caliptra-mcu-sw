@@ -133,7 +133,7 @@ impl Default for DeviceState {
 impl DeviceState {
     fn reset_bus(&mut self, speed: LpcipUsbSpeed) {
         if let Some(recovery) = &mut self.recovery {
-            recovery.abort();
+            recovery.bus_reset();
         }
         self.speed = if self.command & (1 << 21) != 0 {
             LpcipUsbSpeed::Full
@@ -297,7 +297,7 @@ impl DeviceState {
     fn connection_changed(&mut self, was_connected: bool) {
         if was_connected && !self.link_connected() {
             if let Some(recovery) = &mut self.recovery {
-                recovery.abort();
+                recovery.bus_reset();
             }
             self.command |= CONNECT_CHANGE;
             self.intstat |= DEVICE_INTERRUPT;
@@ -997,6 +997,7 @@ impl UsbComboPeripheral for UsbCombo {
     recovery_register!(typed read_recovery_vendor, write_recovery_vendor, Vendor, 0x100);
     recovery_register!(typed read_recovery_caliptra_ctrl, write_recovery_caliptra_ctrl, CaliptraCtrl, 0x200);
     recovery_register!(typed read_recovery_caliptra_status, CaliptraStatus, 0x204);
+    recovery_register!(typed read_recovery_caliptra_setup_debug, CaliptraSetupDebug, 0x208);
     recovery_register!(read_recovery_window_pad, 0x7fc);
 
     forward_register!(
