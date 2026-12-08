@@ -3,6 +3,8 @@
 extern crate std;
 use super::*;
 
+const KEEP_CLOCK: u32 = DevcmdstatT::ForceNeedclk::SET.value;
+
 fn driver() -> UsbStressDriver {
     let params = super::super::tests::params();
     let mut driver = UsbStressDriver::new(params);
@@ -12,6 +14,7 @@ fn driver() -> UsbStressDriver {
     driver.driver.configuration = 1;
     driver
         .driver
+        .hw
         .params
         .registers
         .dev0_csr_devcmdstat
@@ -42,15 +45,18 @@ fn secondary_initialization_leaves_shared_recovery_hub_and_phy_untouched() {
     assert_eq!(registers.recovery_caliptra_ctrl.get(), 0);
     assert_eq!(registers.hub_control.get(), 0x1234);
     assert_eq!(registers.hub_ulpidebug.get(), 0x5678);
-    driver.driver.params.enable_hub = true;
-    assert_eq!(driver.driver.validate(), Err(UsbError::InvalidParameters));
+    driver.driver.hw.params.enable_hub = true;
+    assert_eq!(
+        driver.driver.hw.validate(),
+        Err(UsbError::InvalidParameters)
+    );
 }
 
 #[test]
 fn stress_descriptors_keep_ep0_64_and_select_bulk_packet_size_by_speed() {
     let mut driver = driver();
     for (speed, packet) in [(1, 64u16), (2, 512)] {
-        let register = &driver.driver.params.registers.dev0_csr_devcmdstat;
+        let register = &driver.driver.hw.params.registers.dev0_csr_devcmdstat;
         register.set((register.get() & !(3 << 22)) | (speed << 22));
         for (kind, size) in [(2, packet), (7, 576 - packet)] {
             assert!(matches!(
@@ -76,7 +82,7 @@ fn source_sink_and_short_loopback_use_distinct_nonoverlapping_buffers() {
     driver.poll_bulk().unwrap();
     assert!(driver.armed.iter().all(|&armed| armed));
     assert_eq!(
-        (driver.driver.read_word(BULK_IN).unwrap() >> 11) & 0x7fff,
+        (driver.driver.hw.read_word(BULK_IN).unwrap() >> 11) & 0x7fff,
         512
     );
     let mut data = [1; 512];
@@ -87,18 +93,24 @@ fn source_sink_and_short_loopback_use_distinct_nonoverlapping_buffers() {
     driver.mode = 1;
     driver
         .driver
+        .hw
         .write_word(BULK_OUT, DISABLED | TOGGLE_RESET)
         .unwrap();
     driver
         .driver
+        .hw
         .write_word(BULK_IN, DISABLED | TOGGLE_RESET)
         .unwrap();
     driver.poll_bulk().unwrap();
     assert_eq!(driver.armed, [true, false]);
-    assert_eq!(driver.driver.read_word(BULK_IN).unwrap() & DISABLED, 0);
+    assert_eq!(driver.driver.hw.read_word(BULK_IN).unwrap() & DISABLED, 0);
     driver.buffer_write(BULK_OUT_BUFFER, b"short").unwrap();
-    driver.driver.write_word(BULK_OUT, (512 - 5) << 11).unwrap();
-    driver.driver.params.registers.dev0_csr_intstat.set(4);
+    driver
+        .driver
+        .hw
+        .write_word(BULK_OUT, (512 - 5) << 11)
+        .unwrap();
+    driver.driver.hw.params.registers.dev0_csr_intstat.set(4);
     driver.poll_bulk().unwrap();
     assert_eq!(driver.armed, [false, true]);
     let mut data = [0; 5];
@@ -107,8 +119,8 @@ fn source_sink_and_short_loopback_use_distinct_nonoverlapping_buffers() {
     assert_eq!(driver.in_length, 5);
     assert_eq!(driver.counters[0], 5);
     assert_eq!(&driver.sink_data[..driver.sink_length], b"short");
-    driver.driver.write_word(BULK_IN, 0).unwrap();
-    driver.driver.params.registers.dev0_csr_intstat.set(8);
+    driver.driver.hw.write_word(BULK_IN, 0).unwrap();
+    driver.driver.hw.params.registers.dev0_csr_intstat.set(8);
     driver.poll_bulk().unwrap();
     assert_eq!(driver.counters[1], 5);
     assert!(driver.armed[0]);
@@ -117,7 +129,7 @@ fn source_sink_and_short_loopback_use_distinct_nonoverlapping_buffers() {
 #[test]
 fn vbus_restoration_without_host_reset_does_not_resume_the_session() {
     let mut driver = driver();
-    let registers = driver.driver.params.registers;
+    let registers = driver.driver.hw.params.registers;
     driver.driver.connected = false;
     driver.driver.address = 0;
     driver.driver.configuration = 0;
@@ -171,15 +183,15 @@ fn clear_halt_resets_data0_without_disarming_a_nonhalted_transfer() {
     let mut driver = driver();
     driver.alternate = 1;
     driver.poll_bulk().unwrap();
-    let before = driver.driver.read_word(BULK_IN).unwrap() | TOGGLE;
-    driver.driver.write_word(BULK_IN, before).unwrap();
+    let before = driver.driver.hw.read_word(BULK_IN).unwrap() | TOGGLE;
+    driver.driver.hw.write_word(BULK_IN, before).unwrap();
     driver
         .apply(ControlAction::Halt {
             input: true,
             halted: false,
         })
         .unwrap();
-    let after = driver.driver.read_word(BULK_IN).unwrap();
+    let after = driver.driver.hw.read_word(BULK_IN).unwrap();
     assert_ne!(after & ACTIVE, 0);
     assert_ne!(after & TOGGLE_RESET, 0);
     assert_eq!(after & TOGGLE, 0);
@@ -220,25 +232,25 @@ fn control_write_is_committed_only_after_status_and_continuations_keep_toggle() 
         armed: 64,
     };
     driver.buffer_write(OUT_OFFSET, &[0x5a; 64]).unwrap();
-    driver.driver.write_word(0, 0).unwrap();
-    driver.driver.params.registers.dev0_csr_intstat.set(0);
+    driver.driver.hw.write_word(0, 0).unwrap();
+    driver.driver.hw.params.registers.dev0_csr_intstat.set(0);
     assert_eq!(driver.poll_control().unwrap(), UsbPoll::Idle);
     assert!(matches!(
         driver.control,
         ControlStage::Write { received: 0, .. }
     ));
-    driver.driver.params.registers.dev0_csr_intstat.set(1);
+    driver.driver.hw.params.registers.dev0_csr_intstat.set(1);
     driver.poll_control().unwrap();
-    assert_eq!(driver.driver.params.registers.dev0_csr_intstat.get(), 1);
+    assert_eq!(driver.driver.hw.params.registers.dev0_csr_intstat.get(), 1);
     assert_eq!(&driver.stored[..3], b"old");
-    assert_eq!(driver.driver.read_word(0).unwrap() & TOGGLE_RESET, 0);
+    assert_eq!(driver.driver.hw.read_word(0).unwrap() & TOGGLE_RESET, 0);
     driver.buffer_write(OUT_OFFSET, &[0x99]).unwrap();
-    driver.driver.write_word(0, 0).unwrap();
-    driver.driver.params.registers.dev0_csr_intstat.set(1);
+    driver.driver.hw.write_word(0, 0).unwrap();
+    driver.driver.hw.params.registers.dev0_csr_intstat.set(1);
     driver.poll_control().unwrap();
     assert_eq!(&driver.stored[..3], b"old");
-    driver.driver.write_word(2, 0).unwrap();
-    driver.driver.params.registers.dev0_csr_intstat.set(2);
+    driver.driver.hw.write_word(2, 0).unwrap();
+    driver.driver.hw.params.registers.dev0_csr_intstat.set(2);
     driver.poll_control().unwrap();
     assert_eq!(driver.stored_length, 65);
     assert_eq!(&driver.stored[..64], &[0x5a; 64]);
@@ -248,7 +260,7 @@ fn control_write_is_committed_only_after_status_and_continuations_keep_toggle() 
 #[test]
 fn interrupt_service_preserves_suspend_and_does_not_clear_setup_or_reset() {
     let mut driver = driver();
-    let registers = driver.driver.params.registers;
+    let registers = driver.driver.hw.params.registers;
     let command = registers.dev0_csr_devcmdstat.get()
         | DevcmdstatT::Dsus::SET.value
         | DevcmdstatT::DsusC::SET.value
