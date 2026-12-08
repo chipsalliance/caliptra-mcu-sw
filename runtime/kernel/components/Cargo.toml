@@ -18,6 +18,7 @@ caliptra-mcu-doe-transport.workspace = true
 caliptra-mcu-external-otp-driver.workspace = true
 caliptra-mcu-flash-driver.workspace = true
 caliptra-mcu-i3c-driver.workspace = true
+caliptra-mcu-usb-driver.workspace = true
 kernel.workspace = true
 caliptra-mcu-config.workspace = true
 caliptra-mcu-mbox-comm.workspace = true

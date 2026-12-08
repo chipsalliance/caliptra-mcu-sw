@@ -7,3 +7,4 @@ pub mod mux;
 pub mod recv;
 pub mod send;
 pub mod transport_binding;
+pub mod usb_binding;
