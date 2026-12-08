@@ -30,13 +30,6 @@ status without changing recovery state. Recovery follows the image indices
 requested by the device: 0 is Caliptra FMC/runtime, 1 is the SoC manifest, and 2 is
 MCU runtime. Empty, unrepresentable, or unsupported image inputs are errors.
 
-Interface discovery skips well-formed unrelated extra descriptors, including
-class-specific interface descriptors with other subtypes. The OCP Recovery
-functional descriptor (type `0x24`, subtype `0x01`) remains required and must
-pass the existing length, reserved-byte, transfer-limit, and version checks.
-Malformed descriptor framing and class-specific descriptors without a subtype
-are errors, not descriptors to skip.
-
 ## Transfer and failure contract
 
 OCP class reads request 64 bytes on the selected LPCIP hardware; response lengths
