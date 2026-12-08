@@ -66,7 +66,6 @@ pub struct MuxMCTPDriver<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> {
     sender_list: List<'a, MCTPTxState<'a, A, M>>,
     receiver_list: List<'a, MCTPRxState<'a>>,
     tx_pkt_buffer: TakeCell<'static, [u8]>, // Static buffer for tx packet.
-    rx_pkt_buffer: TakeCell<'static, [u8]>, //Static buffer for rx packet
     tx_owner: Cell<TxOwner>,
     clock: &'a A,
     deferred_call: DeferredCall,
@@ -79,7 +78,6 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MuxMCTPDriver<'a, A, M> {
         uuid: [u8; 16],
         mtu: usize,
         tx_pkt_buf: &'static mut [u8],
-        rx_pkt_buf: &'static mut [u8],
         clock: &'a A,
     ) -> MuxMCTPDriver<'a, A, M> {
         MuxMCTPDriver {
@@ -91,7 +89,6 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MuxMCTPDriver<'a, A, M> {
             sender_list: List::new(),
             receiver_list: List::new(),
             tx_pkt_buffer: TakeCell::new(tx_pkt_buf),
-            rx_pkt_buffer: TakeCell::new(rx_pkt_buf),
             tx_owner: Cell::new(TxOwner::Idle),
             clock,
             deferred_call: DeferredCall::new(),
@@ -381,16 +378,14 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> TransportTxClient for MuxMCT
 }
 
 impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> TransportRxClient for MuxMCTPDriver<'a, A, M> {
-    fn receive(&self, rx_buffer: &'static mut [u8], len: usize) {
-        let Some(packet) = rx_buffer.get(..len).filter(|packet| !packet.is_empty()) else {
+    fn receive(&self, packet: &[u8]) {
+        if packet.is_empty() {
             capsule_debug!("MCTP-MUX", "Invalid packet length. Dropping packet.");
-            self.rx_pkt_buffer.replace(rx_buffer);
             return;
-        };
+        }
 
         let (mctp_header, msg_type, payload_offset) = parse_packet(packet);
         let Some(payload) = packet.get(payload_offset..) else {
-            self.rx_pkt_buffer.replace(rx_buffer);
             return;
         };
         if let Some(msg_type) = msg_type {
@@ -419,13 +414,6 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> TransportRxClient for MuxMCT
         } else {
             self.process_packet(mctp_header, payload);
         }
-        self.rx_pkt_buffer.replace(rx_buffer);
-    }
-
-    fn write_expected(&self) {
-        if let Some(rx_buf) = self.rx_pkt_buffer.take() {
-            self.mctp_device.set_rx_buffer(rx_buf);
-        };
     }
 }
 
