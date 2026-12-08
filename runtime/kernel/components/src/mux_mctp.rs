@@ -22,7 +22,11 @@ use caliptra_mcu_capsules_runtime::mctp::mux::MuxMCTPDriver;
 use caliptra_mcu_capsules_runtime::mctp::transport_binding::{
     MCTPI3CBinding, MCTPTransportBinding,
 };
+use caliptra_mcu_capsules_runtime::mctp::usb_binding::{
+    MCTPUsbBinding, MCTP_USB_MAX_XFER_SIZE, MCTP_USB_TX_PACKET_SIZE,
+};
 use caliptra_mcu_i3c_driver::core::MAX_READ_WRITE_SIZE;
+use caliptra_mcu_usb_driver::hil::UsbBulkTarget;
 use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
 use core::mem::MaybeUninit;
 use kernel::component::Component;
@@ -86,6 +90,36 @@ impl<A: Alarm<'static>> MCTPMuxComponent<A> {
     }
 }
 
+const DEFAULT_LOCAL_EID: u8 = 0;
+
+fn finalize_mctp_mux<A: Alarm<'static>, M: MCTPTransportBinding<'static>>(
+    mctp_device: &'static M,
+    mux_alarm: &'static MuxAlarm<'static, A>,
+    uuid: [u8; 16],
+    alarm_slot: &'static mut MaybeUninit<VirtualMuxAlarm<'static, A>>,
+    tx_pkt_buffer: &'static mut [u8],
+    mux_slot: &'static mut MaybeUninit<MuxMCTPDriver<'static, VirtualMuxAlarm<'static, A>, M>>,
+) -> &'static MuxMCTPDriver<'static, VirtualMuxAlarm<'static, A>, M> {
+    let mtu = mctp_device.get_mtu_size();
+    let mux_mctp_alarm = alarm_slot.write(VirtualMuxAlarm::new(mux_alarm));
+    mux_mctp_alarm.setup();
+
+    let mux_mctp_driver = mux_slot.write(MuxMCTPDriver::new(
+        mctp_device,
+        DEFAULT_LOCAL_EID,
+        uuid,
+        mtu,
+        tx_pkt_buffer,
+        mux_mctp_alarm,
+    ));
+
+    mctp_device.set_tx_client(mux_mctp_driver);
+    mctp_device.set_rx_client(mux_mctp_driver);
+
+    mux_mctp_driver.register();
+    mux_mctp_driver
+}
+
 impl<A: Alarm<'static>> Component for MCTPMuxComponent<A> {
     type StaticInput = (
         &'static mut MaybeUninit<VirtualMuxAlarm<'static, A>>,
@@ -110,25 +144,96 @@ impl<A: Alarm<'static>> Component for MCTPMuxComponent<A> {
         self.i3c_target.set_tx_client(mctp_device);
         self.i3c_target.set_rx_client(mctp_device);
 
-        let mtu = mctp_device.get_mtu_size();
-        let local_eid = 0; // could be a default value or 0 until dynamically assigned
-
-        let mux_mctp_alarm = static_buffer.0.write(VirtualMuxAlarm::new(self.mux_alarm));
-        mux_mctp_alarm.setup();
-
-        let mux_mctp_driver = static_buffer.4.write(MuxMCTPDriver::new(
+        finalize_mctp_mux(
             mctp_device,
-            local_eid,
+            self.mux_alarm,
             self.uuid,
-            mtu,
+            static_buffer.0,
             tx_pkt_buffer,
-            mux_mctp_alarm,
-        ));
+            static_buffer.4,
+        )
+    }
+}
 
-        mctp_device.set_tx_client(mux_mctp_driver);
-        mctp_device.set_rx_client(mux_mctp_driver);
+#[macro_export]
+macro_rules! mctp_usb_mux_component_static {
+    ($A:ty $(,)?) => {{
+        use caliptra_mcu_capsules_runtime::mctp::mux::MuxMCTPDriver;
+        use caliptra_mcu_capsules_runtime::mctp::usb_binding::{
+            MCTPUsbBinding, MCTP_USB_MAX_XFER_SIZE, MCTP_USB_TX_PACKET_SIZE,
+        };
+        use capsules_core::virtualizers::virtual_alarm::VirtualMuxAlarm;
 
-        mux_mctp_driver.register();
-        mux_mctp_driver
+        let alarm = kernel::static_buf!(VirtualMuxAlarm<'static, $A>);
+        let tx_buffer = kernel::static_buf!([u8; MCTP_USB_TX_PACKET_SIZE]);
+        let rx_buffer = kernel::static_buf!([u8; MCTP_USB_MAX_XFER_SIZE]);
+        let mctp_usb_binding = kernel::static_buf!(MCTPUsbBinding<'static>);
+        let mux_mctp_driver = kernel::static_buf!(
+            MuxMCTPDriver<'static, VirtualMuxAlarm<'static, $A>, MCTPUsbBinding<'static>>
+        );
+        (
+            alarm,
+            tx_buffer,
+            rx_buffer,
+            mctp_usb_binding,
+            mux_mctp_driver,
+        )
+    }};
+}
+
+pub struct MCTPUsbMuxComponent<A: Alarm<'static> + 'static> {
+    usb_target: &'static dyn UsbBulkTarget<'static>,
+    mux_alarm: &'static MuxAlarm<'static, A>,
+    uuid: [u8; 16],
+}
+
+impl<A: Alarm<'static>> MCTPUsbMuxComponent<A> {
+    pub fn new(
+        usb_target: &'static dyn UsbBulkTarget<'static>,
+        mux_alarm: &'static MuxAlarm<'static, A>,
+    ) -> Self {
+        Self {
+            usb_target,
+            mux_alarm,
+            uuid: [0; 16],
+        }
+    }
+
+    pub fn with_uuid(mut self, uuid: [u8; 16]) -> Self {
+        self.uuid = uuid;
+        self
+    }
+}
+
+impl<A: Alarm<'static>> Component for MCTPUsbMuxComponent<A> {
+    type StaticInput = (
+        &'static mut MaybeUninit<VirtualMuxAlarm<'static, A>>,
+        &'static mut MaybeUninit<[u8; MCTP_USB_TX_PACKET_SIZE]>,
+        &'static mut MaybeUninit<[u8; MCTP_USB_MAX_XFER_SIZE]>,
+        &'static mut MaybeUninit<MCTPUsbBinding<'static>>,
+        &'static mut MaybeUninit<
+            MuxMCTPDriver<'static, VirtualMuxAlarm<'static, A>, MCTPUsbBinding<'static>>,
+        >,
+    );
+    type Output =
+        &'static MuxMCTPDriver<'static, VirtualMuxAlarm<'static, A>, MCTPUsbBinding<'static>>;
+
+    fn finalize(self, static_buffer: Self::StaticInput) -> Self::Output {
+        let tx_pkt_buffer = static_buffer.1.write([0; MCTP_USB_TX_PACKET_SIZE]);
+        let rx_pkt_buffer = static_buffer.2.write([0; MCTP_USB_MAX_XFER_SIZE]);
+        let mctp_device = static_buffer
+            .3
+            .write(MCTPUsbBinding::new(self.usb_target, rx_pkt_buffer));
+        self.usb_target.set_tx_client(mctp_device);
+        self.usb_target.set_rx_client(mctp_device);
+
+        finalize_mctp_mux(
+            mctp_device,
+            self.mux_alarm,
+            self.uuid,
+            static_buffer.0,
+            tx_pkt_buffer,
+            static_buffer.4,
+        )
     }
 }
