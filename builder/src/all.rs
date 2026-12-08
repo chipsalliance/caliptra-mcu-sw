@@ -846,7 +846,15 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                     }
                     features
                 } else {
-                    crate::features::EMULATOR_RUNTIME_TEST_FEATURES.to_vec()
+                    let mut features = crate::features::EMULATOR_RUNTIME_TEST_FEATURES.to_vec();
+                    if crate::hardware_revision()?
+                        == caliptra_mcu_hw_revision::HardwareRevision::Latest
+                    {
+                        features.extend_from_slice(
+                            crate::features::LATEST_EMULATOR_RUNTIME_TEST_FEATURES,
+                        );
+                    }
+                    features
                 }
             } else {
                 vec![]
