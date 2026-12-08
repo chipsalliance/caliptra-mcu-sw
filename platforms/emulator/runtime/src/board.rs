@@ -1079,8 +1079,14 @@ pub unsafe fn main() {
     // Storage layout constants: board owns the split, capsules derive capacity
     // from the slice length they receive.
     const DPE_STORE_SIZE: usize = 0x400; // 1 KiB → DPE Handle Store
+    #[cfg(not(feature = "test-spdm-session-retention"))]
     const PCR_STORE_SIZE: usize = 0xA00; // 2.5 KiB → Software PCR Store
-    const SPDM_STORE_SIZE: usize = 0x200; // 512 B → SPDM Persistent SRAM Store
+    #[cfg(not(feature = "test-spdm-session-retention"))]
+    const SPDM_STORE_SIZE: usize = 0x200; // 512 B → SPDM Persistent SRAM Store (1 session)
+    #[cfg(feature = "test-spdm-session-retention")]
+    const PCR_STORE_SIZE: usize = 0x800; // 2 KiB → Software PCR Store
+    #[cfg(feature = "test-spdm-session-retention")]
+    const SPDM_STORE_SIZE: usize = 0x400; // 1 KiB → SPDM Persistent SRAM Store (2 sessions)
     let (dpe_handle_store, pcr_store, spdm_state_store) = {
         let start = addr_of!(_sstorage) as *mut u8;
         let end = addr_of!(_estorage) as usize;

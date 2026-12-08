@@ -202,6 +202,7 @@ jobs:
           popd
           echo "SPDM_VALIDATOR_BIN=${GITHUB_WORKSPACE}/target/caliptra-util-host/debug/caliptra-spdm-validator" >> $GITHUB_ENV
           echo "OCP_DEV_IDENTITY_PROVISION_TOOL_BIN=${GITHUB_WORKSPACE}/target/caliptra-util-host/debug/ocp_dev_identity_provision_tool" >> $GITHUB_ENV
+          echo "SPDM_TEST_SESSION_RETENTION_BIN=${GITHUB_WORKSPACE}/target/caliptra-util-host/debug/spdm-test-session-retention" >> $GITHUB_ENV
 
       - name: Run Caliptra Util Host tests
         run: |
@@ -212,7 +213,7 @@ jobs:
       - name: Build validator test firmware bundle
         run: |
           cargo xtask all-build --output target/all-fw.zip --separate-runtimes \
-            --runtime-features test-caliptra-util-host-validator,test-caliptra-util-host-mctp-vdm-validator,test-caliptra-util-host-spdm-vdm-validator,test-mctp-spdm-set-certificate
+            --runtime-features test-caliptra-util-host-validator,test-caliptra-util-host-mctp-vdm-validator,test-caliptra-util-host-spdm-vdm-validator,test-mctp-spdm-set-certificate,test-spdm-session-retention
 
       - name: Run Caliptra Util Host validator tests
         env:
@@ -261,6 +262,13 @@ jobs:
         run: |
           cargo test --package caliptra-mcu-tests-integration --lib -- test_ocp_dev_identity_provision_tool::test::test_mctp_spdm_dip_export_csr_with_ocp_provision_tool --exact --nocapture --include-ignored
           cargo test --package caliptra-mcu-tests-integration --lib -- test_ocp_dev_identity_provision_tool::test::test_mctp_spdm_set_certificate_with_ocp_provision_tool --exact --nocapture --include-ignored
+          sccache --show-stats
+
+      - name: Run SPDM secure session retention tests
+        env:
+          CPTRA_FIRMWARE_BUNDLE: ${{ github.workspace }}/target/all-fw.zip
+        run: |
+          cargo test --package caliptra-mcu-tests-integration --lib -- test::test_spdm_session_retention --exact --nocapture --include-ignored
           sccache --show-stats
 
       - name: Upload test results and logs

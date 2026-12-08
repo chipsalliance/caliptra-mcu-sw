@@ -139,7 +139,7 @@ offset 152 : response_data_secret     [u8; 128] // Caliptra CMK handle for respo
 
 ### Cryptographic continuity
 
-`request_data_secret` and `response_data_secret` are 128-byte Caliptra Cryptographic Mailbox Keys (`Cmk`). Caliptra Core wraps CMKs with an AES-GCM key (`cbk`) held in DCCM `PersistentData`, which is preserved across hitless updates (`FW_HITLESS_UPD_RESET`) and regenerated on cold or warm resets. Any corrupted or stale CMK from a prior boot epoch is rejected by Caliptra Core during cryptographic mailbox operations.
+`request_data_secret` and `response_data_secret` are 128-byte Caliptra Cryptographic Mailbox Keys (`Cmk`). Caliptra Core wraps CMKs with an AES-GCM key (`cbk`) held in DCCM `PersistentData`, which is preserved across hitless updates (`FW_HITLESS_UPD_RESET`) and regenerated on cold resets; any corrupted or stale CMK from a prior cold-boot epoch is rejected by Caliptra Core during cryptographic mailbox operations, and non-hitless MCU boots scrub the session store in SRAM.
 
 ## `PersistentSramStore`
 

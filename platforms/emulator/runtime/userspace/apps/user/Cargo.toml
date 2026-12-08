@@ -276,6 +276,7 @@ set-certificate = ["cert-provisioning"]
 test-mctp-spdm-set-certificate = ["spdm", "cert-provisioning"]
 test-doe-spdm-responder-conformance = ["spdm", "doe"]
 test-doe-spdm-tdisp-ide-validator = ["spdm", "doe"]
+test-spdm-session-retention = ["spdm-session-retention"]
 # --- Test features: pass-through (no cfg in source, host-side only) ---
 test-doe-discovery = []
 test-mctp-ctrl-cmds = []

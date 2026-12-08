@@ -100,6 +100,7 @@ test-doe-transport-loopback = [
 ]
 test-doe-discovery = ["doe"]
 test-doe-user-loopback = ["doe"]
+test-spdm-session-retention = ["doe"]
 test-dpe-handle-store = []
 test-get-device-state = []
 test-log-flash-usermode = ["crash-log", "userspace-log"]

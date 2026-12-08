@@ -1967,6 +1967,7 @@ mod test {
     run_test!(test_doe_transport_loopback, example_app);
     run_test!(test_doe_user_loopback, example_app);
     run_test!(test_doe_discovery, example_app);
+    run_test!(test_spdm_session_retention, nightly);
     run_test!(test_get_device_state, example_app);
     run_test!(test_flash_ctrl_init);
     run_test!(test_flash_ctrl_read_write_page);
