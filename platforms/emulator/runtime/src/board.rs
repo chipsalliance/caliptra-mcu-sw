@@ -586,7 +586,17 @@ pub unsafe fn main() {
 
     caliptra_mcu_romtime::println!("PMP Regions:");
     caliptra_mcu_romtime::println!("{}", pmp_regions);
+    #[cfg(feature = "test-pmp-rom-patching")]
+    let (pmp_test_scenario, actual_kernel_entries) = (
+        crate::tests::pmp_rom_patching_test::pre_pmp_init(),
+        pmp_regions.total_entries(),
+    );
     let epmp = VeeRProtectionMMLEPMP::new(pmp_regions).unwrap();
+    #[cfg(feature = "test-pmp-rom-patching")]
+    crate::tests::pmp_rom_patching_test::verify_post_pmp_init(
+        pmp_test_scenario,
+        actual_kernel_entries,
+    );
     caliptra_mcu_romtime::println!("Finished setting up PMP");
 
     // initialize capabilities
