@@ -1,5 +1,6 @@
 // Licensed under the Apache-2.0 license
 
+mod mctp_loopback;
 #[cfg(feature = "fpga_realtime")]
 mod test_fpga_usb_arch_b;
 #[cfg(feature = "fpga_realtime")]

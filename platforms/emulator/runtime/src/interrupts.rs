@@ -14,7 +14,7 @@ pub const DMA_EVENT_IRQ: u8 = 0x17;
 pub const DMA_ERROR_IRQ: u8 = 0x18;
 #[cfg(any(feature = "doe", feature = "test-doe-transport-loopback"))]
 pub const DOE_MBOX_EVENT_IRQ: u8 = 0x19;
-#[cfg(feature = "test-mctp-usb-loopback")]
+#[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
 pub const USB_IRQ: u8 = 0x1A;
 
 pub struct EmulatorPeripherals<'a> {
@@ -24,7 +24,7 @@ pub struct EmulatorPeripherals<'a> {
     pub dma: caliptra_mcu_dma_driver::axicdma::AxiCDMA<'a, InternalTimers<'a>>,
     #[cfg(any(feature = "doe", feature = "test-doe-transport-loopback"))]
     pub doe_transport: caliptra_mcu_doe_mbox_driver::EmulatedDoeTransport<'a, InternalTimers<'a>>,
-    #[cfg(feature = "test-mctp-usb-loopback")]
+    #[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
     pub usb: caliptra_mcu_usb_driver::lpcip::LpcipUsbBulkDriver<'a>,
 }
 
@@ -48,7 +48,7 @@ impl<'a> EmulatorPeripherals<'a> {
                 caliptra_mcu_doe_mbox_driver::DOE_MBOX_BASE,
                 alarm,
             ),
-            #[cfg(feature = "test-mctp-usb-loopback")]
+            #[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
             usb: caliptra_mcu_usb_driver::lpcip::LpcipUsbBulkDriver::new(
                 caliptra_mcu_usb_driver::lpcip::UsbParams {
                     shared_phy_owner: true,
@@ -115,7 +115,7 @@ impl<'a> InterruptService for EmulatorPeripherals<'a> {
             self.doe_transport.handle_interrupt();
             return true;
         }
-        #[cfg(feature = "test-mctp-usb-loopback")]
+        #[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
         if interrupt == USB_IRQ as u32 {
             self.usb.handle_interrupt();
             return true;
