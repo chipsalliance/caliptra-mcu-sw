@@ -3,7 +3,7 @@
 mod common;
 pub mod doe;
 pub mod mctp;
-mod transport;
+pub mod transport;
 
 pub enum SpdmTestType {
     SpdmResponderConformance,

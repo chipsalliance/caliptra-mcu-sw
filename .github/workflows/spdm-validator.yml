@@ -172,10 +172,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite:
-          - mctp-validator
-          - doe-validator
-          - pcr-quote
+        # Only the 2.2 subsystem has a USB device controller.
+        suite: ${{ fromJSON(inputs.hw-revision == 'latest'
+          && '["mctp-validator", "usb-mctp-validator", "doe-validator", "pcr-quote"]'
+          || '["mctp-validator", "doe-validator", "pcr-quote"]') }}
 
     env:
       CARGO_INCREMENTAL: 0
@@ -282,6 +282,46 @@ jobs:
         env:
           SPDM_VALIDATOR_DIR: ${{ github.workspace }}/spdm-emu/build/bin
           VALIDATOR_RESULT: ${{ steps.mctp_validator.outcome }}
+        run: |
+          cat "$SPDM_VALIDATOR_DIR/test.log"
+          test "$VALIDATOR_RESULT" = success
+          grep -q '^test result done$' "$SPDM_VALIDATOR_DIR/test.log"
+          if grep -E 'test suite \(.*\) - pass: [0-9]+, fail: [1-9][0-9]*' \
+              "$SPDM_VALIDATOR_DIR/test.log"; then
+            echo "Test suite had failures."
+            exit 1
+          fi
+
+      - name: Run SPDM validator tests on MCTP over USB transport
+        if: matrix.suite == 'usb-mctp-validator'
+        id: usb_mctp_validator
+        continue-on-error: true
+        env:
+          SPDM_VALIDATOR_DIR: ${{ github.workspace }}/spdm-emu/build/bin
+        run: |
+          echo "SPDM_NONCE in MCTP over USB stage: ${SPDM_NONCE}"
+          echo "SPDM_NONCE length: ${#SPDM_NONCE}"
+          cargo xtask all-build
+          cargo t -p caliptra-mcu-tests-integration -- --test test_usb_mctp_spdm_responder_conformance --nocapture  --include-ignored
+          sccache --show-stats
+
+      - name: Upload logs and traces for MCTP over USB transport
+        if: always() && matrix.suite == 'usb-mctp-validator'
+        uses: actions/upload-artifact@v7
+        env:
+          SPDM_VALIDATOR_DIR: ${{ github.workspace }}/spdm-emu/build/bin
+        with:
+          name: spdm-usb-mctp-validator-test-results-${{ inputs.hw-revision }}
+          path: |
+            ${{ env.SPDM_VALIDATOR_DIR }}/test.log
+            ${{ env.SPDM_VALIDATOR_DIR }}/caliptra_spdm_validator.pcap
+            ${{ env.SPDM_VALIDATOR_DIR }}/spdm_device_validator_output.txt
+
+      - name: Check SPDM Validator test results on MCTP over USB transport
+        if: always() && matrix.suite == 'usb-mctp-validator'
+        env:
+          SPDM_VALIDATOR_DIR: ${{ github.workspace }}/spdm-emu/build/bin
+          VALIDATOR_RESULT: ${{ steps.usb_mctp_validator.outcome }}
         run: |
           cat "$SPDM_VALIDATOR_DIR/test.log"
           test "$VALIDATOR_RESULT" = success
