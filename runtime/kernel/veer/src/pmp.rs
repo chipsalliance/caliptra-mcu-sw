@@ -31,6 +31,13 @@ const ROM_PATCH_ENTRIES: usize = 0;
 /// First PMP entry reserved for MCU ROM patching. The reservation takes the
 /// highest-numbered entries, so the leftover ROM entries have the lowest
 /// priority and never override a region Tock configures.
+///
+/// The flip side: while the MCU ROM has patches armed, any of entries 0..55
+/// that matches a patched ROM word wins over the patch entry, and the patch
+/// never traps. So PMP must not be used on the ROM address range during ROM
+/// execution (for example, to make it read-only) on a part that is patched.
+/// After the jump to firmware the patch entries are inert, so this does not
+/// constrain Tock.
 const ROM_PATCH_FIRST_ENTRY: usize = AVAILABLE_ENTRIES - ROM_PATCH_ENTRIES;
 
 /// PMP entries reserved for MCU ROM patching: 56..64 with the `rom-patching`
@@ -393,7 +400,8 @@ impl fmt::Display for PMPRegionList {
 /// - **ROM Patching**: With the `rom-patching` hardware capability (Caliptra 2.2), entries 56..63 are
 ///   reserved for the MCU ROM, which may lock them before jumping to Tock. Kernel regions move down to
 ///   end at entry 55 and the kernel budget shrinks by 8 entries. As the highest-numbered entries, the
-///   ROM entries have the lowest priority
+///   ROM entries have the lowest priority. While patches are armed, PMP must not be used on the ROM
+///   address range, because any lower-numbered entry matching a patched word wins over the patch entry
 /// - **Entry Efficiency**: NAPOT regions use 1 entry, TOR regions use 2 entries
 /// - **Security**: Kernel regions are locked (L=1), user regions are dynamic
 /// - **Boot Override**: Kernel regions at end allow Tock to override entries during boot as needed
