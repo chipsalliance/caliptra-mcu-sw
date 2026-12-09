@@ -5,12 +5,18 @@ name: Mjolnir Security Audit (Full Repository)
 
 on:
   workflow_dispatch:
+    inputs:
+      audit-ref:
+        description: Repository branch, tag or commit to audit (trusted refs only)
+        required: true
+        default: main-2.1
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.audit-ref }}
   cancel-in-progress: false
 
 jobs:
@@ -23,6 +29,8 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
+          # This ref supplies executable Nix code as well as audit source.
+          ref: ${{ inputs.audit-ref }}
           fetch-depth: 0
           submodules: false
 
