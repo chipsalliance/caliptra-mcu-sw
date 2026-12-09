@@ -13,7 +13,8 @@ The library is organized into several focused crates:
 - `osal`: OS abstraction layer for cross-platform compatibility
 - `cbinding`: C bindings providing a C-compatible API
 - `apps/mailbox`: Mailbox client/server applications
-- `apps/spdm`: SPDM VDM client and requester library for Caliptra VDM over SPDM
+- `apps/mctp-vdm`: MCTP VDM client and validator applications
+- `apps/spdm`: SPDM requester/VDM libraries and standalone CLI tools (see [`apps/spdm/README.md`](apps/spdm/README.md))
 
 ## Field Entropy, Vendor Key, and HEK Status Commands
 
@@ -299,31 +300,27 @@ cargo xtask test --c-only
 - **Rust Integration Tests**: `tests/` - Test command execution and session management
 - **C Binding Tests**: `cbinding/tests/` - Verify C API functionality
 
-## SPDM Applications and Tools
+## SPDM Libraries and Tools
 
-The `apps/spdm/` directory contains reusable SPDM requester infrastructure and standalone SPDM tools:
+The `apps/spdm/` directory separates **standard SPDM protocol handling**
+(`requester/`), **typed Caliptra VDM commands** (`client/`), and **standalone
+CLI tools** (`tools/`). See [`apps/spdm/README.md`](apps/spdm/README.md) for a
+crate/tool selection guide, system prerequisites, `libspdm` build steps,
+library integration examples, and CLI usage.
 
-### SPDM Requester (`apps/spdm/requester`)
-
-A reusable library (`caliptra-spdm-requester`) wrapping libspdm FFI. Supports MCTP and PCIe DOE transports, SPDM secure session lifecycle APIs, and implements the `SpdmVdmDriver` trait for sending Caliptra VDM commands over SPDM `VENDOR_DEFINED_REQUEST` messages.
-
-### SPDM Validator (`apps/spdm/client`)
-
-A library (`caliptra-spdm-vdm-client`) and CLI tool (`caliptra-spdm-validator`) for validating Caliptra VDM commands over SPDM/MCTP transport. See `apps/spdm/client/README.md` for full usage details.
+| Path | Crate | Binary | Integrator Use Case |
+|------|-------|--------|---------------------|
+| `apps/spdm/requester` | `caliptra-spdm-requester` | *(library)* | Standard SPDM protocol over MCTP or PCIe DOE via `libspdm` (VCA, certs, measurements, sessions, `SpdmVdmDriverImpl`) |
+| `apps/spdm/client` | `caliptra-spdm-vdm-client` | *(library)* | Typed Caliptra VDM commands (`SpdmVdmClient`) over **any** `SpdmVdmDriver` — no `libspdm` dependency |
+| `apps/spdm/tools/caliptra-vdm-validator` | `caliptra-spdm-validator` | `caliptra-spdm-validator` | Validate Caliptra SPDM VDM commands only (OCP Vendor ID `0xA67F`) via SPDM over MCTP |
+| `apps/spdm/tools/ocp-dip` | `ocp-dev-identity-provision` | `ocp_dev_identity_provision_tool` | OCP DIP keypair discovery and verified CSR export (also exposes a Rust library) |
+| `apps/spdm/tools/test-session-retention` | `spdm-test-session-retention` | `spdm-test-session-retention` | Test SPDM 1.3+ PCIe DOE secure session retention across Hitless Firmware Updates |
 
 ```bash
-# Build (requires pre-built libspdm)
-LIBSPDM_LIB_DIR=$PWD/target/libspdm-lib cargo build -p caliptra-spdm-vdm-client
+# After building libspdm once (see apps/spdm/README.md):
+export LIBSPDM_LIB_DIR=$PWD/target/libspdm-lib
 
-# Run validator
-./target/debug/caliptra-spdm-validator --config apps/spdm/test-config.toml
+cargo build -p caliptra-spdm-validator
+cargo build -p ocp-dev-identity-provision
+cargo build -p spdm-test-session-retention
 ```
-
-### SPDM Tools (`apps/spdm/tools/`)
-
-Separately built SPDM tools layered on `caliptra-spdm-requester`:
-
-- **SPDM Session Retention Test (`apps/spdm/tools/test-session-retention`)** — standalone test binary (`spdm-test-session-retention`) exercising SPDM 1.3+ PCIe DOE secure session retention across Hitless Firmware Updates (currently negotiates SPDM 1.3 with pinned `SPDM-Utils v0.7.1`):
-  ```bash
-  LIBSPDM_LIB_DIR=$PWD/target/libspdm-lib cargo build -p spdm-test-session-retention
-  ```

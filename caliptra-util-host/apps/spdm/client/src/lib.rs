@@ -3,10 +3,9 @@
 //! Caliptra SPDM VDM Client Library
 //!
 //! Provides a high-level typed API for Caliptra VDM commands over SPDM transport.
-//! The `SpdmVdmClient` wraps an `SpdmVdmDriver` and uses `CaliptraSession` and
-//! command APIs for typed request/response handling.
-//!
-//! Also provides validation tooling for integration testing.
+//! The `SpdmVdmClient` wraps any `SpdmVdmDriver` and uses `CaliptraSession` and
+//! command APIs for typed request/response handling without depending on a
+//! specific SPDM stack.
 //!
 //! # Usage
 //!
@@ -16,14 +15,6 @@
 //! let response = client.export_attested_csr(0x0001, 0x0001, &nonce)?;
 //! println!("CSR: {} bytes", response.data_len);
 //! ```
-
-pub mod config;
-pub mod ocp_dev_identity_provision;
-pub mod ocp_dip;
-pub mod validator;
-
-pub use config::TestConfig;
-pub use validator::{all_passed, print_summary, run_all, ValidationResult, ValidationStatus};
 
 // Re-export the command authorizer trait and types from the common crate
 pub use caliptra_mcu_command_auth_challenge_signer::{

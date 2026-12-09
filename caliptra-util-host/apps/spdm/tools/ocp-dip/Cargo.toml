@@ -1,0 +1,32 @@
+# Licensed under the Apache-2.0 license
+
+[package]
+name = "ocp-dev-identity-provision"
+version.workspace = true
+edition.workspace = true
+description = "OCP Device Identity Provisioning (DIP) host library and CLI tool over SPDM"
+
+[lib]
+name = "ocp_dev_identity_provision"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ocp_dev_identity_provision_tool"
+path = "src/main.rs"
+
+[dependencies]
+caliptra-spdm-requester.workspace = true
+caliptra-spdm-vdm-client.workspace = true
+caliptra-mcu-core-util-host-command-types.workspace = true
+anyhow.workspace = true
+ciborium.workspace = true
+clap.workspace = true
+coset.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+log.workspace = true
+p384.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+simple_logger.workspace = true
+x509-cert.workspace = true
