@@ -680,17 +680,17 @@ impl McuError {
         ),
         (
             ROM_PATCH_INVALID_FORMAT,
-            0x7_0000,
+            0x8_0000,
             "ROM patch blob is malformed"
         ),
         (
             ROM_PATCH_OUT_OF_RANGE,
-            0x7_0001,
+            0x8_0001,
             "ROM patch address is outside the patchable ROM or .patch_funcs"
         ),
         (
             ROM_PATCH_TOO_MANY_REDIRECTS,
-            0x7_0002,
+            0x8_0002,
             "ROM patch has more redirects than PMP entries"
         ),
         (

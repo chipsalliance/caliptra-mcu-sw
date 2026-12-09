@@ -233,18 +233,44 @@ fn validate_and_push<S: PatchSram>(
         _ => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
     }
     let capacity = regions.patch_funcs_capacity as usize;
-    let patch_funcs_base = regions
-        .patch_sram_base
-        .wrapping_add(PATCH_FUNCS_OFFSET as u32);
 
     push(&mut sram, total_words);
     push(&mut sram, redirect_count as u32);
+    let (header_idx, replacement_end) =
+        push_redirects(blob, regions, &mut sram, redirect_count, end_idx)?;
+    let write_end = push_patch_funcs(blob, capacity, &mut sram, header_idx, end_idx)?;
 
-    // The Redirects, emitted as the redirect table. `header_idx` is the word
-    // index in `blob` of the next operation header; it is at most `end_idx`,
-    // so the index arithmetic cannot overflow.
+    if replacement_end > write_end {
+        return Err(McuError::ROM_PATCH_OUT_OF_RANGE);
+    }
+    // Implied by `write_end <= capacity`, but the ROM's patch SRAM probe
+    // relies on this bound, so keep it explicit.
+    let computed_total_words = PATCH_FUNCS_OFFSET_WORDS + write_end / WORD_BYTES;
+    if computed_total_words > PATCH_FUNCS_OFFSET_WORDS + capacity / WORD_BYTES {
+        return Err(McuError::ROM_PATCH_OUT_OF_RANGE);
+    }
+    Ok((redirect_count, computed_total_words as u32))
+}
+
+/// Checks the `redirect_count` Redirects that follow the Start Header and
+/// pushes them as the redirect table, zero-filled to [`MAX_REDIRECTS`]
+/// entries. Returns the word index of the next operation header and the end,
+/// in bytes from the `.patch_funcs` base, of the furthest replacement.
+#[cfg_attr(feature = "rom", link_section = ".text.nonpatchable")]
+#[inline(always)]
+fn push_redirects<S: PatchSram>(
+    blob: &[u8],
+    regions: &Regions,
+    sram: &mut Option<&mut S>,
+    redirect_count: usize,
+    end_idx: usize,
+) -> Result<(usize, usize), McuError> {
+    let patch_funcs_base = regions
+        .patch_sram_base
+        .wrapping_add(PATCH_FUNCS_OFFSET as u32);
+    // `header_idx` is the word index in `blob` of the next operation header;
+    // it is at most `end_idx`, so the index arithmetic cannot overflow.
     let mut header_idx = 1;
-    // End, in bytes from the `.patch_funcs` base, of the furthest replacement.
     let mut replacement_end = 0;
     let mut redirect_idx = 0;
     while redirect_idx < redirect_count {
@@ -283,27 +309,41 @@ fn validate_and_push<S: PatchSram>(
             }
             earlier_idx += 1;
         }
-        // At most 0xFFFF * 4; checked against the written bytes below.
+        // At most 0xFFFF * 4; the caller checks it against the written bytes.
         let replacement_offset = (redirect_word >> 16) as usize * WORD_BYTES;
         if replacement_offset + WORD_BYTES > replacement_end {
             replacement_end = replacement_offset + WORD_BYTES;
         }
-        push(&mut sram, target);
+        push(sram, target);
         push(
-            &mut sram,
+            sram,
             patch_funcs_base.wrapping_add(replacement_offset as u32),
         );
         header_idx = data_idx + 1;
         redirect_idx += 1;
     }
     while redirect_idx < MAX_REDIRECTS {
-        push(&mut sram, 0);
-        push(&mut sram, 0);
+        push(sram, 0);
+        push(sram, 0);
         redirect_idx += 1;
     }
+    Ok((header_idx, replacement_end))
+}
 
-    // The Writes, emitted as `.patch_funcs`. `write_end` is the bytes written
-    // so far: the last Write's offset plus its size, at most 0xFFFF * 4 + 0xFF * 4.
+/// Checks the Write Patch Function operations from word `header_idx` up to the
+/// End Header and pushes their data as `.patch_funcs`. Returns `write_end`, the
+/// bytes written: the last Write's offset plus its size, at most
+/// 0xFFFF * 4 + 0xFF * 4. `header_idx` is at most `end_idx`, so the index
+/// arithmetic cannot overflow.
+#[cfg_attr(feature = "rom", link_section = ".text.nonpatchable")]
+#[inline(always)]
+fn push_patch_funcs<S: PatchSram>(
+    blob: &[u8],
+    capacity: usize,
+    sram: &mut Option<&mut S>,
+    mut header_idx: usize,
+    end_idx: usize,
+) -> Result<usize, McuError> {
     let mut write_end = 0;
     while header_idx < end_idx {
         let op_header = match read_word(blob, header_idx) {
@@ -327,24 +367,14 @@ fn validate_and_push<S: PatchSram>(
         let mut word_idx = data_idx;
         while word_idx < next_header_idx {
             match read_word(blob, word_idx) {
-                Some(word) => push(&mut sram, word),
+                Some(word) => push(sram, word),
                 None => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
             }
             word_idx += 1;
         }
         header_idx = next_header_idx;
     }
-
-    if replacement_end > write_end {
-        return Err(McuError::ROM_PATCH_OUT_OF_RANGE);
-    }
-    // Implied by `write_end <= capacity`, but the ROM's patch SRAM probe
-    // relies on this bound, so keep it explicit.
-    let computed_total_words = PATCH_FUNCS_OFFSET_WORDS + write_end / WORD_BYTES;
-    if computed_total_words > PATCH_FUNCS_OFFSET_WORDS + capacity / WORD_BYTES {
-        return Err(McuError::ROM_PATCH_OUT_OF_RANGE);
-    }
-    Ok((redirect_count, computed_total_words as u32))
+    Ok(write_end)
 }
 
 /// Pushes `word` into `sram` if there is one.
