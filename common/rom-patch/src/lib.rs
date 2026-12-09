@@ -33,8 +33,8 @@ Abstract:
 //! | Write Patch Function | `0xB2` | data size in words | offset into `.patch_funcs` in words  | data size × 4 bytes: code and constants |
 //! | End Header           | `0xA2` | reserved           | reserved                             | nothing                                 |
 //!
-//! Writers set reserved bytes to zero. The patch size counts every word from
-//! the Start Header through the End Header.
+//! Reserved bytes must be zero. The patch size counts every word from the
+//! Start Header through the End Header.
 //!
 //! The Start Header is followed by exactly `redirect count` (1 to
 //! [`MAX_REDIRECTS`]) Redirect operations, then only Write Patch Function
@@ -48,6 +48,9 @@ Abstract:
 //! 4-byte aligned. Each target must lie in the patchable ROM range and differ
 //! from every other target; each replacement must lie inside the bytes the
 //! Writes fill.
+//!
+//! `apply` rejects a patch that breaks any of these rules, and a patch given
+//! inconsistent [`Regions`], before it pushes anything.
 //!
 //! # Patch SRAM layout
 //!
@@ -116,6 +119,11 @@ pub struct Redirect {
 }
 
 /// Device addresses and sizes `apply` resolves word offsets against.
+///
+/// `apply` requires `patchable_start <= patchable_end`, and
+/// `patch_sram_base + PATCH_FUNCS_OFFSET + patch_funcs_capacity` to fit in a
+/// `u32`; otherwise, for a blob that holds a patch, it returns
+/// [`McuError::ROM_PATCH_INVALID_REGIONS`].
 pub struct Regions {
     /// ROM start address; Redirect targets are word offsets from it.
     pub rom_base: u32,
@@ -166,18 +174,13 @@ pub const fn write_op_header(data_size_words: u8, offset_words: u16) -> [u8; 4] 
     [OP_WRITE_PATCH_FUNCTION, data_size_words, o[0], o[1]]
 }
 
-// TODO: reject blobs whose reserved bytes are not zero (the encoders write
-// zeros, but `apply` does not check them); finer-grained error codes. Unit
-// tests still to add: 0 redirects, empty Write ops, duplicate targets,
-// non-contiguous Write offsets, range edges, replacement past the written
-// bytes, and `total_words` at full capacity.
-
 /// Applies the patch in `blob`: pushes the patch SRAM image (`total_words`, the
 /// redirect count, the redirect table, then `.patch_funcs`) into `sram` in order.
 ///
 /// Returns the number of redirects. A blob that is empty or does not start
 /// with [`OP_START`] holds no patch, returns `Ok(0)` and pushes nothing. A
 /// patch has at least one redirect, so `Ok(0)` always means "no patch".
+/// A failure returns a `ROM_PATCH_*` error naming the defect.
 ///
 /// The first push turns on the hardware patch-active flag for the rest of the
 /// power cycle, so a malformed blob must push nothing: the whole patch is
@@ -211,26 +214,45 @@ fn validate_and_push<S: PatchSram>(
     mut sram: Option<&mut S>,
     total_words: u32,
 ) -> Result<(usize, u32), McuError> {
+    // Once this holds, `patch_funcs_base + offset` cannot wrap for any
+    // `offset <= capacity`, so the replacement addresses pushed below never
+    // wrap.
+    let patch_funcs_end = match regions
+        .patch_sram_base
+        .checked_add(PATCH_FUNCS_OFFSET as u32)
+    {
+        Some(patch_funcs_base) => patch_funcs_base.checked_add(regions.patch_funcs_capacity),
+        None => None,
+    };
+    if regions.patchable_start > regions.patchable_end || patch_funcs_end.is_none() {
+        return Err(McuError::ROM_PATCH_INVALID_REGIONS);
+    }
     let start_header = match read_word(blob, 0) {
         Some(word) => word.to_le_bytes(),
-        None => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
+        None => return Err(McuError::ROM_PATCH_INVALID_SIZE),
     };
     let redirect_count = start_header[1] as usize;
     if redirect_count > MAX_REDIRECTS {
         return Err(McuError::ROM_PATCH_TOO_MANY_REDIRECTS);
     }
     if redirect_count == 0 {
-        return Err(McuError::ROM_PATCH_INVALID_FORMAT);
+        return Err(McuError::ROM_PATCH_NO_REDIRECTS);
     }
     // At most 0xFFFF words, so the byte count below cannot overflow.
     let patch_size_words = u16::from_le_bytes([start_header[2], start_header[3]]) as usize;
     if patch_size_words < 2 || patch_size_words * WORD_BYTES > blob.len() {
-        return Err(McuError::ROM_PATCH_INVALID_FORMAT);
+        return Err(McuError::ROM_PATCH_INVALID_SIZE);
     }
     let end_idx = patch_size_words - 1;
-    match read_word(blob, end_idx) {
-        Some(end_header) if end_header.to_le_bytes()[0] == OP_END => {}
-        _ => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
+    let end_header = match read_word(blob, end_idx) {
+        Some(word) => word,
+        None => return Err(McuError::ROM_PATCH_MISSING_END_HEADER),
+    };
+    if end_header & 0xFF != OP_END as u32 {
+        return Err(McuError::ROM_PATCH_MISSING_END_HEADER);
+    }
+    if end_header >> 8 != 0 {
+        return Err(McuError::ROM_PATCH_RESERVED_NOT_ZERO);
     }
     let capacity = regions.patch_funcs_capacity as usize;
 
@@ -241,13 +263,13 @@ fn validate_and_push<S: PatchSram>(
     let write_end = push_patch_funcs(blob, capacity, &mut sram, header_idx, end_idx)?;
 
     if replacement_end > write_end {
-        return Err(McuError::ROM_PATCH_OUT_OF_RANGE);
+        return Err(McuError::ROM_PATCH_REPLACEMENT_OUT_OF_RANGE);
     }
     // Implied by `write_end <= capacity`, but the ROM's patch SRAM probe
     // relies on this bound, so keep it explicit.
     let computed_total_words = PATCH_FUNCS_OFFSET_WORDS + write_end / WORD_BYTES;
     if computed_total_words > PATCH_FUNCS_OFFSET_WORDS + capacity / WORD_BYTES {
-        return Err(McuError::ROM_PATCH_OUT_OF_RANGE);
+        return Err(McuError::ROM_PATCH_PATCH_FUNCS_OVERFLOW);
     }
     Ok((redirect_count, computed_total_words as u32))
 }
@@ -265,6 +287,7 @@ fn push_redirects<S: PatchSram>(
     redirect_count: usize,
     end_idx: usize,
 ) -> Result<(usize, usize), McuError> {
+    // Cannot wrap: see the `Regions` check in `validate_and_push`.
     let patch_funcs_base = regions
         .patch_sram_base
         .wrapping_add(PATCH_FUNCS_OFFSET as u32);
@@ -276,15 +299,21 @@ fn push_redirects<S: PatchSram>(
     while redirect_idx < redirect_count {
         let data_idx = header_idx + 1;
         if data_idx >= end_idx {
-            return Err(McuError::ROM_PATCH_INVALID_FORMAT);
+            return Err(McuError::ROM_PATCH_OP_OVERRUN);
         }
-        match read_word(blob, header_idx) {
-            Some(op_header) if op_header.to_le_bytes()[0] == OP_REDIRECT => {}
-            _ => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
+        let op_header = match read_word(blob, header_idx) {
+            Some(word) => word,
+            None => return Err(McuError::ROM_PATCH_OP_OVERRUN),
+        };
+        if op_header & 0xFF != OP_REDIRECT as u32 {
+            return Err(McuError::ROM_PATCH_UNEXPECTED_OPCODE);
+        }
+        if op_header >> 8 != 0 {
+            return Err(McuError::ROM_PATCH_RESERVED_NOT_ZERO);
         }
         let redirect_word = match read_word(blob, data_idx) {
             Some(word) => word,
-            None => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
+            None => return Err(McuError::ROM_PATCH_OP_OVERRUN),
         };
         let target_words = redirect_word & 0xFFFF;
         let target = match regions
@@ -292,29 +321,35 @@ fn push_redirects<S: PatchSram>(
             .checked_add(target_words * WORD_BYTES as u32)
         {
             Some(target) => target,
-            None => return Err(McuError::ROM_PATCH_OUT_OF_RANGE),
+            None => return Err(McuError::ROM_PATCH_TARGET_OUT_OF_RANGE),
         };
         match target.checked_add(WORD_BYTES as u32) {
             Some(target_end)
                 if regions.patchable_start <= target && target_end <= regions.patchable_end => {}
-            _ => return Err(McuError::ROM_PATCH_OUT_OF_RANGE),
+            _ => return Err(McuError::ROM_PATCH_TARGET_OUT_OF_RANGE),
         }
         // Redirects are contiguous from word 1, so redirect `earlier_idx`'s
         // data word is at word `2 + 2 * earlier_idx`.
         let mut earlier_idx = 0;
         while earlier_idx < redirect_idx {
             match read_word(blob, 2 + 2 * earlier_idx) {
-                Some(earlier_word) if earlier_word & 0xFFFF != target_words => {}
-                _ => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
+                Some(earlier_word) if earlier_word & 0xFFFF == target_words => {
+                    return Err(McuError::ROM_PATCH_DUPLICATE_TARGET)
+                }
+                Some(_) => {}
+                None => return Err(McuError::ROM_PATCH_OP_OVERRUN),
             }
             earlier_idx += 1;
         }
-        // At most 0xFFFF * 4; the caller checks it against the written bytes.
+        // At most 0xFFFF * 4; the caller checks it against the written bytes,
+        // which are at most `capacity`, before the pushing pass.
         let replacement_offset = (redirect_word >> 16) as usize * WORD_BYTES;
         if replacement_offset + WORD_BYTES > replacement_end {
             replacement_end = replacement_offset + WORD_BYTES;
         }
         push(sram, target);
+        // Cannot wrap when pushing: see the `Regions` check in
+        // `validate_and_push`.
         push(
             sram,
             patch_funcs_base.wrapping_add(replacement_offset as u32),
@@ -348,27 +383,33 @@ fn push_patch_funcs<S: PatchSram>(
     while header_idx < end_idx {
         let op_header = match read_word(blob, header_idx) {
             Some(word) => word.to_le_bytes(),
-            None => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
+            None => return Err(McuError::ROM_PATCH_OP_OVERRUN),
         };
+        if op_header[0] != OP_WRITE_PATCH_FUNCTION {
+            return Err(McuError::ROM_PATCH_UNEXPECTED_OPCODE);
+        }
         let data_words = op_header[1] as usize;
+        if data_words == 0 {
+            return Err(McuError::ROM_PATCH_EMPTY_WRITE);
+        }
         let write_start = u16::from_le_bytes([op_header[2], op_header[3]]) as usize * WORD_BYTES;
-        if op_header[0] != OP_WRITE_PATCH_FUNCTION || data_words == 0 || write_start != write_end {
-            return Err(McuError::ROM_PATCH_INVALID_FORMAT);
+        if write_start != write_end {
+            return Err(McuError::ROM_PATCH_WRITE_NOT_CONTIGUOUS);
         }
         let data_idx = header_idx + 1;
         let next_header_idx = data_idx + data_words;
         if next_header_idx > end_idx {
-            return Err(McuError::ROM_PATCH_INVALID_FORMAT);
+            return Err(McuError::ROM_PATCH_OP_OVERRUN);
         }
         write_end = write_start + data_words * WORD_BYTES;
         if write_end > capacity {
-            return Err(McuError::ROM_PATCH_OUT_OF_RANGE);
+            return Err(McuError::ROM_PATCH_PATCH_FUNCS_OVERFLOW);
         }
         let mut word_idx = data_idx;
         while word_idx < next_header_idx {
             match read_word(blob, word_idx) {
                 Some(word) => push(sram, word),
-                None => return Err(McuError::ROM_PATCH_INVALID_FORMAT),
+                None => return Err(McuError::ROM_PATCH_OP_OVERRUN),
             }
             word_idx += 1;
         }
@@ -439,10 +480,14 @@ mod tests {
         [&write_op_header(words, offset_words)[..], data].concat()
     }
 
-    /// Runs `apply` and returns its result and the pushed words.
+    /// Runs `apply` with [`REGIONS`] and returns its result and the pushed words.
     fn run(blob: &[u8]) -> (Result<usize, McuError>, Vec<u32>) {
+        run_in(&REGIONS, blob)
+    }
+
+    fn run_in(regions: &Regions, blob: &[u8]) -> (Result<usize, McuError>, Vec<u32>) {
         let mut sram = Vec::new();
-        let result = apply(blob, &REGIONS, &mut sram);
+        let result = apply(blob, regions, &mut sram);
         (result, sram)
     }
 
@@ -470,28 +515,209 @@ mod tests {
     }
 
     #[test]
+    fn regions_boundary() {
+        // `.patch_funcs` (capacity 8) ending at `u32::MAX`, the largest end the
+        // `Regions` check accepts, is accepted with an exact replacement address.
+        let mut regions = Regions {
+            patch_sram_base: u32::MAX - PATCH_FUNCS_OFFSET as u32 - 8,
+            patch_funcs_capacity: 8,
+            ..REGIONS
+        };
+        let blob = patch(1, &[&redirect_op(0x40, 1), &write(0, &[9; 8])]);
+        let (result, words) = run_in(&regions, &blob);
+        assert_eq!(result, Ok(1));
+        // `.patch_funcs` starts at `u32::MAX - 8`; replacement word 1 is 4 bytes in.
+        assert_eq!(words[3], u32::MAX - 8 + 4);
+        // One byte higher and `.patch_funcs` would end past `u32::MAX`.
+        regions.patch_sram_base += 1;
+        assert_eq!(
+            run_in(&regions, &blob),
+            (Err(McuError::ROM_PATCH_INVALID_REGIONS), Vec::new())
+        );
+    }
+
+    #[test]
+    fn limits() {
+        // First and last patchable words, distinct targets, every replacement
+        // word of a full `.patch_funcs`.
+        let targets = [0x40, 0x7F, 0x41, 0x42, 0x43, 0x44, 0x45, 0x7E];
+        let mut ops: Vec<Vec<u8>> = targets
+            .iter()
+            .zip(0..)
+            .map(|(&target, replacement)| redirect_op(target, replacement).to_vec())
+            .collect();
+        ops.push(write(0, &[1; 16]));
+        ops.push(write(4, &[2; 16]));
+        let ops: Vec<&[u8]> = ops.iter().map(Vec::as_slice).collect();
+        let total = PATCH_FUNCS_OFFSET_WORDS + REGIONS.patch_funcs_capacity as usize / WORD_BYTES;
+        let (result, words) = run(&patch(8, &ops));
+        assert_eq!((result, words.len()), (Ok(8), total));
+        assert_eq!(words[TOTAL_WORDS_OFFSET / WORD_BYTES] as usize, total);
+    }
+
+    #[test]
     fn errors_push_nothing() {
         let redirect: &[u8] = &redirect_op(0x40, 0);
         let ok_write = write(0, &[9; 4]);
+        let valid = patch(1, &[redirect, &ok_write]);
         let cases = [
+            // `.patch_funcs` would end past 4 GiB: replacement word 1 would
+            // otherwise be pushed as address 0.
             (
+                Regions {
+                    patch_sram_base: 0xFFFF_FFB4,
+                    patch_funcs_capacity: 8,
+                    ..REGIONS
+                },
+                patch(1, &[&redirect_op(0x40, 1), &write(0, &[9; 8])]),
+                McuError::ROM_PATCH_INVALID_REGIONS,
+            ),
+            (
+                Regions {
+                    patchable_start: 0x8000_0200,
+                    patchable_end: 0x8000_0100,
+                    ..REGIONS
+                },
+                valid.clone(),
+                McuError::ROM_PATCH_INVALID_REGIONS,
+            ),
+            (
+                REGIONS,
+                std::vec![OP_START, 1],
+                McuError::ROM_PATCH_INVALID_SIZE,
+            ),
+            (
+                REGIONS,
+                valid[..valid.len() - 1].to_vec(),
+                McuError::ROM_PATCH_INVALID_SIZE,
+            ),
+            (
+                REGIONS,
+                [&start_header(1, 0)[..], &valid[4..]].concat(),
+                McuError::ROM_PATCH_INVALID_SIZE,
+            ),
+            (
+                REGIONS,
+                [&start_header(1, 1)[..], &valid[4..]].concat(),
+                McuError::ROM_PATCH_INVALID_SIZE,
+            ),
+            (
+                REGIONS,
+                patch(0, &[&ok_write]),
+                McuError::ROM_PATCH_NO_REDIRECTS,
+            ),
+            (
+                REGIONS,
                 patch(9, &[redirect, &ok_write]),
                 McuError::ROM_PATCH_TOO_MANY_REDIRECTS,
             ),
             (
+                REGIONS,
+                [&start_header(1, 6)[..], redirect, &ok_write, &[0; 4]].concat(),
+                McuError::ROM_PATCH_MISSING_END_HEADER,
+            ),
+            (
+                REGIONS,
+                patch(1, &[&[OP_REDIRECT, 0, 1, 0, 0x40, 0, 0, 0], &ok_write]),
+                McuError::ROM_PATCH_RESERVED_NOT_ZERO,
+            ),
+            (
+                REGIONS,
+                [
+                    &start_header(1, 6)[..],
+                    redirect,
+                    &ok_write,
+                    &[OP_END, 0, 0, 1],
+                ]
+                .concat(),
+                McuError::ROM_PATCH_RESERVED_NOT_ZERO,
+            ),
+            (
+                REGIONS,
                 patch(1, &[&ok_write, redirect]),
-                McuError::ROM_PATCH_INVALID_FORMAT,
+                McuError::ROM_PATCH_UNEXPECTED_OPCODE,
+            ),
+            (
+                REGIONS,
+                patch(1, &[redirect, &ok_write, redirect]),
+                McuError::ROM_PATCH_UNEXPECTED_OPCODE,
+            ),
+            (
+                REGIONS,
+                patch(1, &[redirect, &write_op_header(2, 0), &[9; 4]]),
+                McuError::ROM_PATCH_OP_OVERRUN,
+            ),
+            // The count promises a second Redirect that would start at the End
+            // Header.
+            (
+                REGIONS,
+                patch(2, &[redirect]),
+                McuError::ROM_PATCH_OP_OVERRUN,
+            ),
+            // `rom_base` + target overflows.
+            (
+                Regions {
+                    rom_base: 0xFFFF_0000,
+                    // The wrapped address would be inside this range.
+                    patchable_start: 0x0002_FFFC,
+                    patchable_end: 0x0003_0000,
+                    ..REGIONS
+                },
+                patch(1, &[&redirect_op(0xFFFF, 0), &ok_write]),
+                McuError::ROM_PATCH_TARGET_OUT_OF_RANGE,
+            ),
+            // The target fits, but its end (`target + 4`) overflows.
+            (
+                Regions {
+                    rom_base: 0xFFFC_0000,
+                    patchable_start: 0xFFFF_FFFC,
+                    patchable_end: u32::MAX,
+                    ..REGIONS
+                },
+                patch(1, &[&redirect_op(0xFFFF, 0), &ok_write]),
+                McuError::ROM_PATCH_TARGET_OUT_OF_RANGE,
+            ),
+            (
+                REGIONS,
+                patch(1, &[&redirect_op(0x3F, 0), &ok_write]),
+                McuError::ROM_PATCH_TARGET_OUT_OF_RANGE,
+            ),
+            (
+                REGIONS,
+                patch(1, &[&redirect_op(0x80, 0), &ok_write]),
+                McuError::ROM_PATCH_TARGET_OUT_OF_RANGE,
+            ),
+            (
+                REGIONS,
+                patch(2, &[redirect, &redirect_op(0x40, 0), &ok_write]),
+                McuError::ROM_PATCH_DUPLICATE_TARGET,
+            ),
+            (
+                REGIONS,
+                patch(1, &[redirect, &ok_write, &write(1, &[])]),
+                McuError::ROM_PATCH_EMPTY_WRITE,
+            ),
+            (
+                REGIONS,
+                patch(1, &[redirect, &ok_write, &write(2, &[9; 4])]),
+                McuError::ROM_PATCH_WRITE_NOT_CONTIGUOUS,
+            ),
+            (
+                REGIONS,
+                patch(1, &[redirect, &write(0, &[9; 36])]),
+                McuError::ROM_PATCH_PATCH_FUNCS_OVERFLOW,
             ),
             // Raised only after the whole patch is walked (the replacement at
             // word 1 is past the 1-word Write), so it also shows that a late
             // error pushes nothing.
             (
+                REGIONS,
                 patch(1, &[&redirect_op(0x40, 1), &ok_write]),
-                McuError::ROM_PATCH_OUT_OF_RANGE,
+                McuError::ROM_PATCH_REPLACEMENT_OUT_OF_RANGE,
             ),
         ];
-        for (i, (blob, error)) in cases.iter().enumerate() {
-            assert_eq!(run(blob), (Err(*error), Vec::new()), "case {i}");
+        for (i, (regions, blob, error)) in cases.iter().enumerate() {
+            assert_eq!(run_in(regions, blob), (Err(*error), Vec::new()), "case {i}");
         }
     }
 }

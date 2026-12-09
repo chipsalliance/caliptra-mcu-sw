@@ -679,19 +679,74 @@ impl McuError {
             "CFI enabled but no early entropy source available"
         ),
         (
-            ROM_PATCH_INVALID_FORMAT,
+            ROM_PATCH_INVALID_REGIONS,
             0x8_0000,
-            "ROM patch blob is malformed"
+            "ROM patch regions from the caller overflow or are inverted"
         ),
         (
-            ROM_PATCH_OUT_OF_RANGE,
+            ROM_PATCH_INVALID_SIZE,
             0x8_0001,
-            "ROM patch address is outside the patchable ROM or .patch_funcs"
+            "ROM patch blob is too short, or its declared size is under 2 words or past the blob"
+        ),
+        (
+            ROM_PATCH_NO_REDIRECTS,
+            0x8_0002,
+            "ROM patch has no redirects"
         ),
         (
             ROM_PATCH_TOO_MANY_REDIRECTS,
-            0x8_0002,
+            0x8_0003,
             "ROM patch has more redirects than PMP entries"
+        ),
+        (
+            ROM_PATCH_MISSING_END_HEADER,
+            0x8_0004,
+            "ROM patch End Header missing at the declared size"
+        ),
+        (
+            ROM_PATCH_RESERVED_NOT_ZERO,
+            0x8_0005,
+            "ROM patch header has a non-zero reserved byte"
+        ),
+        (
+            ROM_PATCH_UNEXPECTED_OPCODE,
+            0x8_0006,
+            "ROM patch operation is unknown or out of order"
+        ),
+        (
+            ROM_PATCH_OP_OVERRUN,
+            0x8_0007,
+            "ROM patch operation runs into or past the End Header"
+        ),
+        (
+            ROM_PATCH_TARGET_OUT_OF_RANGE,
+            0x8_0008,
+            "ROM patch redirect target is outside the patchable ROM"
+        ),
+        (
+            ROM_PATCH_DUPLICATE_TARGET,
+            0x8_0009,
+            "ROM patch redirects the same target twice"
+        ),
+        (
+            ROM_PATCH_EMPTY_WRITE,
+            0x8_000A,
+            "ROM patch Write Patch Function operation is empty"
+        ),
+        (
+            ROM_PATCH_WRITE_NOT_CONTIGUOUS,
+            0x8_000B,
+            "ROM patch Write Patch Function offset is not contiguous"
+        ),
+        (
+            ROM_PATCH_PATCH_FUNCS_OVERFLOW,
+            0x8_000C,
+            "ROM patch functions exceed the .patch_funcs capacity"
+        ),
+        (
+            ROM_PATCH_REPLACEMENT_OUT_OF_RANGE,
+            0x8_000D,
+            "ROM patch replacement is past the written patch functions"
         ),
         (
             ROM_SOC_MCU_MBOX0_AXI_USER_LOCK_VERIFY_FAILED,
