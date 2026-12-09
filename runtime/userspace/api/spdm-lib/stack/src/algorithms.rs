@@ -611,6 +611,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn algorithms_selects_no_p256_signing_or_dhe() {
+        let p256 = AsymAlgos::ECDSA_ECC_NIST_P256;
+        let p384 = AsymAlgos::ECDSA_ECC_NIST_P384;
+        let dhe256 = DheAlgos::SECP_256_R1;
+        let dhe384 = DheAlgos::SECP_384_R1;
+        for (base_offer, dhe_offer, expected_base, expected_key_ex) in [
+            (p256, dhe256, AsymAlgos::EMPTY, KeyExSel::None),
+            (p256 | p384, dhe256 | dhe384, p384, KeyExSel::Dhe),
+        ] {
+            let version = SpdmVersion::V14;
+            let mut request = negotiate_request(version, PqcAsymAlgos::EMPTY, base_offer, false);
+            let dhe_offset = SpdmMsgHdrPdu::SIZE + NegotiateAlgorithmsReqBodyFixed::SIZE;
+            request[dhe_offset..dhe_offset + AlgStructEntry::SIZE]
+                .copy_from_slice(AlgStructEntry::dhe(dhe_offer).as_bytes());
+
+            let (state, response) = run_negotiate(request);
+            let mut expected_entries = Vec::new();
+            if expected_key_ex == KeyExSel::Dhe {
+                expected_entries.push(AlgStructEntry::dhe(dhe384));
+            }
+            expected_entries.extend([
+                AlgStructEntry::aead(AeadAlgos::AES_256_GCM),
+                AlgStructEntry::key_schedule(KeyScheduleAlgos::SPDM),
+            ]);
+            assert_algorithms_response(&response, version, expected_base, &expected_entries);
+            assert_eq!(
+                state.negotiated_base_asym_sel.into_bits(),
+                expected_base.into_bits()
+            );
+            assert!(state.negotiated_key_ex_sel == expected_key_ex);
+        }
+    }
+
+    #[test]
     fn v14_accepts_unsupported_pqc_offer_and_selects_classical_algorithms_only() {
         let request = negotiate_request(
             SpdmVersion::V14,

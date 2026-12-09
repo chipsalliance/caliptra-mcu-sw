@@ -23,6 +23,10 @@ pub enum TrustAnchorError {
     #[error("Chain validation failed: {0}")]
     ChainValidation(String),
 
+    /// The certificate at this depth in the validated chain has an unsupported key.
+    #[error("Unsupported certificate key at chain depth {depth}: {reason}")]
+    UnsupportedKey { depth: usize, reason: String },
+
     /// Error loading certificates from the filesystem
     #[error("Failed to load trust anchor store: {0}")]
     Load(String),
@@ -42,6 +46,9 @@ pub enum TrustAnchorError {
 }
 
 /// Trait for authenticating signing certificates.
+///
+/// Stores used for OCP EAT appraisal must enforce the P-384 / ML-DSA-87
+/// key profile on the validated certificate path, including its trust anchor.
 ///
 /// Implementations provide two authentication paths:
 ///
