@@ -15,10 +15,8 @@ Abstract:
 use caliptra_emu_cpu::StepAction;
 use caliptra_mcu_emulator::{gdb, Emulator, EmulatorArgs};
 use clap::Parser;
-use std::cell::RefCell;
 use std::io;
 use std::io::IsTerminal;
-use std::rc::Rc;
 
 // CPU Main Loop (free_run no GDB)
 fn free_run(mut emulator: Emulator) -> io::Result<()> {
@@ -42,13 +40,8 @@ fn main() -> io::Result<()> {
 }
 
 fn run(cli: EmulatorArgs, capture_uart_output: bool) -> io::Result<Vec<u8>> {
-    let uart_output = if capture_uart_output {
-        Some(Rc::new(RefCell::new(Vec::new())))
-    } else {
-        None
-    };
-
     let emulator = Emulator::from_args(cli.clone(), capture_uart_output)?;
+    let uart_output = emulator.uart_output.clone();
 
     // exit cleanly on Ctrl-C so that we save any state.
     if io::stdout().is_terminal() {
