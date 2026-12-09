@@ -32,8 +32,6 @@ The ARM CPU takes the place of an SOC manager and can drive stimulus to Caliptra
 ### Requirements: ###
  - Vivado
    - Version v2022.2 or 2024.2
- - PetaLinux Tools
-   - Version must match Vivado
  - FPGA
    - [VCK190](https://www.xilinx.com/products/boards-and-kits/vck190.html)
 
@@ -85,63 +83,29 @@ Serial port settings for the PS UART:
  - Parity: None
  - Flow control: None
 
-### FPGA build steps: ###
-The FPGA build process uses Vivado's batch mode to procedurally create the Vivado project using fpga_configuration.tcl and optionally create the caliptra_build/caliptra_fpga.xsa needed for the next step.
-This script provides a number of configuration options for features that can be enabled using "-tclargs OPTION=VALUE OPTION=VALUE"
+### Bitstream source ###
 
-`vivado -nolog -nojournal -mode batch -source fpga_configuration.tcl -tclargs BUILD=TRUE`
+FPGA synthesis sources, constraints, RTL patches and bitstream builds are
+maintained in [caliptra-infra](https://github.com/chipsalliance/caliptra-infra/tree/main/hw/2.2/subsystem).
+This directory retains the [download manifest](bitstream_manifests/subsystem.toml),
+host kernel modules, OpenOCD helpers and wrapper-register definitions used by
+firmware development. Follow the [FPGA guide](../../../docs/src/fpga.md) to load
+the selected prebuilt image through `cargo xtask-fpga fpga bootstrap`.
 
-| Option      | Purpose
-| ------      | -------
-| BUILD=TRUE  | Automatically start building the FPGA.
-| GUI=TRUE    | Open the Vivado GUI.
-
-### Build boot.bin: ###
-
-Note: If using the Calptra CI Image (or PetaLinux image), you can skip this step. Instead use a segmented bitstream and load the PDI file directly.
-
-Here is a link with more information about segmented bitstreams: https://github.com/Xilinx/Vivado-Design-Tutorials/tree/2024.2/Versal/Boot_and_Config/Segmented_Configuration
-
- - Source PetaLinux tools from the PetaLinux installation directory. *PetaLinux Tools must match Vivado version*
-   - `source settings.sh`
- - Execute [create_boot_bin.sh](create_boot_bin.sh) to create a BOOT.BIN
-   - `./create_boot_bin.sh caliptra_build/caliptra_fpga.xsa`
- - (Optional) After the BOOT.BIN is created once, update_boot_bin.sh can be used to incorporate a new xsa.
-   - `./update_boot_bin.sh caliptra_build/caliptra_fpga.xsa`
- - Copy petalinux_project/images/linux/BOOT.BIN to the boot partition as boot1900.bin
-   - If the Ubuntu image is booted, it will mount the boot partition at /boot/firmware/
-   - If boot1900.bin fails to boot the system will fallback to the default boot1901.bin
-   - [!WARNING]
-     ```reboot``` seems to skip the image selector and will load from the same filename as the previous boot. If the fallback image is the last one booted then the proper procedure is ```shutdown``` and to toggle the power switch. In the serial boot log the fallback image uses PLM from 2022 while for any valid Caliptra FPGA image the PLM will be 2024.
-   ```shell
-   sudo su
-   cp BOOT.BIN /boot/firmware/boot1900.bin
-   reboot
-   # OR
-   shutdown
-   # Toggle power switch
-   ```
-
-- Verify the correct image is loaded by checking FPGA wrapper registers.
-   - fpga_magic (0xA4010000) contains 0x52545043.
-   - fpga_version (0xA4010004) contains the hash of the git HEAD commit.
+The wrapper's `fpga_magic` register (`0xA4010000`) identifies the interface;
+`fpga_version` (`0xA4010004`) identifies the bitstream source revision, not
+necessarily the MCU software checkout.
 
 ### Compiling and running Caliptra tests for the FPGA: ###
 
 Please checkout the FPGA section of the MCU [spec](https://chipsalliance.github.io/caliptra-mcu-sw/fpga.html).
 
-### Adding registers to the FPGA wrapper. ###
-The FPGA wrapper module contains several registers that interface with the
-hardware model to enable various test cases to drive signals/data in/out of the
-Caliptra Subsystem toplevel. To add additional registers simply:
+### FPGA wrapper register definitions ###
 
-1. Ensure you have the `peakrdl` and `peakrdl-markdown` python packages installed: `pip install peakrdl peakrdl-markdown`.
-2. Modify the RDL file in `hw/latest/fpga/src/caliptra_fpga_realtime_regs.rdl` to add the new register descriptions.
-3. rerun the autogeneration script:
-    a. `cd hw/latest/fpga/src`
-    b. `./gen.sh`
-4. [optional]: connect the new registers Caliptra Subsystem toplevel if needed
-5. Rebuild the bitstream. 
+The retained [RDL](src/caliptra_fpga_realtime_regs.rdl) and
+[register reference](fpga_wrapper_regs.md) document the host interface.
+Coordinate interface changes with the corresponding caliptra-infra bitstream
+sources and update the download manifest only after validating a matching image.
 
 ### Common Issues ###
 - Caliptra logic missing or system hang when attempting to access FPGA Wrapper

@@ -83,7 +83,7 @@ can still limit physical-board concurrency.
 
 ### Ubuntu Image
 
-Follow the [2.1 FPGA instructions](../../hw/rev-2_1/fpga/README.md) or [latest FPGA instructions](../../hw/latest/fpga/README.md) on building and loading a bitstream. The [2.1 workflow](../../.github/workflows/bitstream-build_2.1.yml) and [2.2 workflow](../../.github/workflows/bitstream-build_2.2.yml) call the [shared bitstream build](../../.github/workflows/bitstream-build.yml) with the hardware version, repository, ref/SHA, FPGA and RTL paths, and target branch. Both callers support manual runs.
+Follow the [2.1 FPGA instructions](../../hw/rev-2_1/fpga/README.md) or [latest FPGA instructions](../../hw/latest/fpga/README.md) for board setup and debugging. FPGA synthesis sources and bitstream builds are maintained in [caliptra-infra](https://github.com/chipsalliance/caliptra-infra/tree/main/hw). This repository retains the revision-specific download manifests and host-side support used to load prebuilt images and run firmware tests.
 
 ### HTG-940 development ROM
 
