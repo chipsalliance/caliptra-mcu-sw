@@ -66,6 +66,7 @@ flash-boot = ["userspace-log"]
 firmware-update = ["userspace-log"]
 mcu-mbox-service = []
 mctp-vdm-service = []
+mctp-usb = ["dep:caliptra-mcu-usb-driver"]
 doe = [
 	"spdm",
 	"dep:caliptra-mcu-doe-transport",
@@ -161,6 +162,7 @@ test-pldm-fw-update-e2e = ["firmware-update"]
 test-pldm-streaming-boot = ["streaming-boot"]
 test-streaming-boot-flash-write-back = ["streaming-boot", "firmware-update"]
 test-mctp-spdm-responder-conformance = ["spdm"]
+test-mctp-usb-spdm-responder-conformance = ["spdm", "mctp-usb"]
 test-mctp-spdm-attestation = ["spdm", "flash-boot"]
 test-mctp-spdm-attestation-tcb = ["spdm", "flash-boot"]
 test-mctp-spdm-attestation-mixed = ["spdm", "flash-boot"]

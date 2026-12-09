@@ -58,7 +58,10 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-network-boot",
 ];
 
-pub const LATEST_EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &["test-mctp-usb-loopback"];
+pub const LATEST_EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
+    "test-mctp-usb-loopback",
+    "test-mctp-usb-spdm-responder-conformance",
+];
 
 pub const LATEST_FPGA_RUNTIME_TEST_FEATURES: &[&str] = &["test-usb-stress-dev0"];
 

@@ -9,6 +9,7 @@ use crate::MCU_MEMORY_MAP;
     feature = "mctp-vdm-service",
     feature = "test-mctp-capsule-loopback"
 ))]
+#[cfg(not(feature = "mctp-usb"))]
 use crate::MCU_STRAPS;
 use arrayvec::ArrayVec;
 #[cfg(feature = "doe")]
@@ -47,6 +48,7 @@ use caliptra_mcu_components::mctp_driver_component_static;
     feature = "mctp-vdm-service",
     feature = "test-mctp-capsule-loopback"
 ))]
+#[cfg(not(feature = "mctp-usb"))]
 use caliptra_mcu_components::mctp_mux_component_static;
 #[cfg(feature = "mcu-mbox-service")]
 use caliptra_mcu_components::mcu_mbox_component_static;
@@ -550,7 +552,7 @@ pub unsafe fn main() {
     });
 
     // LPCIP USB 2.2 Device 0 CSRs and packet SRAM
-    #[cfg(feature = "test-mctp-usb-loopback")]
+    #[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
     {
         platform_regions.push(PlatformRegion {
             start_addr: caliptra_mcu_registers_generated::usb_combo::USB_COMBO_ADDR as *const u8,
@@ -859,25 +861,63 @@ pub unsafe fn main() {
         feature = "test-mctp-capsule-loopback"
     ))]
     let mux_mctp = {
-        if MCU_STRAPS.active_i3c > 1 {
+        #[cfg(feature = "mctp-usb")]
+        {
+            caliptra_mcu_romtime::println!("[mcu-runtime] Active transport for MCTP: USB");
+            caliptra_mcu_components::mux_mctp::MCTPUsbMuxComponent::new(
+                &emulator_peripherals.usb,
+                mux_alarm,
+            )
+            .with_uuid(mctp_endpoint_uuid)
+            .finalize(caliptra_mcu_components::mctp_usb_mux_component_static!(
+                InternalTimers
+            ))
+        }
+        #[cfg(not(feature = "mctp-usb"))]
+        {
+            if MCU_STRAPS.active_i3c > 1 {
+                caliptra_mcu_romtime::println!(
+                    "[mcu-runtime] WARNING: invalid active_i3c value {}, falling back to 0",
+                    MCU_STRAPS.active_i3c
+                );
+            }
+            let active_i3c_core = if MCU_STRAPS.active_i3c == 1 {
+                &peripherals.i3c1
+            } else {
+                &peripherals.i3c
+            };
             caliptra_mcu_romtime::println!(
-                "[mcu-runtime] WARNING: invalid active_i3c value {}, falling back to 0",
+                "[mcu-runtime] Active I3C core for MCTP: {}",
                 MCU_STRAPS.active_i3c
             );
+            caliptra_mcu_components::mux_mctp::MCTPMuxComponent::new(active_i3c_core, mux_alarm)
+                .with_uuid(mctp_endpoint_uuid)
+                .finalize(mctp_mux_component_static!(InternalTimers, MCTPI3CBinding))
         }
-        let active_i3c_core = if MCU_STRAPS.active_i3c == 1 {
-            &peripherals.i3c1
-        } else {
-            &peripherals.i3c
-        };
-        caliptra_mcu_romtime::println!(
-            "[mcu-runtime] Active I3C core for MCTP: {}",
-            MCU_STRAPS.active_i3c
-        );
-        caliptra_mcu_components::mux_mctp::MCTPMuxComponent::new(active_i3c_core, mux_alarm)
-            .with_uuid(mctp_endpoint_uuid)
-            .finalize(mctp_mux_component_static!(InternalTimers, MCTPI3CBinding))
     };
+
+    #[cfg(all(
+        feature = "mctp-usb",
+        any(
+            feature = "spdm",
+            feature = "streaming-boot",
+            feature = "firmware-update",
+            feature = "mctp-vdm-service"
+        )
+    ))]
+    type ActiveMctpBinding =
+        caliptra_mcu_capsules_runtime::mctp::usb_binding::MCTPUsbBinding<'static>;
+    #[cfg(all(
+        not(feature = "mctp-usb"),
+        any(
+            feature = "spdm",
+            feature = "streaming-boot",
+            feature = "firmware-update",
+            feature = "mctp-vdm-service"
+        )
+    ))]
+    type ActiveMctpBinding =
+        caliptra_mcu_capsules_runtime::mctp::transport_binding::MCTPI3CBinding<'static>;
 
     #[cfg(feature = "spdm")]
     let mctp_spdm = caliptra_mcu_components::mctp_driver::MCTPDriverComponent::new(
@@ -886,7 +926,10 @@ pub unsafe fn main() {
         mux_mctp,
         MessageType::Spdm,
     )
-    .finalize(mctp_driver_component_static!(InternalTimers));
+    .finalize(mctp_driver_component_static!(
+        InternalTimers,
+        ActiveMctpBinding
+    ));
 
     // let mctp_secure_spdm = caliptra_mcu_components::mctp_driver::MCTPDriverComponent::new(
     //     board_kernel,
@@ -894,7 +937,7 @@ pub unsafe fn main() {
     //     mux_mctp,
     //     MessageType::SecureSpdm,
     // )
-    // .finalize(mctp_driver_component_static!(InternalTimers));
+    // .finalize(mctp_driver_component_static!(InternalTimers, ActiveMctpBinding));
 
     #[cfg(any(feature = "streaming-boot", feature = "firmware-update"))]
     let mctp_pldm = caliptra_mcu_components::mctp_driver::MCTPDriverComponent::new(
@@ -903,7 +946,10 @@ pub unsafe fn main() {
         mux_mctp,
         MessageType::Pldm,
     )
-    .finalize(mctp_driver_component_static!(InternalTimers));
+    .finalize(mctp_driver_component_static!(
+        InternalTimers,
+        ActiveMctpBinding
+    ));
 
     // Enable MCTP Caliptra VDM driver
     #[cfg(feature = "mctp-vdm-service")]
@@ -913,7 +959,10 @@ pub unsafe fn main() {
         mux_mctp,
         MessageType::Caliptra,
     )
-    .finalize(mctp_driver_component_static!(InternalTimers));
+    .finalize(mctp_driver_component_static!(
+        InternalTimers,
+        ActiveMctpBinding
+    ));
     #[cfg(feature = "mctp-vdm-service")]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP Caliptra driver component initialized");
 
