@@ -9,12 +9,12 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use caliptra_spdm_vdm_client::ocp_dev_identity_provision::{
+use clap::{Args, Parser, Subcommand};
+use ocp_dev_identity_provision::ocp_dev_identity_provision::{
     default_vendor_trust_anchor_path, discover, export_csr, provision_device_identity,
     DeviceOptions, ExportCsrOptions, ProvisionOptions, DEFAULT_LDEVID_KEY_PAIR_ID,
     DEFAULT_OWNER_SLOT_ID, DEFAULT_SERVER,
 };
-use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser, Debug)]
 #[command(name = "ocp_dev_identity_provision_tool")]

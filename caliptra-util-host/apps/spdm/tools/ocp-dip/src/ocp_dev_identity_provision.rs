@@ -40,7 +40,7 @@ use x509_cert::time::Validity;
 use x509_cert::Certificate;
 
 use crate::ocp_dip::{self, AttestedCsr, DerivationAttribute, KeyPair};
-use crate::{
+use caliptra_spdm_vdm_client::{
     AsymmetricCommandAuthorizer, AuthorizedCommandData, CommandAuthChallengeSigner, SpdmVdmClient,
 };
 
@@ -515,6 +515,7 @@ pub fn default_vendor_trust_anchor_path() -> PathBuf {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     PathBuf::from(manifest_dir)
         .parent()
+        .and_then(|tools_dir| tools_dir.parent())
         .map(|spdm_dir| spdm_dir.join("certs/test_vendor_root.der"))
         .unwrap_or_else(|| PathBuf::from("certs/test_vendor_root.der"))
 }

@@ -3,7 +3,7 @@
 //! Integration test for Caliptra VDM commands over SPDM vendor-defined messages.
 //!
 //! These tests spawn the `caliptra-spdm-validator` binary (from
-//! caliptra-spdm-vdm-client) against the MCU's SPDM responder in two shapes:
+//! `apps/spdm/tools/caliptra-vdm-validator`) against the MCU's SPDM responder in two shapes:
 //!
 //! - the command suite (ExportAttestedCsr, GetAttestation), which needs no
 //!   provisioned fuses;

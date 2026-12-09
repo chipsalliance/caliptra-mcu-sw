@@ -6,13 +6,12 @@
 //! handles result collection and reporting.
 //!
 //! To add a new command:
-//! 1. Add a typed method in `SpdmVdmClient` (lib.rs)
+//! 1. Add a typed method in `SpdmVdmClient` (`apps/spdm/client/src/lib.rs`)
 //! 2. Add `run_<command>()` function below
 //! 3. Call it from `run_all()`
 //! 4. Add a config section in `config.rs`
 
 use crate::config::TestConfig;
-use crate::{AuthorizedCommandData, SpdmVdmClient};
 use caliptra_mcu_command_auth_challenge_signer::{CommandAuthChallengeSigner, HybridMessageSigner};
 use caliptra_mcu_core_util_host_command_types::attestation::{
     formats_from_bitmap, AsymAlgo, AttestationValidationError, EvidenceFormat, PkiEntitySlot,
@@ -36,6 +35,7 @@ use caliptra_mcu_core_util_host_command_types::fuse::{
 use caliptra_mcu_core_util_host_transport::{CaliptraVdmCommand, CaliptraVdmCompletionCode};
 use caliptra_mcu_debug_unlock_signer::{DebugUnlockSigner, ProdDebugUnlockChallenge};
 use caliptra_mcu_mbox_common::messages::{HybridSignature, AUTH_CMD_NONCE_LEN};
+use caliptra_spdm_vdm_client::{AuthorizedCommandData, SpdmVdmClient};
 use caliptra_util_host_commands::api::CaliptraApiError;
 
 /// Result of a single validation check.

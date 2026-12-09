@@ -10,11 +10,13 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=LIBSPDM_LIB_DIR");
+
     let lib_dir = env::var("LIBSPDM_LIB_DIR").unwrap_or_else(|_| {
         // Default: look relative to the caliptra-util-host workspace target directory
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         manifest_dir
-            .join("../../../target/libspdm-lib")
+            .join("../../../../target/libspdm-lib")
             .to_string_lossy()
             .to_string()
     });
