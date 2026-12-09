@@ -81,6 +81,7 @@ all-features = [
   "flash-boot",
   "firmware-update",
   "doe",
+  "spdm-session-retention",
   "userspace-log",
   "mctp-vdm-service",
 ]
@@ -143,6 +144,12 @@ ocp-lock = [
     "caliptra-mcu-spdm-vdm-handler/ocp-lock",
 ]
 doe = ["spdm"]
+# Responder policy for retaining SPDM sessions across Hitless Firmware Updates
+# when the Requester negotiates TerminationPolicy == 1 in KEY_EXCHANGE_REQ.
+spdm-session-retention = [
+  "doe",
+  "caliptra-mcu-spdm-pal/spdm-session-retention",
+]
 userspace-log = [
   "dep:defmt",
   "caliptra-mcu-mbox-lib/release",
@@ -199,6 +206,8 @@ test-doe-transport-loopback = []
 test-log-flash-circular = []
 test-log-flash-linear = []
 test-mcu-mbox-driver = []
+test-usb-stress-dev0 = []
+test-usb-stress-dev0-htg940 = []
 test-ekp = ["test-mcu-mbox-cmds", "ocp-lock"]
 test-mcu-mbox-soc-requester-loopback = []
 test-mcu-rom-flash-access = []
@@ -269,8 +278,8 @@ set-certificate = ["cert-provisioning"]
 test-mctp-spdm-set-certificate = ["spdm", "cert-provisioning"]
 test-doe-spdm-responder-conformance = ["spdm", "doe"]
 test-doe-spdm-tdisp-ide-validator = ["spdm", "doe"]
+test-spdm-session-retention = ["spdm-session-retention"]
 # --- Test features: pass-through (no cfg in source, host-side only) ---
 test-doe-discovery = []
 test-mctp-ctrl-cmds = []
-test-mctp-linux-i3c = []
 active-i3c1 = []

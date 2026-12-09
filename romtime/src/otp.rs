@@ -95,16 +95,20 @@ impl Otp {
     }
 
     /// Lock vendor PK hash slot `index` and all higher slots until reset.
-    pub fn volatile_lock(&self, index: u32) {
+    pub fn volatile_lock(&self, index: usize) -> McuResult<()> {
+        vendor_pk_hash_entry(index)?;
         #[cfg(hw_capability = "vendor-pk-hash-lock-masks")]
         {
-            let (manuf, prod) = vendor_pk_hash_lock_masks(index);
+            let (manuf, prod) = vendor_pk_hash_lock_masks(index as u32);
             self.registers.manuf_pk_hash_volatile_lock.set(manuf);
             self.registers.vendor_pk_hash_volatile_lock.set(prod);
         }
         // The register holds the 1-based first locked production slot.
         #[cfg(not(hw_capability = "vendor-pk-hash-lock-masks"))]
-        self.registers.vendor_pk_hash_volatile_lock.set(index + 1);
+        self.registers
+            .vendor_pk_hash_volatile_lock
+            .set(index as u32 + 1);
+        Ok(())
     }
 
     pub fn wait_for_not_pending(&self) -> McuResult<()> {

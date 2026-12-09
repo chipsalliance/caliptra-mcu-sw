@@ -11,8 +11,8 @@
 //! 3. Session used for secured message framing
 //! 4. GET_VERSION or error → [`SessionManager::remove_all_and_destroy`]
 
-use caliptra_mcu_spdm_codec::SpdmVersion;
-use caliptra_mcu_spdm_traits::{McuResult, SpdmPalHash, SpdmPalIo};
+use caliptra_mcu_spdm_codec::{CapFlags, OtherParamSupport, SpdmVersion};
+use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAsymAlgo, SpdmPalHash, SpdmPalIo};
 use core::ops::{Deref, DerefMut};
 
 use crate::error::{SpdmResult, SPDM_SESSION_LIMIT_EXCEEDED};
@@ -27,6 +27,48 @@ pub enum SessionState {
     HandshakeInProgress,
     /// FINISH done, data keys active.
     Established,
+}
+
+/// Per-session negotiated connection parameters.
+///
+/// Captured when the session is created during `KEY_EXCHANGE` and persisted
+/// across hitless firmware updates when `termination_policy` is `true`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct SessionNegotiatedState {
+    /// Negotiated SPDM version (`V12`, `V13`, `V14`).
+    pub version: SpdmVersion,
+    /// Negotiated asymmetric signing algorithm (`EccP384` or `MlDsa87`).
+    pub asym_algo: SpdmPalAsymAlgo,
+    /// Negotiated `OtherParamsSelection` bitmap (`MULTI_KEY_CONN`, etc.).
+    pub other_param_sel: OtherParamSupport,
+    /// Whether this session is retained in persistent storage (`TerminationPolicy == 1`
+    /// and allowed by the Responder's `retain_session` policy).
+    pub termination_policy: bool,
+    /// Whether this session was restored from persistent storage after a hitless update.
+    pub restored_from_hfu: bool,
+    /// Peer-advertised capability flags (`CHUNK`, `LARGE_RESP`, etc.).
+    pub peer_cap_flags: CapFlags,
+    /// Peer-advertised `DataTransferSize`.
+    pub peer_data_transfer_size: u32,
+    /// Peer-advertised `MaxSPDMmsgSize`.
+    pub peer_max_spdm_msg_size: u32,
+}
+
+impl SessionNegotiatedState {
+    /// Construct default per-session parameters for a given SPDM version.
+    #[inline]
+    pub const fn default_for_version(version: SpdmVersion) -> Self {
+        Self {
+            version,
+            asym_algo: SpdmPalAsymAlgo::EccP384,
+            other_param_sel: OtherParamSupport::EMPTY,
+            termination_policy: false,
+            restored_from_hfu: false,
+            peer_cap_flags: CapFlags::EMPTY,
+            peer_data_transfer_size: 0,
+            peer_max_spdm_msg_size: 0,
+        }
+    }
 }
 
 // ── Per-session TH transcript ───────────────────────────────────────
@@ -93,29 +135,33 @@ impl<S> SessionTranscript<S> {
     }
 
     /// Append data to the running TH.
-    pub async fn append<H: SpdmPalHash<State = S>>(
-        &mut self,
-        hash: &H,
-        io: &impl SpdmPalIo,
-        data: &[u8],
-    ) -> McuResult<()> {
-        let state = self.th.as_mut().ok_or(mcu_error::codes::INVARIANT)?;
-        hash.hash_update(io, state, data).await
+    pub fn append<'a, H: SpdmPalHash<State = S> + 'a>(
+        &'a mut self,
+        hash: &'a H,
+        io: &'a impl SpdmPalIo,
+        data: &'a [u8],
+    ) -> impl core::future::Future<Output = McuResult<()>> + 'a {
+        crate::transcript::NoInlineFut(async move {
+            let state = self.th.as_mut().ok_or(mcu_error::codes::INVARIANT)?;
+            hash.hash_update(io, state, data).await
+        })
     }
 
     /// Clone the running state and finalize the clone to produce a
     /// digest, leaving the original state intact for further appending.
     ///
     /// Used for TH1 (signing) and TH1' (HMAC) snapshots.
-    pub async fn clone_and_finalize<H: SpdmPalHash<State = S>>(
-        &self,
-        hash: &H,
-        io: &impl SpdmPalIo,
-        out: &mut [u8],
-    ) -> McuResult<()> {
-        let state = self.th.as_ref().ok_or(mcu_error::codes::INVARIANT)?;
-        let mut clone = hash.hash_clone(io, state)?;
-        hash.hash_finish(io, &mut clone, out).await
+    pub fn clone_and_finalize<'a, H: SpdmPalHash<State = S> + 'a>(
+        &'a self,
+        hash: &'a H,
+        io: &'a impl SpdmPalIo,
+        out: &'a mut [u8],
+    ) -> impl core::future::Future<Output = McuResult<()>> + 'a {
+        crate::transcript::NoInlineFut(async move {
+            let state = self.th.as_ref().ok_or(mcu_error::codes::INVARIANT)?;
+            let mut clone = hash.hash_clone(io, state)?;
+            hash.hash_finish(io, &mut clone, out).await
+        })
     }
 
     /// Finalize destructively (last use — e.g. TH2).
@@ -140,8 +186,12 @@ impl<S> SessionTranscript<S> {
 pub struct SessionInfo<K: Clone, S> {
     /// Combined session ID: `(rsp_session_id << 16) | req_session_id`.
     pub session_id: u32,
+    /// Persistent store slot index when retained in persistent storage.
+    pub persistent_slot: Option<u16>,
     /// Lifecycle state.
     pub state: SessionState,
+    /// Per-session negotiated connection parameters.
+    pub negotiated: SessionNegotiatedState,
     /// Key schedule (owns all CMK handles for this session).
     pub key_schedule: KeySchedule<K>,
     /// Per-session TH transcript hash state.
@@ -160,10 +210,46 @@ impl<K: Clone, S> SessionInfo<K, S> {
     /// Construct a new `SessionInfo` value. Caller is responsible for
     /// wrapping it in the appropriate box type via the PAL allocator.
     pub fn new(session_id: u32, version: SpdmVersion) -> Self {
+        Self::with_negotiated(
+            session_id,
+            SessionNegotiatedState::default_for_version(version),
+        )
+    }
+
+    /// Construct a new `SessionInfo` with explicit per-session negotiated parameters.
+    pub fn with_negotiated(session_id: u32, negotiated: SessionNegotiatedState) -> Self {
         Self {
             session_id,
+            persistent_slot: None,
             state: SessionState::HandshakeInProgress,
-            key_schedule: KeySchedule::new(spdm_version_str(version)),
+            negotiated,
+            key_schedule: KeySchedule::new(spdm_version_str(negotiated.version)),
+            transcript: SessionTranscript::new(),
+        }
+    }
+
+    /// Construct an established `SessionInfo` from restored persistence state.
+    pub fn from_restored(
+        session_id: u32,
+        persistent_slot: u16,
+        negotiated: SessionNegotiatedState,
+        request_data_secret: K,
+        response_data_secret: K,
+        request_seq: u64,
+        response_seq: u64,
+    ) -> Self {
+        Self {
+            session_id,
+            persistent_slot: Some(persistent_slot),
+            state: SessionState::Established,
+            negotiated,
+            key_schedule: KeySchedule::from_restored_data_keys(
+                spdm_version_str(negotiated.version),
+                request_data_secret,
+                response_data_secret,
+                request_seq,
+                response_seq,
+            ),
             transcript: SessionTranscript::new(),
         }
     }
@@ -213,20 +299,81 @@ impl<K: Clone, S, B: Deref<Target = SessionInfo<K, S>> + DerefMut, const N: usiz
         version: SpdmVersion,
         alloc_fn: impl FnOnce(SessionInfo<K, S>) -> McuResult<B>,
     ) -> SpdmResult<u32> {
+        self.create_session_with_negotiated(
+            req_session_id,
+            SessionNegotiatedState::default_for_version(version),
+            alloc_fn,
+        )
+    }
+
+    /// Allocate a new session slot with explicit per-session negotiated parameters.
+    pub fn create_session_with_negotiated(
+        &mut self,
+        req_session_id: u16,
+        negotiated: SessionNegotiatedState,
+        alloc_fn: impl FnOnce(SessionInfo<K, S>) -> McuResult<B>,
+    ) -> SpdmResult<u32> {
+        let rsp_id = self.alloc_rsp_session_id(req_session_id)?;
+        let session_id = ((rsp_id as u32) << 16) | (req_session_id as u32);
+        self.insert_with_negotiated(session_id, negotiated, alloc_fn)?;
+        Ok(session_id)
+    }
+
+    pub(crate) fn insert_with_negotiated(
+        &mut self,
+        session_id: u32,
+        negotiated: SessionNegotiatedState,
+        alloc_fn: impl FnOnce(SessionInfo<K, S>) -> McuResult<B>,
+    ) -> SpdmResult<&mut SessionInfo<K, S>> {
         let slot = self
             .sessions
             .iter()
             .position(|s| s.is_none())
             .ok_or(SPDM_SESSION_LIMIT_EXCEEDED)?;
+        let entry = &mut self.sessions[slot];
+        *entry = Some(alloc_fn(SessionInfo::with_negotiated(
+            session_id, negotiated,
+        ))?);
+        entry
+            .as_mut()
+            .map(|b| &mut **b)
+            .ok_or(SPDM_SESSION_LIMIT_EXCEEDED)
+    }
 
-        // Pick a responder session ID that avoids collision.
-        let rsp_id = self.alloc_rsp_session_id(req_session_id)?;
-        let session_id = ((rsp_id as u32) << 16) | (req_session_id as u32);
-
-        let info = SessionInfo::new(session_id, version);
+    /// Insert an already-established restored session into the session table.
+    pub fn restore_session(
+        &mut self,
+        info: SessionInfo<K, S>,
+        alloc_fn: impl FnOnce(SessionInfo<K, S>) -> McuResult<B>,
+    ) -> McuResult<()> {
+        let rsp_id = (info.session_id >> 16) as u16;
+        if rsp_id == 0 || self.has_rsp_id(rsp_id) {
+            return Err(mcu_error::codes::INVARIANT);
+        }
+        let slot = self
+            .sessions
+            .iter()
+            .position(|s| s.is_none())
+            .ok_or(mcu_error::codes::INVARIANT)?;
         self.sessions[slot] = Some(alloc_fn(info)?);
+        self.advance_past_rsp_id(rsp_id);
+        Ok(())
+    }
 
-        Ok(session_id)
+    pub(crate) fn has_rsp_id(&self, rsp_id: u16) -> bool {
+        self.sessions
+            .iter()
+            .flatten()
+            .any(|s| (s.session_id >> 16) as u16 == rsp_id)
+    }
+
+    pub(crate) fn advance_past_rsp_id(&mut self, rsp_id: u16) {
+        if self.next_rsp_session_id == rsp_id {
+            self.next_rsp_session_id = self.next_rsp_session_id.wrapping_add(1);
+            if self.next_rsp_session_id == 0 {
+                self.next_rsp_session_id = 1;
+            }
+        }
     }
 
     /// Look up a session by combined ID.
@@ -280,7 +427,7 @@ impl<K: Clone, S, B: Deref<Target = SessionInfo<K, S>> + DerefMut, const N: usiz
 
     /// Allocate a responder session ID that doesn't collide with
     /// existing sessions. Skips ID 0.
-    fn alloc_rsp_session_id(&mut self, req_id: u16) -> SpdmResult<u16> {
+    pub(crate) fn alloc_rsp_session_id(&mut self, _req_id: u16) -> SpdmResult<u16> {
         // Try up to N+1 IDs (to handle wrap-around)
         for _ in 0..=N {
             let rsp_id = self.next_rsp_session_id;
@@ -289,13 +436,7 @@ impl<K: Clone, S, B: Deref<Target = SessionInfo<K, S>> + DerefMut, const N: usiz
                 self.next_rsp_session_id = 1;
             }
 
-            let combined = ((rsp_id as u32) << 16) | (req_id as u32);
-            let collision = self
-                .sessions
-                .iter()
-                .flatten()
-                .any(|s| s.session_id == combined);
-            if !collision {
+            if !self.has_rsp_id(rsp_id) {
                 return Ok(rsp_id);
             }
         }

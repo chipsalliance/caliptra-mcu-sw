@@ -532,6 +532,7 @@ fn test_fe_prog_mailbox_validation_and_repetition() -> Result<()> {
 fn test_vendor_pk_hash_provision_and_revoke_mailbox() -> Result<()> {
     let mut hw = start_command_authorized_runtime(TestParams {
         feature: Some("test-mcu-mbox-cmds"),
+        initial_mcu_generic_input_wires: [0, 1],
         ..Default::default()
     });
     hw.step_until(|hw| {

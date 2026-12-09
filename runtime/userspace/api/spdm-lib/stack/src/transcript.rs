@@ -20,6 +20,21 @@
 
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalHash, SpdmPalHashAlgo, SpdmPalIo};
 
+pub(crate) struct NoInlineFut<F>(pub(crate) F);
+
+impl<F: core::future::Future> core::future::Future for NoInlineFut<F> {
+    type Output = F::Output;
+
+    #[inline(never)]
+    fn poll(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        // SAFETY: structural pin projection to inner future.
+        unsafe { self.map_unchecked_mut(|s| &mut s.0).poll(cx) }
+    }
+}
+
 /// One of the running transcripts the responder maintains.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -66,6 +81,7 @@ impl<S> Transcript<S> {
     ///
     /// Called by the dispatcher on every `GET_VERSION` so a restarted
     /// negotiation cannot reuse VCA/M1/L1 state from the prior connection.
+    #[inline(never)]
     pub fn reset(&mut self) {
         self.vca = None;
         self.m1 = None;
@@ -81,7 +97,7 @@ impl<S> Transcript<S> {
     where
         H: SpdmPalHash<State = S> + 'a,
     {
-        self.append(Slot::Vca, hash, io, bytes)
+        NoInlineFut(self.append(Slot::Vca, hash, io, bytes))
     }
 
     pub fn append_m1<'a, H>(
@@ -93,7 +109,7 @@ impl<S> Transcript<S> {
     where
         H: SpdmPalHash<State = S> + 'a,
     {
-        self.append(Slot::M1, hash, io, bytes)
+        NoInlineFut(self.append(Slot::M1, hash, io, bytes))
     }
 
     pub fn append_l1<'a, H>(
@@ -105,7 +121,7 @@ impl<S> Transcript<S> {
     where
         H: SpdmPalHash<State = S> + 'a,
     {
-        self.append(Slot::L1, hash, io, bytes)
+        NoInlineFut(self.append(Slot::L1, hash, io, bytes))
     }
 
     pub fn finalize_m1<'a, H>(
@@ -117,7 +133,7 @@ impl<S> Transcript<S> {
     where
         H: SpdmPalHash<State = S> + 'a,
     {
-        self.finalize(Slot::M1, hash, io, out)
+        NoInlineFut(self.finalize(Slot::M1, hash, io, out))
     }
 
     pub fn finalize_l1<'a, H>(
@@ -129,12 +145,11 @@ impl<S> Transcript<S> {
     where
         H: SpdmPalHash<State = S> + 'a,
     {
-        self.finalize(Slot::L1, hash, io, out)
+        NoInlineFut(self.finalize(Slot::L1, hash, io, out))
     }
 
-    // ---- Workhorses (the only `#[inline(never)]` symbols) ---------------
+    // ---- Workhorses ------------------------------------------------------
 
-    #[inline(never)]
     async fn append<H>(
         &mut self,
         slot: Slot,
@@ -152,7 +167,11 @@ impl<S> Transcript<S> {
                 return Ok(());
             }
             Slot::M1 if self.m1.is_none() => {
-                let vca = self.vca.as_ref().ok_or(mcu_error::codes::INVARIANT)?;
+                // M1 is only finalized by plaintext CHALLENGE. Inside a restored
+                // session where no plaintext VCA is active, skip M1 accumulation.
+                let Some(vca) = self.vca.as_ref() else {
+                    return Ok(());
+                };
                 self.m1 = Some(hash.hash_clone(io, vca)?);
             }
             Slot::L1 if self.l1.is_none() => {
@@ -165,7 +184,6 @@ impl<S> Transcript<S> {
         hash.hash_update(io, state, bytes).await
     }
 
-    #[inline(never)]
     async fn finalize<H>(
         &mut self,
         slot: Slot,

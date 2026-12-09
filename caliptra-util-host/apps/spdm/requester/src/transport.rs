@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use libspdm::libspdm_rs;
@@ -158,11 +158,15 @@ unsafe extern "C" fn spdm_release_receiver_buffer(
 fn setup_io_buffers(context: *mut c_void, buffer_size: usize) -> anyhow::Result<()> {
     {
         let mut send = IO_SEND_BUFFER.lock().unwrap();
-        *send = Some(vec![0u8; buffer_size]);
+        if send.as_ref().is_none_or(|b| b.len() < buffer_size) {
+            *send = Some(vec![0u8; buffer_size]);
+        }
     }
     {
         let mut recv = IO_RECEIVE_BUFFER.lock().unwrap();
-        *recv = Some(vec![0u8; buffer_size]);
+        if recv.as_ref().is_none_or(|b| b.len() < buffer_size) {
+            *recv = Some(vec![0u8; buffer_size]);
+        }
     }
 
     unsafe {
@@ -232,12 +236,17 @@ impl SpdmDeviceIo for TcpSpdmDeviceIo {
 const SOCKET_HEADER_LEN: usize = 12;
 /// Normal SPDM message command.
 const SOCKET_SPDM_COMMAND_NORMAL: u32 = 0x0001;
+/// Out-of-band command instructing the bridge to perform a Hitless Firmware
+/// Update (HFU) and wait for SPDM responder readiness before acknowledging.
+pub const SOCKET_SPDM_COMMAND_OOB_HITLESS_UPDATE: u32 = 0x8010;
 /// Stop command to terminate the bridge.
 const SOCKET_SPDM_COMMAND_STOP: u32 = 0xFFFE;
 /// Test/hello command for initial handshake.
 const SOCKET_SPDM_COMMAND_TEST: u32 = 0xDEAD;
 /// MCTP transport type identifier.
 pub const SOCKET_TRANSPORT_TYPE_MCTP: u32 = 0x01;
+/// PCIe DOE transport type identifier.
+pub const SOCKET_TRANSPORT_TYPE_PCI_DOE: u32 = 0x02;
 
 /// Socket-framed SPDM device I/O for use with `SpdmValidatorRunner` bridge.
 ///
@@ -250,6 +259,7 @@ pub const SOCKET_TRANSPORT_TYPE_MCTP: u32 = 0x01;
 pub struct SpdmSocketDeviceIo {
     stream: TcpStream,
     transport_type: u32,
+    last_sent_normal: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl SpdmSocketDeviceIo {
@@ -261,6 +271,7 @@ impl SpdmSocketDeviceIo {
         Ok(Self {
             stream,
             transport_type,
+            last_sent_normal: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -269,13 +280,21 @@ impl SpdmSocketDeviceIo {
         Self::connect(addr, SOCKET_TRANSPORT_TYPE_MCTP)
     }
 
-    /// Clone this device I/O handle (for sending STOP after the original is consumed).
+    /// Connect using PCIe DOE transport type.
+    pub fn connect_doe(addr: &str) -> anyhow::Result<Self> {
+        Self::connect(addr, SOCKET_TRANSPORT_TYPE_PCI_DOE)
+    }
+
+    /// Clone this device I/O handle (for sending OOB/STOP commands or sharing
+    /// the bridge socket across a secondary requester context).
     ///
-    /// The cloned handle shares the same underlying TCP connection.
+    /// The cloned handle shares the same underlying TCP connection and
+    /// last-sent frame capture buffer.
     pub fn try_clone(&self) -> anyhow::Result<Self> {
         Ok(Self {
             stream: self.stream.try_clone()?,
             transport_type: self.transport_type,
+            last_sent_normal: Arc::clone(&self.last_sent_normal),
         })
     }
 
@@ -300,6 +319,48 @@ impl SpdmSocketDeviceIo {
             std::str::from_utf8(&buf[..size]).unwrap_or("<invalid utf8>")
         );
         Ok(())
+    }
+
+    /// Instruct the bridge to execute an out-of-band Hitless Firmware Update
+    /// (HFU) and wait for the responder to come back online.
+    pub fn trigger_hitless_update(&mut self) -> anyhow::Result<()> {
+        self.send_framed(SOCKET_SPDM_COMMAND_OOB_HITLESS_UPDATE, &[])?;
+        let mut buf = [0u8; 64];
+        let (command, _size) = self.receive_framed(&mut buf)?;
+        if command != SOCKET_SPDM_COMMAND_OOB_HITLESS_UPDATE {
+            return Err(anyhow::anyhow!(
+                "Expected OOB_HITLESS_UPDATE ack ({:#x}), got command {:#x}",
+                SOCKET_SPDM_COMMAND_OOB_HITLESS_UPDATE,
+                command
+            ));
+        }
+        Ok(())
+    }
+
+    /// Send a raw transport-framed payload as `SOCKET_SPDM_COMMAND_NORMAL` and
+    /// return the raw response bytes (`Vec::new()` when the responder silently
+    /// drops the message).
+    pub fn exchange_raw_normal(&mut self, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.send_framed(SOCKET_SPDM_COMMAND_NORMAL, payload)?;
+        let mut buf = vec![0u8; SEND_RECEIVE_BUFFER_LEN];
+        let (command, size) = self.receive_framed(&mut buf)?;
+        if command == SOCKET_SPDM_COMMAND_STOP {
+            return Err(anyhow::anyhow!("Received STOP command from bridge"));
+        }
+        if command != SOCKET_SPDM_COMMAND_NORMAL {
+            return Err(anyhow::anyhow!(
+                "Expected NORMAL response ({:#x}), got command {:#x}",
+                SOCKET_SPDM_COMMAND_NORMAL,
+                command
+            ));
+        }
+        buf.truncate(size);
+        Ok(buf)
+    }
+
+    /// Return the most recent raw frame sent via `SpdmDeviceIo::send()`.
+    pub fn last_sent_normal_frame(&self) -> Option<Vec<u8>> {
+        self.last_sent_normal.lock().unwrap().clone()
     }
 
     /// Send the STOP command to gracefully shut down the bridge.
@@ -347,6 +408,7 @@ impl SpdmSocketDeviceIo {
 
 impl SpdmDeviceIo for SpdmSocketDeviceIo {
     fn send(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        *self.last_sent_normal.lock().unwrap() = Some(data.to_vec());
         self.send_framed(SOCKET_SPDM_COMMAND_NORMAL, data)
     }
 
@@ -354,6 +416,11 @@ impl SpdmDeviceIo for SpdmSocketDeviceIo {
         let (command, size) = self.receive_framed(buf)?;
         if command == SOCKET_SPDM_COMMAND_STOP {
             return Err(anyhow::anyhow!("Received STOP command from bridge"));
+        }
+        if size == 0 {
+            return Err(anyhow::anyhow!(
+                "Empty response from bridge (responder silently dropped message)"
+            ));
         }
         Ok(size)
     }

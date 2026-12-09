@@ -49,6 +49,9 @@ const DEFAULT_PRIVATE_READ_LEN: u16 = 256;
 /// read before giving up (target may not have data queued yet).
 const CLIENT_READ_MAX_RETRIES: u32 = 5000;
 
+/// How long the model's teardown waits for the threads spawned with the emulator state.
+const HELPER_THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Explicit vendor key parameters override `otp_memory`, as on the emulator.
 fn apply_vendor_key_overrides(
     otp: &mut [u8],
@@ -540,6 +543,9 @@ impl McuHwModel for ModelFpgaRealtime {
             cptra_obf_key: params.cptra_obf_key,
             csr_hmac_key: params.csr_hmac_key,
             itrng_nibbles: params.itrng_nibbles,
+            // The standard MCU FPGA fixtures do not request ES1.
+            #[cfg(hw_rev = "latest")]
+            itrng1_nibbles: None,
             etrng_responses: params.etrng_responses,
             trng_mode: Some(caliptra_hw_model::TrngMode::Internal),
             random_sram_puf: params.random_sram_puf,
@@ -775,7 +781,6 @@ impl McuHwModel for ModelFpgaRealtime {
             assert!(self
                 .mci_boot_milestones()
                 .contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE));
-            caliptra_mcu_testing_common::set_runtime_started(true);
             // turn off recovery
             self.base.recovery_started = false;
             println!("Resetting I3C controller");
@@ -785,6 +790,9 @@ impl McuHwModel for ModelFpgaRealtime {
                 ctrl.ready.set(false);
             }
             self.base.i3c_controller().unwrap().configure();
+            // Test threads start to use the I3C bus when they see this flag, so set it only
+            // after the controller has been set up again.
+            caliptra_mcu_testing_common::set_runtime_started(true);
         } else {
             // ROM-only mode: wait for recovery to deliver firmware, but don't
             // assert FIRMWARE_BOOT_FLOW_COMPLETE since the ROM may stay in a
@@ -1052,6 +1060,9 @@ impl SocManager for &mut ModelFpgaRealtime {
 
 impl Drop for ModelFpgaRealtime {
     fn drop(&mut self) {
+        // Ask the threads that use this model's registers to stop.
+        self.state.stop();
+
         self.close_openocd();
 
         // ensure that we put the I3C target into a state where we will reset it properly
@@ -1068,6 +1079,16 @@ impl Drop for ModelFpgaRealtime {
             .store(false, Ordering::Relaxed);
         if let Some(handle) = self.i3c_handle.take() {
             handle.join().expect("Failed to join I3C thread");
+        }
+
+        // Dropping the base model puts the subsystem in reset and resets the AXI bus. A
+        // register access by another thread during either reset can hang the board, so
+        // wait for the threads that hold pointers to the registers.
+        let still_running = self
+            .state
+            .wait_for_spawned_threads(HELPER_THREAD_EXIT_TIMEOUT);
+        for location in still_running {
+            println!("Thread spawned at {location} is still running at model teardown");
         }
     }
 }

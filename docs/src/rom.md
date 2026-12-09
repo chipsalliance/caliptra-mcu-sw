@@ -103,11 +103,13 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
     * [2.2] `SS_OTP_FC_CMD_CFG`: OTP direct-access command-register offset used by Caliptra ROM during UDS/FE programming.
     * [2.1] [`SS_STRAP_GENERIC[0]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): legacy OTP status-register offset and DAI-idle bit index.
     * [2.1] [`SS_STRAP_GENERIC[1]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): legacy OTP direct-access command-register offset.
-    * [`SS_STRAP_GENERIC[2]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): iTRNG health test window size from OTP (bits\[15:0\]) and bypass mode flag (bit\[31\], from ROM parameters)
+    * [2.1] [`SS_STRAP_GENERIC[2]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): iTRNG health test window size from OTP (bits\[15:0\]) and bypass mode flag (bit\[31\], from ROM parameters).
     * [2.2] `SS_FW_FEATURE_CFG`: bit 0 is set when MCU ROM is built with `stable-owner-key`. `RomParameters::vendor_debug_images_disabled` can explicitly set or clear bit 31; `None` preserves platform initialization.
     * [2.1] [`SS_STRAP_GENERIC[3]`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_STRAP_GENERIC): legacy stable-owner-key enable, vendor-debug policy, and owner-SVN handoff.
     * [`CPTRA_I_TRNG_ENTROPY_CONFIG_0`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.CPTRA_I_TRNG_ENTROPY_CONFIG_0): iTRNG entropy configuration word 0, from OTP `cptra_itrng_entropy_config_0`
     * [`CPTRA_I_TRNG_ENTROPY_CONFIG_1`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.CPTRA_I_TRNG_ENTROPY_CONFIG_1): iTRNG entropy configuration word 1, from OTP `cptra_itrng_entropy_config_1`
+    * [2.2] `CPTRA_I_TRNG_ENTROPY_CONFIG_2`: ES0 window from OTP, with the bypass flag and optional single-bit lane from ROM parameters. The ROM does not write `SS_STRAP_GENERIC[2]` for entropy configuration on 2.2.
+    * [2.2] `CPTRA_I_TRNG1_ENTROPY_CONFIG_0/1/2`: on dual-iTRNG hardware, program ES1 independently if `RomParameters::itrng_es1_config` supplies a platform profile. Otherwise preserve the registers (zeros select Core defaults). Dual iTRNG does not allow characterization bypass on either source.
     * [MCI] [`PROD_DEBUG_UNLOCK_PK_HASH_REG`](https://chipsalliance.github.io/caliptra-ss/main/regs/?p=soc.mci_top.mci_reg.PROD_DEBUG_UNLOCK_PK_HASH_REG%5B0%5D%5B0%5D) Production debug unlock public key hashes (384 bytes total for 8 key hashes)
     * [`SS_PROD_DEBUG_UNLOCK_AUTH_PK_HASH_REG_BANK_OFFSET`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_PROD_DEBUG_UNLOCK_AUTH_PK_HASH_REG_BANK_OFFSET): Offset of `PROD_DEBUG_UNLOCK_PK_HASH_REG` within the MCI register bank (`0x480`). Caliptra ROM reads the expected hash for debug level `N` from `MCI_BASE + offset + (N - 1) * 48`.
     * [`SS_NUM_OF_PROD_DEBUG_UNLOCK_AUTH_PK_HASHES`](https://chipsalliance.github.io/caliptra-rtl/main/internal-regs/?p=clp.soc_ifc_reg.SS_NUM_OF_PROD_DEBUG_UNLOCK_AUTH_PK_HASHES): Number of production debug unlock PK hashes available (defaults to the number of entries in the reference fuse map, 8; overridable via the `prod_debug_unlock_auth_pk_hash_count` ROM parameter).
@@ -132,6 +134,7 @@ These are selected based on the MCI `RESET_REASON` register that is set by hardw
 
     > **Note:** Revocation or rotation of the `CPTRA_SS_OWNER_PK_HASH` fuse value is outside the scope of DOT. DOT provides its own key lifecycle (install, lock, unlock, disable) through the DOT blob and fuse array. If an integrator needs to revoke or rotate the fuse-based owner key independently, that must be managed through a separate platform-specific mechanism.
 
+1. [2.2] Assert `END_STASH` to finish the boot measurement-register handshake before Caliptra Runtime waits for it. In `core_test` builds, the test host controls this handshake instead. MCU ROM's optional ROM digest measurement is sent later through the runtime mailbox.
 1. Send the `RI_DOWNLOAD_FIRMWARE` command to Caliptra to start the firmware loading process. Caliptra will:
    1. Follow all of the [steps](https://github.com/chipsalliance/caliptra-sw/blob/main/rom/dev/README.md#firmware-processor-stage) in the Caliptra ROM documentation for firmware loading in the ROM cold reset.
    1. Transition to Caliptra runtime firmware.
@@ -477,12 +480,14 @@ The MCU ROM supports locking the selected vendor public key hash slot (and all h
 *   **Caliptra 2.2**: `MANUF_PK_HASH_VOLATILE_LOCK` bit 0 locks slot 0, and `VENDOR_PK_HASH_VOLATILE_LOCK` bit i locks slot i + 1. Both registers are sticky write-one-to-set: once set, a lock bit stays set until the next subsystem reset.
 *   **Caliptra 2.1**: `VENDOR_PK_HASH_VOLATILE_LOCK` holds the 1-based index of the first locked slot. The ROM writes the selected slot index plus one.
 
+On 2.2, a locked slot rejects DAI writes to both its hash and its PQC key type with `AccessError`, without modifying OTP. These locks do not restrict reads or writes outside the locked slot ranges.
+
 **Strapping Override**:
 The locking behavior is gated by bit 0 of the MCI generic input wires (`mci_reg_generic_input_wires[1]`).
 *   **Production Mode** (Bit 0 is `0`): The ROM automatically applies the volatile lock to the selected key slot index (locking that slot and all higher slots).
 *   **Provisioning Mode** (Bit 0 is `1`): The ROM skips applying the lock, allowing potential post-ROM code to provision higher order hash slots.
 
-> **Note:** On Caliptra 2.1, the lock register remains mutable past the ROM; therefore, the runtime firmware must be trusted to not overwrite the lock and corrupt the hashes.
+> **Note:** On 2.1 the lock register remains mutable past ROM, so runtime firmware must be trusted not to overwrite it. On 2.2 the lock registers are write-one-to-set: later software can add locks, but cannot clear them by writing the registers. Provisioning mode skips setting these locks; it does not clear locks that are already set.
 
 
 ### Warm Reset Considerations

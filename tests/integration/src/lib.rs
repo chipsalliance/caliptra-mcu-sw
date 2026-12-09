@@ -246,7 +246,9 @@ mod test {
                     format!("mcu_rom_prebuilt_{}.bin", safe_name)
                 };
                 let output = target_binary(&filename);
-                if !output.exists() {
+                // A file left by a run with another bundle or hardware revision is replaced.
+                let up_to_date = std::fs::read(&output).is_ok_and(|old| old == rom_data);
+                if !up_to_date {
                     if let Some(parent) = output.parent() {
                         std::fs::create_dir_all(parent).ok();
                     }
@@ -1967,6 +1969,7 @@ mod test {
     run_test!(test_doe_transport_loopback, example_app);
     run_test!(test_doe_user_loopback, example_app);
     run_test!(test_doe_discovery, example_app);
+    run_test!(test_spdm_session_retention, nightly);
     run_test!(test_get_device_state, example_app);
     run_test!(test_flash_ctrl_init);
     run_test!(test_flash_ctrl_read_write_page);

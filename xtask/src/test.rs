@@ -146,19 +146,43 @@ fn cargo_test_archive(archive_file: &str) -> Result<()> {
 struct FeatureVariantTest {
     packages: &'static [&'static str],
     features: &'static str,
+    latest_only: bool,
 }
 
 /// Host unit tests gated behind non-default crate features. The main
 /// `--workspace` nextest run/archive passes no `--features`, so these tests
 /// would otherwise never be compiled in CI. Each entry runs as its own
 /// `cargo nextest run` pass.
-const FEATURE_VARIANT_TESTS: &[FeatureVariantTest] = &[FeatureVariantTest {
-    packages: &["caliptra-mcu-mbox-lib", "caliptra-mcu-spdm-vdm-handler"],
-    features: "caliptra-mcu-mbox-lib/attested-csr,caliptra-mcu-mbox-lib/unsafe-allow-mcu-signing-oracle,caliptra-mcu-spdm-vdm-handler/attested-csr",
-}];
+const FEATURE_VARIANT_TESTS: &[FeatureVariantTest] = &[
+    FeatureVariantTest {
+        packages: &["caliptra-mcu-usb-common"],
+        features: "caliptra-mcu-usb-common/test-stress",
+        latest_only: true,
+    },
+    FeatureVariantTest {
+        packages: &["caliptra-mcu-mbox-lib", "caliptra-mcu-spdm-vdm-handler"],
+        features: "caliptra-mcu-mbox-lib/attested-csr,caliptra-mcu-mbox-lib/unsafe-allow-mcu-signing-oracle,caliptra-mcu-spdm-vdm-handler/attested-csr",
+        latest_only: false,
+    },
+    FeatureVariantTest {
+        packages: &["mcu-caliptra-api"],
+        features: "mcu-caliptra-api/ocp-lock",
+        latest_only: false,
+    },
+];
 
 pub(crate) fn feature_variant_tests() -> Result<()> {
-    for FeatureVariantTest { packages, features } in FEATURE_VARIANT_TESTS {
+    let revision =
+        caliptra_mcu_hw_revision::HardwareRevision::from_env().map_err(|error| anyhow!(error))?;
+    for FeatureVariantTest {
+        packages,
+        features,
+        latest_only,
+    } in FEATURE_VARIANT_TESTS
+    {
+        if *latest_only && revision != caliptra_mcu_hw_revision::HardwareRevision::Latest {
+            continue;
+        }
         println!("Running: cargo nextest run --features {features}");
         let mut args = vec!["nextest", "run", "--no-fail-fast"];
         for package in *packages {

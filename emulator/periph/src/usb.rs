@@ -2,7 +2,7 @@
 
 //! Behavioral LPCIP compound controller, separate from the OpenTitan USBDEV.
 
-use caliptra_emu_bus::ReadWriteRegister;
+use caliptra_emu_bus::{ActionHandle, Clock, ReadWriteRegister, Timer};
 use caliptra_emu_cpu::Irq;
 use caliptra_mcu_emulator_registers_generated::{
     usb_combo::UsbComboPeripheral, usb_dev0_mem::UsbDev0MemPeripheral, usb_dev1::UsbDev1Peripheral,
@@ -739,6 +739,9 @@ pub struct UsbCombo {
     device1: LpcipUsbHostController,
     hub: Arc<Mutex<hub::Hub>>,
     recovery_events: Option<recovery::RecoveryEvents>,
+    timer: Option<Timer>,
+    /// The scheduled poll that forwards recovery events.
+    next_poll: Option<ActionHandle>,
 }
 
 impl Default for UsbCombo {
@@ -764,6 +767,8 @@ impl Default for UsbCombo {
             device1,
             hub: Arc::new(Mutex::new(hub::Hub::default())),
             recovery_events: None,
+            timer: None,
+            next_poll: None,
         }
     }
 }
@@ -773,11 +778,25 @@ impl UsbCombo {
         Self::default()
     }
 
-    pub fn new_with_irq(irq: Irq, legacy_host: crate::UsbHostController) -> Self {
+    pub fn new_with_irq(clock: &Clock, irq: Irq, legacy_host: crate::UsbHostController) -> Self {
         let mut combo = Self::new();
+        combo.timer = Some(Timer::new(clock));
         combo.device0.irq = Some(irq);
         combo.device0.legacy_host = Some(legacy_host);
         combo
+    }
+
+    /// Schedules a poll on the next clock cycle while the recovery event
+    /// channels are registered. poll() forwards the recovery events between
+    /// Caliptra and the MCU, and no other peripheral polls that often.
+    fn schedule_recovery_poll(&mut self) {
+        if self.recovery_events.is_none() {
+            return;
+        }
+        let Some(timer) = &self.timer else { return };
+        if self.next_poll.is_none() || timer.fired(&mut self.next_poll) {
+            self.next_poll = Some(timer.schedule_poll_in(1));
+        }
     }
 
     pub fn host_controller(&self) -> LpcipUsbHostController {
@@ -901,9 +920,11 @@ impl UsbComboPeripheral for UsbCombo {
             to_mcu,
             from_mcu,
         ));
+        self.schedule_recovery_poll();
     }
 
     fn poll(&mut self) {
+        self.schedule_recovery_poll();
         if let Some(events) = &mut self.recovery_events {
             events.poll(
                 self.device0

@@ -18,7 +18,7 @@ use crate::elf;
 use crate::tests;
 use caliptra_api_types::DeviceLifecycle;
 use caliptra_emu_bus::BusMmio;
-use caliptra_emu_bus::{Bus, Clock, Timer};
+use caliptra_emu_bus::{Bus, Clock, Timer, TimerAction};
 use caliptra_emu_cpu::{Cpu, Pic, RvInstr, StepAction};
 use caliptra_emu_periph::CaliptraRootBus as CaliptraMainRootBus;
 use caliptra_emu_periph::MailboxRequester;
@@ -60,9 +60,30 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use tests::pldm_request_response_test::PldmRequestResponseTest;
+
+/// Test-only reset commands sent from a host integration-test thread to the
+/// emulator main loop so resets execute with exclusive CPU/bus ownership.
+pub(crate) enum TestResetCmd {
+    /// Trigger a combined Caliptra Core + MCU hitless firmware update:
+    /// reload Caliptra Core via `EXTERNAL_MAILBOX_CMD(FIRMWARE_LOAD)` from
+    /// `TEST_SRAM` (preserving Caliptra's `cmb_aes_key` and rebuilding its
+    /// DPE cert chains without IDevID), then trigger MCU `FW_HITLESS_UPD_RESET`
+    /// preserving `_sstorage.._estorage`.
+    HitlessUpdate(Sender<()>),
+}
+
+enum PendingHitlessUpdate {
+    /// `EXTERNAL_MAILBOX_CMD(FIRMWARE_LOAD)` submitted; waiting for Caliptra
+    /// ROM's `UpdateResetFlow` to complete the mailbox transaction.
+    WaitingCaliptraFwLoad(Sender<()>),
+    /// `FIRMWARE_LOAD` completed and mailbox unlocked; waiting for the reloaded
+    /// Caliptra RT to reach `RtReadyForCommands` before resetting MCU.
+    WaitingCaliptraRtReady(Sender<()>),
+}
 
 const STREAMING_BOOT_UA_EID: u8 = 11;
 
@@ -438,6 +459,10 @@ pub struct Emulator {
     /// Caliptra CPU is held until MCU ROM writes CPTRA_BOOT_GO
     pub cptra_boot_go: Rc<Cell<bool>>,
     mci_regs: Rc<RefCell<caliptra_emu_periph::mci::MciRegs>>,
+    soc_offset: u32,
+    caliptra_firmware: Option<Vec<u8>>,
+    test_reset_rx: Option<Receiver<TestResetCmd>>,
+    pending_hitless_update: Option<PendingHitlessUpdate>,
     /// Per-instance emulator state. Multi-instance setups each get their
     /// own state so stopping one does not stop the other.
     /// The current thread's thread-local is set to this on construction.
@@ -785,6 +810,7 @@ impl Emulator {
         println!("Starting DOE mailbox transport thread");
 
         let mut i3c_controller_join_handle = None;
+        let mut test_reset_rx = None;
 
         // Feature flag based test setup
         if test_feature == "test-doe-transport-loopback" {
@@ -804,6 +830,13 @@ impl Emulator {
             println!("Starting DOE user loopback test thread");
             let tests = tests::doe_user_loopback::generate_tests();
             doe_mbox_fsm::run_doe_transport_tests(test_tx, test_rx, tests);
+        }
+        if test_feature == "test-spdm-session-retention" {
+            let (test_rx, test_tx) = doe_mbox_fsm.start();
+            let (reset_tx, reset_rx) = std::sync::mpsc::channel::<TestResetCmd>();
+            test_reset_rx = Some(reset_rx);
+            println!("Starting DOE SPDM session retention test thread");
+            tests::doe_spdm_session_retention::run_test(test_tx, test_rx, reset_tx);
         }
         if test_feature == "test-mctp-ctrl-cmds" {
             i3c_controller_join_handle = Some(i3c_controller.start());
@@ -1070,6 +1103,7 @@ impl Emulator {
         let usb_host_controller = usb_periph.host_controller();
         #[cfg(hw_rev = "latest")]
         let usb_combo = caliptra_mcu_emulator_periph::UsbCombo::new_with_irq(
+            &clock,
             pic.register_irq(McuRootBus::USB_IRQ),
             usb_host_controller.clone(),
         );
@@ -1408,6 +1442,11 @@ impl Emulator {
             mci_regs,
             state,
         );
+        emulator.soc_offset = cli.soc_offset.unwrap_or(0x3003_0000);
+        if test_reset_rx.is_some() {
+            emulator.caliptra_firmware = Some(read_binary(&cli.caliptra_firmware, RAM_ORG)?);
+        }
+        emulator.test_reset_rx = test_reset_rx;
         #[cfg(hw_rev = "latest")]
         if let Some(address) = cli.usbip_listen {
             let server = caliptra_mcu_emulator_periph::UsbIpServer::bind(
@@ -1490,6 +1529,10 @@ impl Emulator {
             usbip_error: None,
             cptra_boot_go,
             mci_regs,
+            soc_offset: 0x3003_0000,
+            caliptra_firmware: None,
+            test_reset_rx: None,
+            pending_hitless_update: None,
             state,
         }
     }
@@ -1505,6 +1548,202 @@ impl Emulator {
     pub fn start_i3c_controller(&mut self) {
         if self.i3c_controller_join_handle.is_none() {
             self.i3c_controller_join_handle = Some(self.i3c_controller.start());
+        }
+    }
+
+    fn handle_test_reset(&mut self, cmd: TestResetCmd) {
+        match cmd {
+            TestResetCmd::HitlessUpdate(ack) => {
+                assert!(
+                    self.pending_hitless_update.is_none(),
+                    "Concurrent test hitless update requested"
+                );
+                // Match production combined update flow (`update_caliptra` then
+                // `update_mcu`): stage the Caliptra firmware bundle in
+                // Caliptra's DMA `TEST_SRAM` (isolated from MCU SRAM) and submit
+                // `EXTERNAL_MAILBOX_CMD(FIRMWARE_LOAD)` as PL0 (`SocUser(1)`).
+                let fw = self
+                    .caliptra_firmware
+                    .as_ref()
+                    .expect("caliptra_firmware must be loaded for test hitless update");
+                let sram = self
+                    .caliptra_cpu
+                    .bus
+                    .dma
+                    .axi
+                    .test_sram
+                    .get_or_insert_with(caliptra_emu_bus::ReadWriteMemory::new);
+                sram.data_mut()[..fw.len()].copy_from_slice(fw);
+
+                let mbox = unsafe {
+                    caliptra_registers::mbox::RegisterBlock::new_with_mmio(
+                        0x3002_0000 as *mut u32,
+                        BusMmio::new(
+                            self.caliptra_cpu
+                                .bus
+                                .soc_to_caliptra_bus(MailboxRequester::SocUser(1)),
+                        ),
+                    )
+                };
+                assert!(
+                    !mbox.lock().read().lock(),
+                    "Caliptra mailbox unexpectedly locked before test hitless reset"
+                );
+                // `CommandId::EXTERNAL_MAILBOX_CMD` ("EXTM", 0x4558_544D)
+                // wrapping `CommandId::FIRMWARE_LOAD` ("FWLD", 0x4657_4C44).
+                const CMD_EXTERNAL_MAILBOX_CMD: u32 = 0x4558_544D;
+                const CMD_FIRMWARE_LOAD: u32 = 0x4657_4C44;
+                const TEST_SRAM_OFFSET: u64 = 0x0000_0000_0050_0000;
+                let payload_words: [u32; 4] = [
+                    CMD_FIRMWARE_LOAD,
+                    fw.len() as u32,
+                    TEST_SRAM_OFFSET as u32,
+                    (TEST_SRAM_OFFSET >> 32) as u32,
+                ];
+                let mut sum: u32 = CMD_EXTERNAL_MAILBOX_CMD
+                    .to_le_bytes()
+                    .iter()
+                    .map(|&b| b as u32)
+                    .sum();
+                for word in payload_words {
+                    sum =
+                        sum.wrapping_add(word.to_le_bytes().iter().map(|&b| b as u32).sum::<u32>());
+                }
+                let checksum = 0u32.wrapping_sub(sum);
+
+                mbox.cmd().write(|_| CMD_EXTERNAL_MAILBOX_CMD);
+                mbox.dlen().write(|_| 20);
+                mbox.datain().write(|_| checksum);
+                for word in payload_words {
+                    mbox.datain().write(|_| word);
+                }
+                mbox.execute().write(|w| w.execute(true));
+
+                self.pending_hitless_update =
+                    Some(PendingHitlessUpdate::WaitingCaliptraFwLoad(ack));
+            }
+        }
+    }
+
+    fn poll_pending_hitless_update(&mut self) {
+        let Some(state) = self.pending_hitless_update.take() else {
+            return;
+        };
+        match state {
+            PendingHitlessUpdate::WaitingCaliptraFwLoad(ack) => {
+                let mbox = unsafe {
+                    caliptra_registers::mbox::RegisterBlock::new_with_mmio(
+                        0x3002_0000 as *mut u32,
+                        BusMmio::new(
+                            self.caliptra_cpu
+                                .bus
+                                .soc_to_caliptra_bus(MailboxRequester::SocUser(1)),
+                        ),
+                    )
+                };
+                let status = mbox.status().read().status();
+                if status.cmd_busy() {
+                    self.pending_hitless_update =
+                        Some(PendingHitlessUpdate::WaitingCaliptraFwLoad(ack));
+                    return;
+                }
+                if !status.cmd_complete() {
+                    let soc_ifc = unsafe {
+                        caliptra_registers::soc_ifc::RegisterBlock::new_with_mmio(
+                            self.soc_offset as *mut u32,
+                            BusMmio::new(
+                                self.caliptra_cpu
+                                    .bus
+                                    .soc_to_caliptra_bus(MailboxRequester::Caliptra),
+                            ),
+                        )
+                    };
+                    panic!(
+                        "Caliptra Core FIRMWARE_LOAD failed during test hitless update: \
+                         mbox_status={:#x}, fw_non_fatal={:#x}, fw_fatal={:#x}, boot_status={:#x}",
+                        status as u32,
+                        soc_ifc.cptra_fw_error_non_fatal().read(),
+                        soc_ifc.cptra_fw_error_fatal().read(),
+                        soc_ifc.cptra_boot_status().read(),
+                    );
+                }
+                // Release the `FIRMWARE_LOAD` mailbox transaction so reloaded
+                // Caliptra RT can return to idle and accept commands.
+                mbox.execute().write(|w| w.execute(false));
+                self.pending_hitless_update =
+                    Some(PendingHitlessUpdate::WaitingCaliptraRtReady(ack));
+            }
+            PendingHitlessUpdate::WaitingCaliptraRtReady(ack) => {
+                const RT_READY_FOR_COMMANDS: u32 = 0x600;
+                let soc_ifc = unsafe {
+                    caliptra_registers::soc_ifc::RegisterBlock::new_with_mmio(
+                        self.soc_offset as *mut u32,
+                        BusMmio::new(
+                            self.caliptra_cpu
+                                .bus
+                                .soc_to_caliptra_bus(MailboxRequester::Caliptra),
+                        ),
+                    )
+                };
+                let boot_status = soc_ifc.cptra_boot_status().read();
+                let ready = soc_ifc.cptra_flow_status().read().ready_for_runtime();
+                if boot_status != RT_READY_FOR_COMMANDS || !ready {
+                    self.pending_hitless_update =
+                        Some(PendingHitlessUpdate::WaitingCaliptraRtReady(ack));
+                    return;
+                }
+
+                // Now trigger MCU hitless update: submit a benign `VERSION`
+                // command as MCU's PAUSER (`SocUser(1)`) so unmodified MCU ROM's
+                // `FwHitlessUpdate::run` cleanly drains and unlocks the mailbox
+                // before jumping back into MCU runtime.
+                let mbox = unsafe {
+                    caliptra_registers::mbox::RegisterBlock::new_with_mmio(
+                        0x3002_0000 as *mut u32,
+                        BusMmio::new(
+                            self.caliptra_cpu
+                                .bus
+                                .soc_to_caliptra_bus(MailboxRequester::SocUser(1)),
+                        ),
+                    )
+                };
+                assert!(
+                    !mbox.lock().read().lock(),
+                    "Caliptra mailbox unexpectedly locked after Caliptra RT hitless update"
+                );
+                const CMD_VERSION: u32 = 0x4650_5652;
+                let checksum = 0u32.wrapping_sub(
+                    CMD_VERSION
+                        .to_le_bytes()
+                        .iter()
+                        .map(|&b| b as u32)
+                        .sum::<u32>(),
+                );
+                mbox.cmd().write(|_| CMD_VERSION);
+                mbox.dlen().write(|_| 4);
+                mbox.datain().write(|_| checksum);
+                mbox.execute().write(|w| w.execute(true));
+
+                {
+                    let mut mci = self.mci_regs.borrow_mut();
+                    mci.reset_reason =
+                        caliptra_mcu_registers_generated::mci::bits::ResetReason::FwHitlessUpdReset::SET
+                            .value;
+                    let ready_bits = (u16::from(McuBootMilestones::FIRMWARE_SPDM_DOE_READY)
+                        | u16::from(McuBootMilestones::FIRMWARE_SPDM_MCTP_READY))
+                        as u32;
+                    mci.flow_status &= !(ready_bits << 16);
+                }
+                self.state
+                    .set_spdm_responder_ready(SpdmResponderTransport::Doe, false);
+                self.state
+                    .set_spdm_responder_ready(SpdmResponderTransport::Mctp, false);
+                self.mcu_cpu
+                    .clock
+                    .timer()
+                    .schedule_action_in(0, TimerAction::UpdateReset);
+                let _ = ack.send(());
+            }
         }
     }
 
@@ -1540,6 +1779,16 @@ impl Emulator {
             );
             self.state
                 .set_pldm_ready(milestones.contains(McuBootMilestones::FIRMWARE_PLDM_READY));
+            self.poll_pending_hitless_update();
+            if self.pending_hitless_update.is_none() {
+                if let Some(cmd) = self
+                    .test_reset_rx
+                    .as_ref()
+                    .and_then(|rx| rx.try_recv().ok())
+                {
+                    self.handle_test_reset(cmd);
+                }
+            }
         }
 
         if let Some(ref stdin_uart) = self.stdin_uart {

@@ -1,0 +1,18 @@
+# Licensed under the Apache-2.0 license
+
+[package]
+name = "spdm-test-session-retention"
+version.workspace = true
+edition.workspace = true
+description = "SPDM 1.3+ PCIe DOE Secure Session Retention requester test tool (libspdm)"
+
+[[bin]]
+name = "spdm-test-session-retention"
+path = "src/main.rs"
+
+[dependencies]
+caliptra-spdm-requester.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+simple_logger.workspace = true

@@ -468,14 +468,16 @@ fn polling_ors_legacy_and_lpcip_interrupts_on_the_shared_pic_line() {
     use std::rc::Rc;
 
     let pic = Pic::new();
-    let mut pic_regs = pic.mmio_regs(Rc::new(Clock::new()));
+    let clock = Rc::new(Clock::new());
+    let mut pic_regs = pic.mmio_regs(clock.clone());
     let irq = crate::McuRootBus::USB_IRQ;
     pic_regs
         .write(RvSize::Word, 0x2000 + u32::from(irq) * 4, 1)
         .unwrap();
     pic_regs.write(RvSize::Word, u32::from(irq) * 4, 1).unwrap();
     let mut legacy = crate::UsbDevPeriph::new_with_irq(pic.register_irq(irq));
-    let mut device = UsbCombo::new_with_irq(pic.register_irq(irq), legacy.host_controller());
+    let mut device =
+        UsbCombo::new_with_irq(&clock, pic.register_irq(irq), legacy.host_controller());
     device.write_dev0_csr_intsetstat(ReadWriteRegister::new(1));
     assert_eq!(pic.highest_priority_irq(0), None);
     device.write_dev0_csr_inten(ReadWriteRegister::new(1));

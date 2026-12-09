@@ -5,7 +5,8 @@
 //! The caller supplies all configuration in `UsbParams`. There is no default
 //! VID/PID: a PHY's identity is not a release USB device identity. Power
 //! values describe USB VBUS consumption, not total board power. Remote wakeup
-//! and LPM are not implemented or advertised.
+//! is not implemented or advertised. Hub initialization enables hardware LPM
+//! support (`LpmSup`); L1 entry/exit behavior still requires platform validation.
 //!
 //! # Platform prerequisites
 //!
@@ -38,6 +39,10 @@
 mod lpcip;
 #[cfg(hw_rev = "latest")]
 pub use lpcip::{LpcipUsbDriver, UsbError, UsbParams, UsbPoll};
+
+/// Test-only CST1 control echo and EP1 source/sink/loopback personality.
+#[cfg(all(hw_rev = "latest", feature = "test-stress"))]
+pub use lpcip::UsbStressDriver;
 
 /// Enumeration-only ROM test entry point, not production recovery boot policy.
 #[cfg(all(hw_rev = "latest", feature = "test-enumeration"))]

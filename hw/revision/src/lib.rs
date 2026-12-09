@@ -16,6 +16,7 @@ pub enum Capability {
     MboxStatusCompletion,
     NumericSvnFloors,
     NamedSocIfcConfig,
+    DedicatedItrngConfig,
     VendorPkHashLockMasks,
     RomPatching,
 }
@@ -30,6 +31,7 @@ impl Capability {
         Self::MboxStatusCompletion,
         Self::NumericSvnFloors,
         Self::NamedSocIfcConfig,
+        Self::DedicatedItrngConfig,
         Self::VendorPkHashLockMasks,
         Self::RomPatching,
     ];
@@ -44,6 +46,7 @@ impl Capability {
             Self::MboxStatusCompletion => "mbox-status-completion",
             Self::NumericSvnFloors => "numeric-svn-floors",
             Self::NamedSocIfcConfig => "named-soc-ifc-config",
+            Self::DedicatedItrngConfig => "dedicated-itrng-config",
             Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
             Self::RomPatching => "rom-patching",
         }
@@ -67,6 +70,7 @@ impl HardwareRevision {
                 Capability::MboxStatusCompletion,
                 Capability::NumericSvnFloors,
                 Capability::NamedSocIfcConfig,
+                Capability::DedicatedItrngConfig,
                 Capability::VendorPkHashLockMasks,
                 Capability::RomPatching,
             ],
@@ -214,6 +218,7 @@ mod tests {
                 MboxStatusCompletion,
                 NumericSvnFloors,
                 NamedSocIfcConfig,
+                DedicatedItrngConfig,
                 VendorPkHashLockMasks,
                 RomPatching,
             ]

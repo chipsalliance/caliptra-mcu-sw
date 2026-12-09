@@ -35,12 +35,12 @@ pub trait ImageProvider {
     #[allow(clippy::result_unit_err)]
     fn image_ready(&mut self, image_index: u32) -> Result<usize, ()>;
 
-    /// Retrieve up to the next len(data) number of bytes in the image.  The slice will be updated
-    /// to include the new set of data, including having the length adjusted to indicate the number
-    /// of bytes actually loaded.
+    /// Fill `data` completely with the next image bytes, or return an error.
+    /// The caller must not request more than the remaining image size.
     ///
-    /// This call will block if the next bytes are not yet available.  The data will only be
-    /// partially populated in the case the image ends prior to the entire buffer.
+    /// This call blocks until all requested bytes are available. Providers must
+    /// coalesce underlying short reads and fail if the image ends prematurely.
+    /// The contents of `data` are unspecified on error.
     ///
     /// This could return an error if the underlying provider encounters an error reading the
     /// image.
@@ -414,7 +414,7 @@ pub(crate) fn load_image_to_recovery(
                     state_machine.context_mut().image_size = image_size;
                     i3c_periph
                         .sec_fw_recovery_if_indirect_fifo_ctrl_1
-                        .set((state_machine.context().image_size / 4) as u32);
+                        .set(image_size.div_ceil(4) as u32);
                 }
             }
 
@@ -448,23 +448,18 @@ pub(crate) fn load_image_to_recovery(
                         (state_machine.context().image_size / cycles) * 1000
                     );
                 } else {
-                    // wait for fifo empty before transferring full 256 bytes
+                    // wait for fifo empty before transferring up to 256 bytes
                     // this is necessary to work around some hardware quirks where
                     // being not full does not mean it is safe to write
                     if i3c_periph
                         .sec_fw_recovery_if_indirect_fifo_status_0
                         .is_set(IndirectFifoStatus0::Empty)
                     {
-                        let mut buf = [0u32; 64];
-                        let data = buf.as_mut_bytes();
-                        image_provider.next_bytes(data)?;
-
-                        // load a dword at a time to recovery interface
-                        let dwords_loaded = data.len().div_ceil(4);
-                        for dword in buf.iter().take(dwords_loaded) {
-                            i3c_periph.tti_tx_data_port.set(*dword);
-                        }
-                        bytes_written += dwords_loaded * 4;
+                        let remaining = state_machine.context().image_size - bytes_written;
+                        bytes_written +=
+                            transfer_recovery_chunk(image_provider, remaining, |word| {
+                                i3c_periph.tti_tx_data_port.set(word);
+                            })?;
                     }
                 }
             }
@@ -501,9 +496,128 @@ pub(crate) fn load_image_to_recovery(
     Ok(())
 }
 
+fn transfer_recovery_chunk(
+    provider: &mut dyn ImageProvider,
+    remaining: usize,
+    mut write_dword: impl FnMut(u32),
+) -> Result<usize, ()> {
+    let mut buf = [0u32; 64];
+    let data = buf.as_mut_bytes();
+    let len = remaining.min(data.len());
+    provider.next_bytes(&mut data[..len])?;
+    for word in buf.iter().take(len.div_ceil(4)) {
+        write_dword(*word);
+    }
+    Ok(len)
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
+    use std::vec::Vec;
+
+    struct ChunkedImageProvider {
+        size: usize,
+        available: usize,
+        offset: usize,
+    }
+
+    impl ImageProvider for ChunkedImageProvider {
+        fn image_ready(&mut self, _image_index: u32) -> Result<usize, ()> {
+            self.offset = 0;
+            Ok(self.size)
+        }
+
+        fn next_bytes(&mut self, data: &mut [u8]) -> Result<(), ()> {
+            if data.len() > self.available - self.offset {
+                return Err(());
+            }
+            for byte in data {
+                *byte = (self.offset % 251 + 1) as u8;
+                self.offset += 1;
+            }
+            Ok(())
+        }
+
+        fn bytes_loaded(&self) -> usize {
+            self.offset
+        }
+    }
+
+    #[test]
+    fn recovery_chunks_preserve_bytes_and_pad_only_the_final_dword() {
+        for size in [1, 3, 4, 252, 255, 256, 257, 260] {
+            let mut provider = ChunkedImageProvider {
+                size,
+                available: size,
+                offset: 0,
+            };
+            for image_index in 0..2 {
+                assert_eq!(provider.image_ready(image_index), Ok(size));
+                let mut wire = Vec::new();
+                let mut transferred = 0;
+                while transferred < size {
+                    let count =
+                        transfer_recovery_chunk(&mut provider, size - transferred, |word| {
+                            wire.extend_from_slice(&word.to_le_bytes())
+                        })
+                        .unwrap();
+                    assert_eq!(count, (size - transferred).min(256));
+                    transferred += count;
+                }
+                assert_eq!(transferred, size);
+                assert_eq!(provider.bytes_loaded(), size);
+                assert_eq!(wire.len(), size.div_ceil(4) * 4);
+                for (index, byte) in wire.iter().take(size).enumerate() {
+                    assert_eq!(*byte, (index % 251 + 1) as u8);
+                }
+                assert!(wire[size..].iter().all(|byte| *byte == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_provider_falls_back_without_emitting_partial_data() {
+        let mut truncated = ChunkedImageProvider {
+            size: 4,
+            available: 3,
+            offset: 0,
+        };
+        let mut complete = ChunkedImageProvider {
+            size: 4,
+            available: 4,
+            offset: 0,
+        };
+        let mut entries = [
+            ImageProviderEntry {
+                provider: &mut truncated,
+                policy: ErrorPolicy::Continue,
+                boot_type: FirmwareBootType::Flash,
+            },
+            ImageProviderEntry {
+                provider: &mut complete,
+                policy: ErrorPolicy::Continue,
+                boot_type: FirmwareBootType::Network,
+            },
+        ];
+        let mut manager = ImageProviderManager::new(&mut entries);
+        let mut wire = Vec::new();
+        let (_, provider) = manager.provider().unwrap();
+        let size = provider.image_ready(0).unwrap();
+        assert!(transfer_recovery_chunk(provider, size, |word| wire.push(word)).is_err());
+        assert!(wire.is_empty());
+
+        let (boot_type, provider) = manager.provider().unwrap();
+        assert_eq!(boot_type, FirmwareBootType::Network);
+        let size = provider.image_ready(0).unwrap();
+        assert_eq!(
+            transfer_recovery_chunk(provider, size, |word| wire.push(word)),
+            Ok(4)
+        );
+        assert_eq!(wire, [u32::from_le_bytes([1, 2, 3, 4])]);
+    }
 
     struct TestImageProvider;
 

@@ -15,11 +15,12 @@ use x509_cert::Certificate;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::transport::{self, SpdmDeviceIo};
-use crate::{PeerRootCert, SpdmConfig};
+use crate::{PeerRootCert, SpdmConfig, SpdmTransport};
 
 const SHA384_DIGEST_LEN: usize = 48;
 const SPDM_CERT_CHAIN_HEADER_LEN: usize = 4;
 const SPDM_MAX_CERTIFICATE_CHAIN_SIZE: usize = 65_535;
+const SPDM_MAX_MEASUREMENT_RECORD_SIZE: usize = 4096;
 
 // libspdm's verifier registration is a C callback with no user-data pointer.
 // spdm-utils also assumes only one requester context is active per process, so
@@ -246,23 +247,37 @@ pub struct KeyPairInfo {
     pub public_key_info: Vec<u8>,
 }
 
+/// Measurements returned by SPDM `GET_MEASUREMENTS`.
+#[derive(Debug, Clone)]
+pub struct MeasurementResponse {
+    /// `ContentChanged` bits from SPDM `MEASUREMENTS` Param2.
+    pub content_changed: u8,
+    /// Number of measurement blocks returned.
+    pub number_of_blocks: u8,
+    /// Raw DMTF measurement record bytes.
+    pub measurement_record: Vec<u8>,
+}
+
 // Safety: the context pointer is only accessed through &mut self methods.
 unsafe impl Send for SpdmRequester {}
 
 impl SpdmRequester {
     /// Create a new SPDM requester with the given configuration and device I/O.
     ///
-    /// This initializes the libspdm context, registers the MCTP transport layer,
-    /// and registers device I/O callbacks.
+    /// This initializes the libspdm context, registers the configured transport
+    /// layer (`Mctp` or `Doe`), and registers device I/O callbacks.
     pub fn new(config: SpdmConfig, device_io: Box<dyn SpdmDeviceIo>) -> anyhow::Result<Self> {
         let context = spdm::initialise_spdm_context();
         if context.is_null() {
             return Err(anyhow::anyhow!("Failed to initialize SPDM context"));
         }
 
-        // Register MCTP transport layer
+        let transport_layer = match config.transport {
+            SpdmTransport::Mctp => TransportLayer::Mctp,
+            SpdmTransport::Doe => TransportLayer::Doe,
+        };
         unsafe {
-            spdm::setup_transport_layer(context, TransportLayer::Mctp, config.max_spdm_msg_size)
+            spdm::setup_transport_layer(context, transport_layer, config.max_spdm_msg_size)
                 .map_err(|_| anyhow::anyhow!("Failed to setup transport layer"))?;
         }
 
@@ -420,6 +435,217 @@ impl SpdmRequester {
         Ok(())
     }
 
+    /// Send `GET_VERSION` only (`libspdm_init_connection(ctx, true)`).
+    ///
+    /// Per SPDM 1.2+/1.3, receiving `GET_VERSION` resets the responder's
+    /// connection state and clears all active sessions.
+    pub fn send_get_version(&mut self) -> anyhow::Result<()> {
+        self.connect_inner(true)
+    }
+
+    /// Send `GET_DIGESTS` (optionally inside an established secure session)
+    /// and return the responder's populated certificate slot mask.
+    pub fn get_digests(&mut self, session_id: Option<u32>) -> anyhow::Result<u8> {
+        if !self.connected {
+            return Err(anyhow::anyhow!("Not connected — call connect() first"));
+        }
+        let session_id_ptr = match &session_id {
+            Some(id) => id as *const u32,
+            None => ptr::null(),
+        };
+        let mut slot_mask = 0u8;
+        let mut total_digest_buffer =
+            [0u8; (libspdm_rs::LIBSPDM_MAX_HASH_SIZE * libspdm_rs::SPDM_MAX_SLOT_COUNT) as usize];
+        let ret = unsafe {
+            libspdm_rs::libspdm_get_digest(
+                self.context,
+                session_id_ptr,
+                &mut slot_mask,
+                total_digest_buffer.as_mut_ptr() as *mut c_void,
+            )
+        };
+        if LibspdmReturnStatus::libspdm_status_is_error(ret) {
+            return Err(anyhow::anyhow!(
+                "SPDM GET_DIGESTS failed (session={:?}): {:#x}",
+                session_id,
+                ret
+            ));
+        }
+        Ok(slot_mask)
+    }
+
+    /// Decode a raw PCIe DOE transport response frame using libspdm.
+    ///
+    /// For a secured DOE response (`DataObjectType = 0x02`), libspdm decrypts
+    /// and authenticates the payload with the session's responder data key and
+    /// returns `(Some(session_id), plaintext_spdm_message)`. For an unencrypted
+    /// DOE SPDM response (`DataObjectType = 0x01`), returns `(None, spdm_message)`.
+    pub fn decode_doe_response(
+        &mut self,
+        raw_frame: &[u8],
+    ) -> anyhow::Result<(Option<u32>, Vec<u8>)> {
+        if self.config.transport != SpdmTransport::Doe {
+            return Err(anyhow::anyhow!(
+                "decode_doe_response requires SpdmTransport::Doe"
+            ));
+        }
+        if raw_frame.is_empty() {
+            return Err(anyhow::anyhow!("Cannot decode empty DOE response frame"));
+        }
+        let mut transport_buf = raw_frame.to_vec();
+        let mut scratch = vec![0u8; self.config.max_spdm_msg_size as usize];
+        let mut session_id_ptr: *mut u32 = ptr::null_mut();
+        let mut is_app_message = false;
+        let mut message_size = scratch.len();
+        let mut message_ptr: *mut c_void = scratch.as_mut_ptr() as *mut c_void;
+
+        let ret = unsafe {
+            libspdm_rs::libspdm_transport_pci_doe_decode_message(
+                self.context,
+                &mut session_id_ptr,
+                &mut is_app_message,
+                false,
+                transport_buf.len(),
+                transport_buf.as_mut_ptr() as *mut c_void,
+                &mut message_size,
+                &mut message_ptr,
+            )
+        };
+        if LibspdmReturnStatus::libspdm_status_is_error(ret) {
+            return Err(anyhow::anyhow!(
+                "libspdm_transport_pci_doe_decode_message failed: {:#x}",
+                ret
+            ));
+        }
+        let decoded_session_id = if session_id_ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { *session_id_ptr })
+        };
+        let spdm_msg =
+            unsafe { std::slice::from_raw_parts(message_ptr as *const u8, message_size) }.to_vec();
+        Ok((decoded_session_id, spdm_msg))
+    }
+
+    /// Start an SPDM secure session via `KEY_EXCHANGE` + `FINISH`, returning the
+    /// negotiated 32-bit session ID.
+    ///
+    /// When `retain_across_runtime_update` is true, sets `SessionPolicy` bit 0
+    /// (`TerminationPolicy = 1`, SPDM 1.2+).
+    pub fn start_session(
+        &mut self,
+        slot_id: u8,
+        retain_across_runtime_update: bool,
+    ) -> anyhow::Result<u32> {
+        if !self.connected {
+            return Err(anyhow::anyhow!("Not connected — call connect() first"));
+        }
+        let session_policy = if retain_across_runtime_update {
+            libspdm_rs::SPDM_KEY_EXCHANGE_REQUEST_SESSION_POLICY_TERMINATION_POLICY_RUNTIME_UPDATE
+                as u8
+        } else {
+            0
+        };
+        let mut session_id = 0u32;
+        let mut heartbeat_period = 0u8;
+        let mut measurement_hash = [0u8; libspdm_rs::LIBSPDM_MAX_HASH_SIZE as usize];
+        let ret = unsafe {
+            libspdm_rs::libspdm_start_session(
+                self.context,
+                false,
+                ptr::null(),
+                0,
+                libspdm_rs::SPDM_KEY_EXCHANGE_REQUEST_NO_MEASUREMENT_SUMMARY_HASH as u8,
+                slot_id,
+                session_policy,
+                &mut session_id,
+                &mut heartbeat_period,
+                measurement_hash.as_mut_ptr() as *mut c_void,
+            )
+        };
+        if LibspdmReturnStatus::libspdm_status_is_error(ret) {
+            return Err(anyhow::anyhow!(
+                "SPDM start_session failed (slot {}, retain={}): {:#x}",
+                slot_id,
+                retain_across_runtime_update,
+                ret
+            ));
+        }
+        Ok(session_id)
+    }
+
+    /// Request all measurements (`GET_MEASUREMENTS`, operation `0xFF`),
+    /// optionally inside an established session and with a responder signature
+    /// verified by libspdm over the negotiated VCA + L1/L2 transcript.
+    pub fn get_measurements(
+        &mut self,
+        session_id: Option<u32>,
+        slot_id: u8,
+        request_signature: bool,
+    ) -> anyhow::Result<MeasurementResponse> {
+        if !self.connected {
+            return Err(anyhow::anyhow!("Not connected — call connect() first"));
+        }
+        let session_id_ptr = match &session_id {
+            Some(id) => id as *const u32,
+            None => ptr::null(),
+        };
+        let request_attribute = if request_signature {
+            libspdm_rs::SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE as u8
+        } else {
+            0
+        };
+        let mut content_changed = 0u8;
+        let mut number_of_blocks = 0u8;
+        let mut measurement_record_length = SPDM_MAX_MEASUREMENT_RECORD_SIZE as u32;
+        let mut measurement_record = vec![0u8; SPDM_MAX_MEASUREMENT_RECORD_SIZE];
+        let ret = unsafe {
+            libspdm_rs::libspdm_get_measurement(
+                self.context,
+                session_id_ptr,
+                request_attribute,
+                libspdm_rs::SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_ALL_MEASUREMENTS
+                    as u8,
+                slot_id,
+                &mut content_changed,
+                &mut number_of_blocks,
+                &mut measurement_record_length,
+                measurement_record.as_mut_ptr() as *mut c_void,
+            )
+        };
+        if LibspdmReturnStatus::libspdm_status_is_error(ret) {
+            return Err(anyhow::anyhow!(
+                "SPDM GET_MEASUREMENTS failed (session={:?}, slot={}, signed={}): {:#x}",
+                session_id,
+                slot_id,
+                request_signature,
+                ret
+            ));
+        }
+        measurement_record.truncate(measurement_record_length as usize);
+        Ok(MeasurementResponse {
+            content_changed,
+            number_of_blocks,
+            measurement_record,
+        })
+    }
+
+    /// Terminate an active SPDM secure session via `END_SESSION`.
+    pub fn stop_session(&mut self, session_id: u32) -> anyhow::Result<()> {
+        if !self.connected {
+            return Err(anyhow::anyhow!("Not connected — call connect() first"));
+        }
+        let ret = unsafe { libspdm_rs::libspdm_stop_session(self.context, session_id, 0) };
+        if LibspdmReturnStatus::libspdm_status_is_error(ret) {
+            return Err(anyhow::anyhow!(
+                "SPDM END_SESSION failed for session {:#010x}: {:#x}",
+                session_id,
+                ret
+            ));
+        }
+        Ok(())
+    }
+
     /// Send CHALLENGE for `slot_id` and let libspdm verify the CHALLENGE_AUTH signature.
     pub fn challenge(&mut self, slot_id: u8) -> anyhow::Result<u8> {
         if !self.connected {
@@ -462,8 +688,10 @@ impl SpdmRequester {
             | SPDM_GET_CAPABILITIES_REQUEST_FLAGS_ENCRYPT_CAP
             | SPDM_GET_CAPABILITIES_REQUEST_FLAGS_KEY_EX_CAP
             | SPDM_GET_CAPABILITIES_REQUEST_FLAGS_MAC_CAP
-            | SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CHUNK_CAP
-            | SPDM_GET_CAPABILITIES_REQUEST_FLAGS_MULTI_KEY_CAP_NEG;
+            | SPDM_GET_CAPABILITIES_REQUEST_FLAGS_CHUNK_CAP;
+        if !self.config.enable_session_caps {
+            data |= SPDM_GET_CAPABILITIES_REQUEST_FLAGS_MULTI_KEY_CAP_NEG;
+        }
         libspdm_set_data(
             self.context,
             libspdm_data_type_t_LIBSPDM_DATA_CAPABILITY_FLAGS,
@@ -483,7 +711,11 @@ impl SpdmRequester {
         );
 
         // Measurement spec
-        let mut data: u8 = 0;
+        let mut data: u8 = if self.config.enable_session_caps {
+            SPDM_MEASUREMENT_SPECIFICATION_DMTF as u8
+        } else {
+            0
+        };
         libspdm_set_data(
             self.context,
             libspdm_data_type_t_LIBSPDM_DATA_MEASUREMENT_SPEC,
@@ -491,6 +723,17 @@ impl SpdmRequester {
             &mut data as *mut _ as *mut core::ffi::c_void,
             core::mem::size_of::<u8>(),
         );
+
+        if self.config.enable_session_caps {
+            let mut data: u32 = SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_384;
+            libspdm_set_data(
+                self.context,
+                libspdm_data_type_t_LIBSPDM_DATA_MEASUREMENT_HASH_ALGO,
+                &parameter,
+                &mut data as *mut _ as *mut core::ffi::c_void,
+                core::mem::size_of::<u32>(),
+            );
+        }
 
         // Base asymmetric algorithm: ECC P-384
         let mut data: u32 = SPDM_ALGORITHMS_BASE_ASYM_ALGO_TPM_ALG_ECDSA_ECC_NIST_P384;
@@ -534,11 +777,24 @@ impl SpdmRequester {
             core::mem::size_of::<u16>(),
         );
 
-        // Other parameters: advertise opaque data format 1 and SPDM 1.3
-        // MultiKeyConn support so SET_CERTIFICATE can carry KeyPairID and
-        // SetCertModel when the responder advertises negotiable multi-key.
-        let mut data: u8 =
-            (SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_1 | SPDM_ALGORITHMS_MULTI_KEY_CONN) as u8;
+        if self.config.enable_session_caps {
+            let mut data: u16 = SPDM_ALGORITHMS_KEY_SCHEDULE_HMAC_HASH as u16;
+            libspdm_set_data(
+                self.context,
+                libspdm_data_type_t_LIBSPDM_DATA_KEY_SCHEDULE,
+                &parameter,
+                &mut data as *mut _ as *mut core::ffi::c_void,
+                core::mem::size_of::<u16>(),
+            );
+        }
+
+        // Other parameters: advertise opaque data format 1 (and SPDM 1.3
+        // MultiKeyConn support for the default MCTP/provisioning configuration).
+        let mut data: u8 = if self.config.enable_session_caps {
+            SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_1 as u8
+        } else {
+            (SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_1 | SPDM_ALGORITHMS_MULTI_KEY_CONN) as u8
+        };
         libspdm_set_data(
             self.context,
             libspdm_data_type_t_LIBSPDM_DATA_OTHER_PARAMS_SUPPORT,

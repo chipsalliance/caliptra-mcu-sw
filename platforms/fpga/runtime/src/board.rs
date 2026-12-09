@@ -78,7 +78,12 @@ use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
     feature = "firmware-update"
 ))]
 use capsules_core::virtualizers::virtual_flash;
-use core::ptr::{addr_of, addr_of_mut};
+use core::ptr::addr_of;
+#[cfg(not(any(
+    feature = "test-mctp-capsule-loopback",
+    feature = "test-usb-stress-dev0"
+)))]
+use core::ptr::addr_of_mut;
 use kernel::capabilities;
 use kernel::component::Component;
 use kernel::errorcode;
@@ -170,6 +175,10 @@ static mut PLATFORM: Option<&'static VeeR> = None;
 static mut MAIN_CAP: Option<&dyn kernel::capabilities::MainLoopCapability> = None;
 
 // How should the kernel respond when a process faults.
+#[cfg(not(any(
+    feature = "test-mctp-capsule-loopback",
+    feature = "test-usb-stress-dev0"
+)))]
 const FAULT_RESPONSE: capsules_system::process_policies::PanicFaultPolicy =
     capsules_system::process_policies::PanicFaultPolicy {};
 
@@ -554,6 +563,18 @@ pub unsafe fn main() {
     });
 
     // Create PMP configuration
+    #[cfg(feature = "test-usb-stress-dev0")]
+    for (address, size) in [(0xa420_0000u32, 0x2000), (0xa430_0000u32, 0x40000)] {
+        platform_regions.push(PlatformRegion {
+            start_addr: address as *const u8,
+            size,
+            is_mmio: true,
+            user_accessible: false,
+            read: true,
+            write: true,
+            execute: false,
+        });
+    }
     let config = PlatformPMPConfig {
         regions: &platform_regions,
         memory_map: &MCU_MEMORY_MAP,
@@ -571,6 +592,10 @@ pub unsafe fn main() {
     caliptra_mcu_romtime::println!("[mcu-runtime] Set PMP done");
 
     // initialize capabilities
+    #[cfg(not(any(
+        feature = "test-mctp-capsule-loopback",
+        feature = "test-usb-stress-dev0"
+    )))]
     let process_mgmt_cap = create_capability!(capabilities::ProcessManagementCapability);
     let memory_allocation_cap = create_capability!(capabilities::MemoryAllocationCapability);
 
@@ -774,12 +799,19 @@ pub unsafe fn main() {
             "[mcu-runtime] Active I3C core for MCTP: {}",
             MCU_STRAPS.active_i3c
         );
-        #[cfg(feature = "i3c-mctp-mdb-only")]
-        active_i3c_core
-            .set_pending_read_ibi_mdb_only(true)
-            .expect("I3C must be idle during MCTP initialization");
+        // MDB-only IBI as DSP0233 defines (e.g. Linux `mctp-i3c`).
+        const PENDING_READ_IBI_LEN_BYTES_MDB_ONLY: usize = 0;
+        // MDB followed by the 2-byte big-endian private-read length, for
+        // controllers that need the length in advance (e.g. Xilinx CI).
+        const PENDING_READ_IBI_LEN_BYTES_BE16: usize = 2;
+        let pending_read_ibi_len_bytes = if cfg!(feature = "i3c-mctp-mdb-only") {
+            PENDING_READ_IBI_LEN_BYTES_MDB_ONLY
+        } else {
+            PENDING_READ_IBI_LEN_BYTES_BE16
+        };
         caliptra_mcu_components::mux_mctp::MCTPMuxComponent::new(active_i3c_core, mux_alarm)
             .with_uuid(mctp_endpoint_uuid)
+            .with_pending_read_ibi_len_bytes(pending_read_ibi_len_bytes)
             .finalize(mctp_mux_component_static!(InternalTimers, MCTPI3CBinding))
     };
     #[cfg(any(
@@ -1147,7 +1179,10 @@ pub unsafe fn main() {
         }
     );
 
-    #[cfg(not(feature = "test-mctp-capsule-loopback"))]
+    #[cfg(not(any(
+        feature = "test-mctp-capsule-loopback",
+        feature = "test-usb-stress-dev0"
+    )))]
     kernel::process::load_processes(
         board_kernel,
         chip,
@@ -1344,6 +1379,8 @@ pub unsafe fn main() {
         .modify(mci::bits::Notif0IntrEnT::NotifCptraMcuResetReqEn::SET);
 
     mci_wdt.set_flow_milestone(McuBootMilestones::FIRMWARE_OS_INITIALIZED.into());
+    #[cfg(feature = "test-usb-stress-dev0")]
+    crate::tests::usb_stress_test::start(mux_alarm, fpga_peripherals);
     board_kernel.kernel_loop(veer, chip, None::<&kernel::ipc::IPC<0>>, &main_loop_cap);
 }
 

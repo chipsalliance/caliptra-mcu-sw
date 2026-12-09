@@ -886,6 +886,11 @@ impl McuError {
             "USB recovery DMA user does not match MCU SRAM configuration user"
         ),
         (
+            ROM_I3C_SERVICES_MBOX_LOCK_ERROR,
+            0x1_004A,
+            "I3C services failed to acquire MCU mailbox ownership"
+        ),
+        (
             GENERIC_EXCEPTION,
             0xF_0000,
             "Machine level exception was encountered during ROM execution"

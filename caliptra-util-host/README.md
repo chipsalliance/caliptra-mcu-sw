@@ -299,17 +299,17 @@ cargo xtask test --c-only
 - **Rust Integration Tests**: `tests/` - Test command execution and session management
 - **C Binding Tests**: `cbinding/tests/` - Verify C API functionality
 
-## SPDM VDM Applications
+## SPDM Applications and Tools
 
-The `apps/spdm/` directory contains tools for sending Caliptra VDM commands over SPDM transport:
+The `apps/spdm/` directory contains reusable SPDM requester infrastructure and standalone SPDM tools:
 
 ### SPDM Requester (`apps/spdm/requester`)
 
-A reusable library wrapping libspdm FFI. Implements the `SpdmVdmDriver` trait for sending Caliptra VDM commands over SPDM VENDOR_DEFINED_REQUEST messages.
+A reusable library (`caliptra-spdm-requester`) wrapping libspdm FFI. Supports MCTP and PCIe DOE transports, SPDM secure session lifecycle APIs, and implements the `SpdmVdmDriver` trait for sending Caliptra VDM commands over SPDM `VENDOR_DEFINED_REQUEST` messages.
 
 ### SPDM Validator (`apps/spdm/client`)
 
-A CLI tool for validating Caliptra VDM commands over SPDM/MCTP transport. See `apps/spdm/client/README.md` for full usage details.
+A library (`caliptra-spdm-vdm-client`) and CLI tool (`caliptra-spdm-validator`) for validating Caliptra VDM commands over SPDM/MCTP transport. See `apps/spdm/client/README.md` for full usage details.
 
 ```bash
 # Build (requires pre-built libspdm)
@@ -318,3 +318,12 @@ LIBSPDM_LIB_DIR=$PWD/target/libspdm-lib cargo build -p caliptra-spdm-vdm-client
 # Run validator
 ./target/debug/caliptra-spdm-validator --config apps/spdm/test-config.toml
 ```
+
+### SPDM Tools (`apps/spdm/tools/`)
+
+Separately built SPDM tools layered on `caliptra-spdm-requester`:
+
+- **SPDM Session Retention Test (`apps/spdm/tools/test-session-retention`)** — standalone test binary (`spdm-test-session-retention`) exercising SPDM 1.3+ PCIe DOE secure session retention across Hitless Firmware Updates (currently negotiates SPDM 1.3 with pinned `SPDM-Utils v0.7.1`):
+  ```bash
+  LIBSPDM_LIB_DIR=$PWD/target/libspdm-lib cargo build -p spdm-test-session-retention
+  ```

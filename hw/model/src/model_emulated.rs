@@ -452,6 +452,7 @@ impl McuHwModel for ModelEmulated {
         let usb_host_controller = usb_periph.host_controller();
         #[cfg(hw_rev = "latest")]
         let usb_combo = caliptra_mcu_emulator_periph::UsbCombo::new_with_irq(
+            &clock,
             pic.register_irq(McuRootBus::USB_IRQ),
             usb_host_controller.clone(),
         );
@@ -830,6 +831,22 @@ impl McuHwModel for ModelEmulated {
             .as_ref()
             .map(|log| std::mem::take(&mut *log.borrow_mut()))
             .unwrap_or_default()
+    }
+
+    fn inject_caliptra_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        #[cfg(hw_rev = "latest")]
+        self.caliptra_cpu.bus.soc_reg.inject_hw_fatal_error(mask);
+
+        #[cfg(hw_rev = "2.1")]
+        {
+            // The pinned 2.1 emulator still models this CSR as software-writable.
+            let mut soc = self.caliptra_soc_manager();
+            let soc_ifc = soc.soc_ifc();
+            let reg = soc_ifc.cptra_hw_error_fatal();
+            let current = u32::from(reg.read());
+            reg.write(|_| (current | mask).into());
+        }
+        Ok(())
     }
 
     fn read_dot_flash(&self) -> Vec<u8> {
