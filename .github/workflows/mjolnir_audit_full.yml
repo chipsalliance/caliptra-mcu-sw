@@ -1,0 +1,63 @@
+# Licensed under the Apache-2.0 license
+# SPDX-License-Identifier: Apache-2.0
+
+name: Mjolnir Security Audit (Full Repository)
+
+on:
+  workflow_dispatch:
+    inputs:
+      audit-ref:
+        description: Repository branch, tag or commit to audit (trusted refs only)
+        required: true
+        default: main-2.1
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.audit-ref }}
+  cancel-in-progress: false
+
+jobs:
+  mjolnir-audit-full:
+    name: Mjolnir Security Audit (Full Repository)
+    runs-on: e2-standard-2-reporter
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          # This ref supplies executable Nix code as well as audit source.
+          ref: ${{ inputs.audit-ref }}
+          fetch-depth: 0
+          submodules: false
+
+      - name: Install Nix
+        run: |
+          sh <(curl -L https://nixos.org/nix/install) --no-daemon
+          . ~/.nix-profile/etc/profile.d/nix.sh
+          mkdir -p ~/.config/nix
+          echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+
+      # Without diff arguments, the CI job discovers matching source files
+      # throughout this checkout, including generated code but not submodules.
+      # File extensions and the threat model come from tools/mjolnir/project.nix.
+      - name: Run full-repository Mjolnir Security Audit
+        run: nix run path:.#ci
+
+      - name: Preserve audit artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mjolnir-full-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: tools/mjolnir/results
+          if-no-files-found: warn
+
+      - name: Sync Audit Artifacts to GCS
+        run: |
+          nix run path:.#deploy-gcs-runs -- \
+            --bucket "caliptra-github-ci-caliptra-reports" \
+            --output-dir "./tools/mjolnir/results"
