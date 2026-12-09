@@ -74,34 +74,15 @@ fn connected(model: &mut ModelEmulated) {
 }
 
 fn input(model: &mut ModelEmulated, address: u8) -> Result<Vec<u8>, LpcipUsbError> {
-    for _ in 0..LIMIT {
-        match model.lpcip_usb_host_controller.host_in(address, 0) {
-            Err(LpcipUsbError::Nak) => model.step(),
-            result => return result,
-        }
-    }
-    panic!("EP0 IN timed out: {}", model.output().peek());
+    super::ep_in(model, address, 0, LIMIT)
 }
 
 fn output(model: &mut ModelEmulated, address: u8, data: &[u8]) -> Result<(), LpcipUsbError> {
-    for _ in 0..LIMIT {
-        match model.lpcip_usb_host_controller.host_out(address, 0, data) {
-            Err(LpcipUsbError::Nak) => model.step(),
-            result => return result,
-        }
-    }
-    panic!("EP0 OUT timed out: {}", model.output().peek());
+    super::ep_out(model, address, 0, data, LIMIT)
 }
 
 fn read(model: &mut ModelEmulated, address: u8, setup: [u8; 8]) -> Vec<u8> {
-    model
-        .lpcip_usb_host_controller
-        .host_setup(address, &setup)
-        .unwrap();
-    let data = input(model, address).unwrap();
-    output(model, address, &[]).unwrap();
-    advance(model, 1000);
-    data
+    super::control_transfer(model, address, setup, LIMIT, |model| advance(model, 1000))
 }
 
 fn address(model: &mut ModelEmulated, address: u8) {
