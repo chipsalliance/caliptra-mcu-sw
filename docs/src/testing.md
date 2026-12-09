@@ -82,4 +82,21 @@ To ensure your test is built by default and included in CI, add the feature name
 
 ## Continuous Integration (CI)
 
+### USB stress test suite
+
+| Test | Coverage |
+|---|---|
+| `test_fpga_usb_stress_dev0_control` | Control echo, multi-packet transfers, short/ZLP responses and oversized-request rejection |
+| `test_fpga_usb_stress_dev0_short_loopback` | Bulk payload loopback and data-toggle progression |
+| `test_fpga_usb_stress_dev0_chapter9` | Standard descriptors, device/interface status and enumeration requests |
+| `test_fpga_usb_stress_dev0_sink` | Bulk OUT payload readback and byte/packet accounting |
+| `test_fpga_usb_stress_dev0_source` | Bulk IN source payload verification and byte/packet accounting |
+| `test_fpga_usb_stress_dev0_halt_alternate` | Endpoint halt, clear-halt recovery and alternate settings |
+| `test_fpga_usb_stress_dev0_soak` | Sustained bulk loopback with payload and counter checks |
+| `test_fpga_usb_stress_dev0_states_and_reset` | Address/configuration transitions and bus-reset recovery |
+| `test_fpga_usb_stress_dev0_request_validation` | Invalid requests, STALL responses and subsequent recovery |
+| `test_fpga_usb_stress_dev0_control_sequencing` | Replacement SETUP handling, deferred status actions and control-transfer ordering |
+| `test_fpga_usb_stress_dev0_hub_framework` | Hub descriptors, status and downstream-port requests |
+| `test_fpga_usb_stress_dev0_vbus_reconnect` | VBUS loss/restoration and host-reset-driven reconnection without MCU reset |
+
 The CI workflow in `.github/workflows/build-test.yml` uses the same `xtask` commands to build and run tests. By maintaining the runtime feature list in `builder/src/features.rs`, you ensure that CI always tests the same set of features as your local default build. The emulator itself no longer uses feature flags; all test features are enabled at runtime using the `--test-feature` flag.
