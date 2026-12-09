@@ -99,6 +99,21 @@ pub(crate) fn vendor_pk_hash_provisioning_test_wires(suite: Option<&str>) -> [u3
 pub(crate) fn start_command_authorized_runtime(
     params: crate::test::TestParams<'_>,
 ) -> DefaultHwModel {
+    start_command_authorized_runtime_inner(params, true)
+}
+
+/// Same as `start_command_authorized_runtime`, with an erased external OTP partition. For
+/// tests that do not use the IDevID certificates.
+pub(crate) fn start_command_authorized_runtime_without_idevid_certs(
+    params: crate::test::TestParams<'_>,
+) -> DefaultHwModel {
+    start_command_authorized_runtime_inner(params, false)
+}
+
+fn start_command_authorized_runtime_inner(
+    params: crate::test::TestParams<'_>,
+    seed_idevid_certs: bool,
+) -> DefaultHwModel {
     #[cfg(not(feature = "fpga_realtime"))]
     let params = {
         let mut params = params;
@@ -109,7 +124,11 @@ pub(crate) fn start_command_authorized_runtime(
         .vendor_pqc_type
         .unwrap_or(caliptra_image_types::FwVerificationPqcKeyType::LMS);
     let mut hw = crate::test::start_runtime_hw_model(params);
-    crate::test::run_imaginary_flash_controller_service(&mut hw);
+    if seed_idevid_certs {
+        crate::test::run_imaginary_flash_controller_service(&mut hw);
+    } else {
+        crate::test::run_imaginary_flash_controller_service_without_idevid_certs(&mut hw);
+    }
     hw.step_until(|hw| {
         hw.mci_boot_milestones()
             .contains(caliptra_mcu_romtime::McuBootMilestones::FIRMWARE_MAILBOX_READY)

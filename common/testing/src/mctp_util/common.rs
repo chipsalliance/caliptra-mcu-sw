@@ -12,6 +12,26 @@ const DEFAULT_MSG_TAG: u8 = 0x08;
 // Default MCTP packet payload size: MCTP baseline transmission unit
 const DEFAULT_PKT_PAYLOAD_SIZE: usize = 64;
 
+/// Emulator ticks in one retry period while waiting for an IBI.
+const IBI_RETRY_TICKS: u32 = 100_000;
+
+/// Emulator ticks between two checks for an IBI or for read data. A retry period is waited
+/// out in steps of this size, so that a response is seen soon after it arrives.
+const POLL_TICKS: u32 = 1_000;
+
+/// Sleeps for `poll_ticks`. Returns true once the polls since the last true result add up to
+/// `period_ticks`.
+fn poll_wait(waited_ticks: &mut u32, poll_ticks: u32, period_ticks: u32) -> bool {
+    sleep_emulator_ticks(poll_ticks);
+    *waited_ticks += poll_ticks;
+    if *waited_ticks >= period_ticks {
+        *waited_ticks = 0;
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MctpUtil {
     dest_eid: u8,
@@ -161,6 +181,8 @@ impl MctpUtil {
         // request causes duplicate responses on slow I/O paths and
         // confuses subsequent `wait_for_responder` calls.
         let mut request_sent = false;
+        // Ticks waited in the current retry period.
+        let mut waited_ticks = 0;
 
         while crate::is_emulator_running() && retry > 0 {
             match i3c_state {
@@ -180,7 +202,6 @@ impl MctpUtil {
                     if stream.send_private_write(target_addr, write_pkt) {
                         request_sent = true;
                         i3c_state = I3cControllerState::WaitForIbi;
-                        sleep_emulator_ticks(100_000);
                     }
                 }
                 I3cControllerState::WaitForIbi => {
@@ -189,20 +210,22 @@ impl MctpUtil {
                     } else if response_started {
                         // We are mid-response; just wait for the next IBI
                         // without rewinding to SendPrivateWrite.
-                        retry -= 1;
-                        sleep_emulator_ticks(100_000);
+                        if poll_wait(&mut waited_ticks, POLL_TICKS, IBI_RETRY_TICKS) {
+                            retry -= 1;
+                        }
                     } else if request_sent {
                         // Request already on the wire — keep waiting for
                         // the IBI without re-sending. Re-sending generates
                         // duplicate responses that the responder must
                         // process, which on slow I/O paths causes ordering
                         // issues across `wait_for_responder` calls.
-                        retry -= 1;
-                        if retry == 0 {
-                            println!("MCTP_UTIL: timed out waiting for IBI");
-                            return None;
+                        if poll_wait(&mut waited_ticks, POLL_TICKS, IBI_RETRY_TICKS) {
+                            retry -= 1;
+                            if retry == 0 {
+                                println!("MCTP_UTIL: timed out waiting for IBI");
+                                return None;
+                            }
                         }
-                        sleep_emulator_ticks(100_000);
                     } else {
                         retry -= 1;
                         // Wait longer for the responder to wake up and post
@@ -281,7 +304,7 @@ impl MctpUtil {
                     } else {
                         // Give the emulator time to process the read command
                         // and produce response data on the I3C bus.
-                        sleep_emulator_ticks(100_000);
+                        sleep_emulator_ticks(POLL_TICKS);
                     }
                 }
                 I3cControllerState::Finish => {
@@ -348,7 +371,13 @@ impl MctpUtil {
         self.new_resp();
         let mut message_identifier = MessageIdentifier::default();
 
-        let pkts = self.receive_packets(stream, target_addr, &mut message_identifier, retry_count);
+        let pkts = self.receive_packets(
+            stream,
+            target_addr,
+            &mut message_identifier,
+            retry_count,
+            POLL_TICKS,
+        );
         assert_eq!(message_identifier.tag_owner, 0);
         self.assemble(pkts, &message_identifier)
     }
@@ -374,7 +403,16 @@ impl MctpUtil {
         // Msg tag will be assigned by the sender (device in this case)
         self.new_req(8);
         let mut message_identifier = MessageIdentifier::default();
-        let pkts = self.receive_packets(stream, target_addr, &mut message_identifier, retry_count);
+        // The caller answers this request right away. Firmware that is still starting its
+        // tasks can lose an answer that arrives within milliseconds, so poll once per retry
+        // period here.
+        let pkts = self.receive_packets(
+            stream,
+            target_addr,
+            &mut message_identifier,
+            retry_count,
+            IBI_RETRY_TICKS,
+        );
         assert_eq!(message_identifier.tag_owner, 1);
         self.assemble(pkts, &message_identifier)
     }
@@ -398,7 +436,13 @@ impl MctpUtil {
     ) -> Vec<u8> {
         let retry_count = timeout.unwrap_or(0) * 5;
         let mut message_identifier = MessageIdentifier::default();
-        let pkts = self.receive_packets(stream, target_addr, &mut message_identifier, retry_count);
+        let pkts = self.receive_packets(
+            stream,
+            target_addr,
+            &mut message_identifier,
+            retry_count,
+            IBI_RETRY_TICKS,
+        );
         self.assemble(pkts, &message_identifier)
     }
 
@@ -408,11 +452,14 @@ impl MctpUtil {
         target_addr: u8,
         message_identifier: &mut MessageIdentifier,
         retry_count: u32,
+        poll_ticks: u32,
     ) -> VecDeque<Vec<u8>> {
         let mut i3c_state = I3cControllerState::WaitForIbi;
         let mut pkts: VecDeque<Vec<u8>> = VecDeque::new();
         stream.set_nonblocking(true).unwrap();
         let mut retry = retry_count;
+        // Ticks waited in the current retry period.
+        let mut waited_ticks = 0;
 
         while crate::is_emulator_running() {
             match i3c_state {
@@ -420,16 +467,20 @@ impl MctpUtil {
                     if stream.receive_ibi(target_addr) {
                         i3c_state = I3cControllerState::ReceivePrivateRead;
                     } else if retry > 0 {
-                        sleep_emulator_ticks(100_000);
-                        retry -= 1;
-                        if retry == 0 {
-                            println!(
-                                "MCTP_UTIL: IBI not received. Exiting after {} retries...",
-                                retry_count
-                            );
-                            pkts.clear();
-                            break;
+                        if poll_wait(&mut waited_ticks, poll_ticks, IBI_RETRY_TICKS) {
+                            retry -= 1;
+                            if retry == 0 {
+                                println!(
+                                    "MCTP_UTIL: IBI not received. Exiting after {} retries...",
+                                    retry_count
+                                );
+                                pkts.clear();
+                                break;
+                            }
                         }
+                    } else {
+                        // No timeout: keep polling without holding a processor.
+                        sleep_emulator_ticks(POLL_TICKS);
                     }
                 }
                 I3cControllerState::ReceivePrivateRead => {
@@ -439,6 +490,9 @@ impl MctpUtil {
                         } else {
                             i3c_state = I3cControllerState::WaitForIbi;
                         }
+                    } else {
+                        // The read data follows the IBI within milliseconds.
+                        std::thread::sleep(std::time::Duration::from_micros(100));
                     }
                 }
                 _ => {

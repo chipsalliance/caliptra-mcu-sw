@@ -1894,7 +1894,22 @@ mod test {
         lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Starts the flash service with the ECC and ML-DSA IDevID certificates in the external
+    /// OTP partition.
     pub fn run_imaginary_flash_controller_service(hw: &mut DefaultHwModel) {
+        start_imaginary_flash_controller_service(hw, true)
+    }
+
+    /// Starts the flash service with an erased external OTP partition.
+    ///
+    /// For tests that do not use the IDevID certificates. When the certificates are present
+    /// the runtime reads them at start with one flash page request per word, about 2,000
+    /// requests.
+    pub fn run_imaginary_flash_controller_service_without_idevid_certs(hw: &mut DefaultHwModel) {
+        start_imaginary_flash_controller_service(hw, false)
+    }
+
+    fn start_imaginary_flash_controller_service(hw: &mut DefaultHwModel, seed_idevid_certs: bool) {
         #[cfg(feature = "fpga_realtime")]
         {
             use crate::test::{
@@ -1902,8 +1917,8 @@ mod test {
             };
             let primary_flash_initial_contents = build_primary_flash_initial_contents(
                 hw.primary_flash_initial_contents().map(Vec::from),
-                Some(&ECC_DEVID_CERT_DER),
-                Some(&MLDSA_IDEVID_CERT),
+                seed_idevid_certs.then_some(&ECC_DEVID_CERT_DER[..]),
+                seed_idevid_certs.then_some(&MLDSA_IDEVID_CERT[..]),
                 None,
             );
             let mci_ptr = hw.base.mmio.mci().unwrap().ptr as u64;
@@ -1914,7 +1929,8 @@ mod test {
         }
         #[cfg(not(feature = "fpga_realtime"))]
         {
-            let _ = hw; // suppress unused variable warning
+            // The emulator's flash is part of the model.
+            let _ = (hw, seed_idevid_certs);
         }
     }
 

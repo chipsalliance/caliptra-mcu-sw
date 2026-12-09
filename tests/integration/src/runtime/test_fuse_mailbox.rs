@@ -1,7 +1,10 @@
 // Licensed under the Apache-2.0 license
 
 use crate::{
-    runtime::{execute_authorized_req_raw, start_command_authorized_runtime},
+    runtime::{
+        execute_authorized_req_raw, start_command_authorized_runtime,
+        start_command_authorized_runtime_without_idevid_certs,
+    },
     test::TestParams,
 };
 use anyhow::Result;
@@ -34,7 +37,7 @@ fn test_command_authorized_runtime_installs_owner_key() -> Result<()> {
     use caliptra_mcu_flash_image::O_AUTH_KEY_ID;
 
     let _lock = TEST_LOCK.lock().unwrap();
-    let mut hw = start_command_authorized_runtime(TestParams {
+    let mut hw = start_command_authorized_runtime_without_idevid_certs(TestParams {
         feature: Some("test-mcu-mbox-cmds"),
         ..Default::default()
     });
