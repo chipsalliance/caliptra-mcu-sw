@@ -336,8 +336,6 @@ mod tests {
                 "kernel-modules/Makefile",
                 "launch_openocd.sh",
                 "openocd_ss.txt",
-                "src/caliptra_fpga_realtime_regs.rdl",
-                "src/rdl_properties.rdl",
             ] {
                 assert!(fpga.join(input).is_file(), "{revision}: {input}");
             }
