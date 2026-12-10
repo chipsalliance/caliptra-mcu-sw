@@ -724,7 +724,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "caliptra-spdm-vdm-client"
+name = "caliptra-spdm-validator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -734,21 +734,29 @@ dependencies = [
  "caliptra-mcu-debug-unlock-signer",
  "caliptra-mcu-mbox-common",
  "caliptra-spdm-requester",
+ "caliptra-spdm-vdm-client",
  "caliptra-util-host-commands",
- "caliptra-util-host-session",
- "ciborium",
  "clap 4.6.1",
- "coset",
  "getrandom 0.2.17",
  "hex",
  "log",
- "p384",
  "serde",
- "serde_json",
- "sha2",
  "simple_logger",
  "toml 0.8.23",
- "x509-cert",
+]
+
+[[package]]
+name = "caliptra-spdm-vdm-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "caliptra-mcu-command-auth-challenge-signer",
+ "caliptra-mcu-core-util-host-command-types",
+ "caliptra-mcu-core-util-host-transport",
+ "caliptra-mcu-debug-unlock-signer",
+ "caliptra-mcu-mbox-common",
+ "caliptra-util-host-commands",
+ "caliptra-util-host-session",
 ]
 
 [[package]]
@@ -2105,6 +2113,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "ocp-dev-identity-provision"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "caliptra-mcu-core-util-host-command-types",
+ "caliptra-spdm-requester",
+ "caliptra-spdm-vdm-client",
+ "ciborium",
+ "clap 4.6.1",
+ "coset",
+ "getrandom 0.2.17",
+ "hex",
+ "log",
+ "p384",
+ "serde_json",
+ "sha2",
+ "simple_logger",
+ "x509-cert",
 ]
 
 [[package]]

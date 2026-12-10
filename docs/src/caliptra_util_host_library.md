@@ -773,6 +773,27 @@ For out-of-band management scenarios, the host library is eligible to integrate 
 - **D-Bus Services**: The library's C bindings enable integration with OpenBMC D-Bus services for system management
 - **MCTP Transport**: Leverages OpenBMC's MCTP infrastructure for device communication
 
+### SPDM Host Libraries and CLI Tools
+
+SPDM requester libraries and standalone CLI tools are implemented under
+`caliptra-util-host/apps/spdm/`:
+
+- **Libraries**: `caliptra-spdm-requester` (`apps/spdm/requester`, wrapping
+  DMTF `libspdm` over a pluggable `SpdmDeviceIo` transport for MCTP and PCIe
+  DOE) and `caliptra-spdm-vdm-client` (`apps/spdm/client`, a pure-Rust typed
+  `SpdmVdmClient` for Caliptra VDM commands).
+- **Standalone tools (`apps/spdm/tools/`)**: `caliptra-spdm-validator`
+  (Caliptra SPDM VDM commands only, OCP Vendor ID `0xA67F`, via SPDM over MCTP),
+  `ocp_dev_identity_provision_tool` (OCP DIP inventory discovery and verified
+  CSR export), and `spdm-test-session-retention` (SPDM 1.3+ PCIe DOE secure
+  session retention across Hitless Firmware Updates).
+
+See `caliptra-util-host/apps/spdm/README.md` for build prerequisites, `libspdm`
+setup, library integration examples, and CLI usage.
+
 ### Future Work
 
-> **Note**: The SPDM and PLDM transport adapter implementations are not provided in the current release. The architecture described above outlines the extensibility path for future integration. Third-party developers and system integrators can implement these adapters using the documented transport interfaces and DMTF open source libraries.
+> **Note**: PLDM host transport adapters are not provided in the current
+> release. Third-party developers and system integrators can implement PLDM
+> adapters using the documented transport interfaces and DMTF open source
+> libraries.

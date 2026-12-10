@@ -7,18 +7,21 @@
 //!
 //! Spawned as a subprocess by the integration test harness.
 
+mod config;
+mod validator;
+
 use anyhow::Result;
 use caliptra_spdm_requester::{SpdmConfig, SpdmRequester, SpdmSocketDeviceIo, SpdmVdmDriverImpl};
-use caliptra_spdm_vdm_client::config::{self, TestConfig};
 use caliptra_spdm_vdm_client::{
-    validator, AsymmetricCommandAuthorizer, CommandAuthChallengeSigner, DebugUnlockKeys,
-    DebugUnlockSigner, HybridMessageSigner, LocalDebugUnlockSigner, SpdmVdmClient,
+    AsymmetricCommandAuthorizer, CommandAuthChallengeSigner, DebugUnlockKeys, DebugUnlockSigner,
+    HybridMessageSigner, LocalDebugUnlockSigner, SpdmVdmClient,
 };
 use clap::Parser;
+use config::TestConfig;
 
 #[derive(Parser, Debug)]
 #[command(name = "caliptra-spdm-validator")]
-#[command(about = "SPDM VDM Validator — tests Caliptra VDM commands over SPDM/MCTP")]
+#[command(about = "SPDM VDM Validator — tests Caliptra SPDM VDM commands via SPDM over MCTP")]
 struct Args {
     /// Server address (host:port) of the SPDM bridge
     #[arg(long, default_value = "127.0.0.1:2323")]
