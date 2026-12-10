@@ -548,11 +548,13 @@ pub extern "C" fn rom_entry() -> ! {
         mci_mbox0_axi_users: mbox_axi_users,
         mci_mbox1_axi_users: mbox_axi_users,
         stash_rom_digest: Some(cfg!(feature = "test-stash-rom-digest")),
+        #[cfg(hw_capability = "rom-i3c-dot-recovery")]
         i3c_services: if cfg!(feature = "test-i3c-services") {
             Some(caliptra_mcu_rom_common::I3cServicesModes::DOT_RECOVERY)
         } else {
             None
         },
+        #[cfg(hw_capability = "rom-i3c-dot-recovery")]
         force_i3c_services: cfg!(feature = "test-i3c-services"),
         dot_recovery_reset_flow: cfg!(feature = "test-dot-recovery-reset-flow"),
         hooks: if cfg!(feature = "test-rom-hooks") {
@@ -574,7 +576,8 @@ pub extern "C" fn rom_entry() -> ! {
         // ROM attempts locked-state recovery via these handlers. The DOT
         // recovery test relies on entering I3C services mode here to drive the
         // DOT_UNLOCK_CHALLENGE / DOT_OVERRIDE flow, mirroring the emulator ROM.
-        dot_locked_recovery_handlers: if cfg!(feature = "test-i3c-services") {
+        #[cfg(all(hw_capability = "rom-i3c-dot-recovery", feature = "test-i3c-services"))]
+        dot_locked_recovery_handlers: {
             let i3c_base = unsafe {
                 caliptra_mcu_romtime::StaticRef::new(
                     MCU_MEMORY_MAP.i3c_offset
@@ -607,8 +610,6 @@ pub extern "C" fn rom_entry() -> ! {
                 )
                 .as_slice()
             }
-        } else {
-            &[]
         },
         mcu_fw_sram_exec_region_size: Some(
             (MCU_MEMORY_MAP.sram_size - MCU_MEMORY_MAP.storage_size) / 4096

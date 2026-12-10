@@ -1324,8 +1324,9 @@ pub fn verify_mcu_mbox_axi_users(
     Ok(())
 }
 
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 bitflags::bitflags! {
-    /// Bitmask of I3C service modes the ROM may enter when appropriate.
+    /// Bitmask of legacy I3C service modes the 2.1 ROM may enter.
     ///
     /// Each flag enables a category of I3C mailbox commands that the ROM will
     /// accept. The ROM enters I3C services mode either when a relevant
@@ -1556,10 +1557,12 @@ pub struct RomParameters<'a> {
     /// When `None`, no I3C services are available. When set, the ROM will
     /// enter the I3C mailbox handler for the enabled services when the
     /// appropriate condition is met (e.g., DOT recovery needed).
+    #[cfg(hw_capability = "rom-i3c-dot-recovery")]
     pub i3c_services: Option<I3cServicesModes>,
     /// When true, the ROM unconditionally enters the I3C services handler
     /// at the appropriate point in the boot flow, regardless of whether a
     /// triggering condition (like DOT failure) occurred.
+    #[cfg(hw_capability = "rom-i3c-dot-recovery")]
     pub force_i3c_services: bool,
     /// Optional callbacks invoked at major ROM milestones. See
     /// [`RomHooks`](crate::RomHooks) for the full list of hook points.

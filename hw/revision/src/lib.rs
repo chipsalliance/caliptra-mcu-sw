@@ -18,6 +18,7 @@ pub enum Capability {
     NamedSocIfcConfig,
     DedicatedItrngConfig,
     VendorPkHashLockMasks,
+    RomI3cDotRecovery,
 }
 
 impl Capability {
@@ -32,6 +33,7 @@ impl Capability {
         Self::NamedSocIfcConfig,
         Self::DedicatedItrngConfig,
         Self::VendorPkHashLockMasks,
+        Self::RomI3cDotRecovery,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -46,6 +48,7 @@ impl Capability {
             Self::NamedSocIfcConfig => "named-soc-ifc-config",
             Self::DedicatedItrngConfig => "dedicated-itrng-config",
             Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
+            Self::RomI3cDotRecovery => "rom-i3c-dot-recovery",
         }
     }
 }
@@ -59,7 +62,11 @@ pub enum HardwareRevision {
 impl HardwareRevision {
     pub const fn capabilities(self) -> &'static [Capability] {
         match self {
-            Self::V2_1 => &[Capability::OwnerPkHashMailbox, Capability::MboxTargetDone],
+            Self::V2_1 => &[
+                Capability::OwnerPkHashMailbox,
+                Capability::MboxTargetDone,
+                Capability::RomI3cDotRecovery,
+            ],
             Self::Latest => &[
                 Capability::UsbSupport,
                 Capability::RecoveryInterfaceSelect,
@@ -203,7 +210,7 @@ mod tests {
 
         assert_eq!(
             HardwareRevision::V2_1.capabilities(),
-            &[OwnerPkHashMailbox, MboxTargetDone]
+            &[OwnerPkHashMailbox, MboxTargetDone, RomI3cDotRecovery]
         );
         assert_eq!(
             HardwareRevision::Latest.capabilities(),

@@ -1,6 +1,11 @@
 # ROM I3C Services
 
-The ROM provides an optional I3C services mode where the MCU enters a
+This legacy command service is available only on Caliptra 2.1
+(`rom-i3c-dot-recovery`). On 2.2 it is not compiled into ROM.
+[BMC-coordinated DOT recovery](dot_i3c.md#system-error-recovery-flow),
+ordinary I3C firmware streaming, and MCU Runtime commands are separate.
+
+The 2.1 ROM provides an optional I3C services mode where the MCU enters a
 command/response loop over the I3C Target Transaction Interface (TTI). A BMC or
 other I3C controller sends commands as private writes; the MCU responds via
 In-Band Interrupts (IBI) with inline payload data.
