@@ -330,3 +330,79 @@ fn rx_data_threshold_is_set_by_pushes_and_cleared_by_pops() {
     f.command(false, 1, vec![0x66]);
     assert!(f.rx_data_thld_stat());
 }
+
+impl Fixture {
+    /// Moves the clock forward and polls the peripheral.
+    fn advance(&mut self, ticks: u64) {
+        let _ = self._clock.increment(ticks);
+        self.i3c.poll();
+    }
+
+    fn set_rx_bus_model(&mut self, ticks_per_byte: u64) {
+        self.target
+            .set_rx_bus_model(Some(I3cRxBusModel { ticks_per_byte }));
+    }
+}
+
+#[test]
+fn rx_bus_model_streams_data_before_its_descriptor() {
+    let mut f = Fixture::new();
+    f.set_rx_bus_model(10);
+    f.command(false, 8, (1..=8).collect());
+
+    // The address header plus four data bytes: one DWORD is queued, no descriptor yet.
+    f.advance(50);
+    assert_eq!(f.i3c.tti_rx_data_raw.len(), 1);
+    assert!(f.i3c.tti_rx_desc_queue_raw.is_empty());
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 0x04030201);
+
+    // The descriptor is posted with the last byte.
+    f.advance(30);
+    assert!(f.i3c.tti_rx_desc_queue_raw.is_empty());
+    f.advance(10);
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_desc_queue_port(), 8);
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 0x08070605);
+}
+
+#[test]
+fn rx_bus_model_truncates_a_write_that_does_not_fit() {
+    let mut f = Fixture::new();
+    f.set_rx_bus_model(10);
+    // Two 256-byte writes back to back; the first fills the 64-DWORD queue.
+    f.command(false, 256, vec![0x11; 256]);
+    f.command(false, 256, vec![0x22; 256]);
+    f.advance(2570);
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_desc_queue_port(), 256);
+    // Free one DWORD before the second write's data arrives.
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 0x11111111);
+
+    // The second write gets that DWORD, then is truncated: length 4, error 1.
+    f.advance(2570);
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_desc_queue_port(), 4 | (1 << 28));
+    for _ in 0..63 {
+        assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 0x11111111);
+    }
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 0x22222222);
+    assert!(f.i3c.tti_rx_data_raw.is_empty());
+}
+
+#[test]
+fn rx_bus_model_sets_rx_data_threshold_per_byte() {
+    let mut f = Fixture::new();
+    f.set_rx_bus_model(10);
+    f.i3c
+        .write_i3c_ec_tti_interrupt_enable(ReadWriteRegister::new(
+            InterruptEnable::RxDataThldStatEn::SET.value,
+        ));
+    // Reset RX_DATA_THLD N = 1: 4 DWORDs.
+    f.command(false, 20, vec![0x33; 20]);
+
+    // Sixteen bytes: four DWORDs queued, but no byte arrived while four were queued.
+    f.advance(170);
+    assert_eq!(f.i3c.tti_rx_data_raw.len(), 4);
+    assert!(!f.rx_data_thld_stat());
+
+    // The seventeenth byte arrives with four DWORDs queued.
+    f.advance(10);
+    assert!(f.rx_data_thld_stat());
+}

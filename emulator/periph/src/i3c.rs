@@ -6,7 +6,7 @@ Abstract:
     File contains I3C peripheral implementation.
 --*/
 
-use crate::i3c_protocol::{I3cController, I3cIbiOutcome, I3cIbiStatus};
+use crate::i3c_protocol::{I3cController, I3cIbiOutcome, I3cIbiStatus, I3cRxBusModel};
 use crate::{I3cIncomingCommandClient, I3cTarget};
 use caliptra_emu_bus::{ActionHandle, Clock, ReadWriteRegister, Timer};
 use caliptra_emu_bus::{Device, Event, EventData};
@@ -34,6 +34,42 @@ const I3C_REC_INT_BYPASS_AXI_DIRECT: u32 = 0x1;
 /// Depth of the recovery indirect FIFO in dwords (i3c-core `IndirectFifoDepth`).
 /// The FIFO write and read indices wrap at this value, as on hardware.
 const INDIRECT_FIFO_DEPTH: u32 = 64;
+/// TTI RX data queue depth in DWORDs, as TTI_QUEUE_SIZE reports (RX_DATA_BUFFER_SIZE = 5:
+/// 2^(5+1)). Enforced only under an RX bus model (`I3cTarget::set_rx_bus_model`).
+const RX_DATA_QUEUE_DWORDS: usize = 64;
+
+/// RX bus model only: a private write being received byte by byte.
+struct RxWrite {
+    data: Vec<u8>,
+    /// RX descriptor DataLength if the write is not truncated.
+    len: u32,
+    /// RX descriptor Error field queued through `I3cTarget::queue_rx_error`.
+    error: u8,
+    /// Clock tick at which the write's address header starts.
+    start: u64,
+    /// Bytes received so far.
+    received: usize,
+    /// Bytes accepted into the RX data queue.
+    accepted: u32,
+    /// Bytes of the DWORD being assembled.
+    word: Vec<u8>,
+    /// The queue was full: the rest of the write is dropped.
+    truncated: bool,
+}
+
+impl RxWrite {
+    /// The address header takes one byte time, and each data byte arrives one byte time
+    /// after the previous one.
+    fn next_byte_at(&self, ticks_per_byte: u64) -> u64 {
+        self.start + (2 + self.received as u64) * ticks_per_byte
+    }
+
+    /// The write ends (and its RX descriptor is posted) when its last byte arrives.
+    fn end_at(&self, ticks_per_byte: u64) -> u64 {
+        self.start + (1 + self.data.len() as u64) * ticks_per_byte
+    }
+}
+
 struct PollScheduler {
     pending: Arc<AtomicBool>,
     // Held while scheduling to prevent the clock from advancing mid-operation.
@@ -61,8 +97,8 @@ pub struct I3c {
     i3c_target: I3cTarget,
     /// RX Command in u32
     tti_rx_desc_queue_raw: VecDeque<u32>,
-    /// RX data queue in DWORDs. Like hardware, one queue is shared by all writes
-    /// (not bounded here).
+    /// RX data queue in DWORDs. Like hardware, one queue is shared by all writes. It is
+    /// bounded only under an RX bus model (`I3cTarget::set_rx_bus_model`).
     tti_rx_data_raw: VecDeque<u32>,
     /// TX Command in u32
     tti_tx_desc_queue_raw: VecDeque<u32>,
@@ -120,6 +156,9 @@ pub struct I3c {
     incoming_poll_pending: Arc<AtomicBool>,
     /// The scheduled periodic poll.
     next_poll: Option<ActionHandle>,
+    /// RX bus model only: the write being received, and the poll at its next byte.
+    rx_write: Option<RxWrite>,
+    rx_write_poll: Option<ActionHandle>,
 }
 
 impl I3c {
@@ -199,6 +238,8 @@ impl I3c {
             events_from_mcu: None,
             incoming_poll_pending,
             next_poll,
+            rx_write: None,
+            rx_write_poll: None,
         }
     }
 
@@ -229,21 +270,31 @@ impl I3c {
         }
     }
 
+    /// Next private write from the controller: its data, RX descriptor length and error.
+    fn next_rx_write(&mut self) -> Option<(Vec<u8>, u32, u8)> {
+        let xfer = self.i3c_target.read_command()?;
+        let data_len = xfer.cmd.raw_data_len() as u32;
+        let error = self.i3c_target.next_rx_error();
+        let data = match xfer.cmd.clone() {
+            I3cTcriCommand::Immediate(imm) => vec![
+                imm.data_byte_1(),
+                imm.data_byte_2(),
+                imm.data_byte_3(),
+                imm.data_byte_4(),
+            ],
+            _ => xfer.data,
+        };
+        Some((data, data_len, error))
+    }
+
     fn read_rx_data_into_buffer(&mut self) {
-        if let Some(xfer) = self.i3c_target.read_command() {
-            let data_len = xfer.cmd.raw_data_len();
-            let error = self.i3c_target.next_rx_error();
+        if let Some(model) = self.i3c_target.rx_bus_model() {
+            self.receive_rx_writes(model);
+            return;
+        }
+        if let Some((data, data_len, error)) = self.next_rx_write() {
             self.tti_rx_desc_queue_raw
-                .push_back(data_len as u32 | ((error as u32) << 28));
-            let data = match xfer.cmd.clone() {
-                I3cTcriCommand::Immediate(imm) => vec![
-                    imm.data_byte_1(),
-                    imm.data_byte_2(),
-                    imm.data_byte_3(),
-                    imm.data_byte_4(),
-                ],
-                _ => xfer.data,
-            };
+                .push_back(data_len | ((error as u32) << 28));
             // Empty writes have a descriptor but no data words in the FIFO.
             // Each write starts on a DWORD boundary; its last word is zero-padded.
             if !data.is_empty() {
@@ -257,24 +308,139 @@ impl I3c {
         }
     }
 
-    /// Like hardware, RX_DATA_THLD_STAT is set, if enabled, by a received byte while the
-    /// RX data queue already holds 2^(N+1) complete DWORDs (N = RX_DATA_THLD). The DWORD a
-    /// byte completes is not counted yet, so a write sets it only if it leaves more than
-    /// 2^(N+1) DWORDs queued.
-    fn raise_rx_data_thld(&mut self) {
+    /// RX bus model: receives the bytes of the controller's private writes that have
+    /// arrived by now, then schedules a poll for the next byte of a write in flight.
+    fn receive_rx_writes(&mut self, model: I3cRxBusModel) {
+        let ticks_per_byte = model.ticks_per_byte.max(1);
+        let now = self.timer.now();
+        // A write found while the bus is idle starts now; one already queued starts right
+        // after the previous write ends.
+        let mut start = now;
+        loop {
+            let mut write = match self.rx_write.take() {
+                Some(write) => write,
+                None => {
+                    let Some((data, len, error)) = self.next_rx_write() else {
+                        break;
+                    };
+                    RxWrite {
+                        data,
+                        len,
+                        error,
+                        start,
+                        received: 0,
+                        accepted: 0,
+                        word: Vec::with_capacity(4),
+                        truncated: false,
+                    }
+                }
+            };
+            while write.received < write.data.len() && write.next_byte_at(ticks_per_byte) <= now {
+                let byte = write.data[write.received];
+                write.received += 1;
+                self.receive_rx_byte(&mut write, byte);
+            }
+            let end = write.end_at(ticks_per_byte);
+            if end > now {
+                self.rx_write = Some(write);
+                break;
+            }
+            self.finish_rx_write(write);
+            start = end;
+        }
+
+        if !self.timer.fired(&mut self.rx_write_poll) {
+            if let Some(poll) = self.rx_write_poll.take() {
+                self.timer.cancel(poll);
+            }
+        }
+        if let Some(write) = &self.rx_write {
+            let next = write
+                .next_byte_at(ticks_per_byte)
+                .min(write.end_at(ticks_per_byte));
+            self.rx_write_poll = Some(self.timer.schedule_poll_at(next.max(now + 1)));
+        }
+    }
+
+    /// RX bus model: one byte of `write` arrives.
+    fn receive_rx_byte(&mut self, write: &mut RxWrite, byte: u8) {
+        // Once the queue overflowed, the target accepts no more bytes of this write.
+        if write.truncated {
+            return;
+        }
+        // Like hardware, a received byte sets RX_DATA_THLD_STAT while the queue already
+        // holds the threshold; the DWORD this byte completes is not counted yet.
+        if self
+            .rx_data_thld_dwords()
+            .is_some_and(|thld| self.tti_rx_data_raw.len() >= thld)
+        {
+            self.interrupt_status
+                .reg
+                .modify(InterruptStatus::RxDataThldStat::SET);
+        }
+        write.word.push(byte);
+        if write.word.len() == 4 {
+            self.push_rx_word(write);
+        }
+    }
+
+    /// RX bus model: moves the DWORD assembled for `write` into the RX data queue, or
+    /// truncates the write if the queue is full.
+    fn push_rx_word(&mut self, write: &mut RxWrite) {
+        if self.tti_rx_data_raw.len() >= RX_DATA_QUEUE_DWORDS {
+            write.truncated = true;
+            return;
+        }
+        let mut word = [0; 4];
+        word[..write.word.len()].copy_from_slice(&write.word);
+        self.tti_rx_data_raw.push_back(u32::from_le_bytes(word));
+        write.accepted += write.word.len() as u32;
+        write.word.clear();
+    }
+
+    /// RX bus model: `write` ended. Flushes its last partial DWORD and posts its RX
+    /// descriptor. A truncated write reports the bytes accepted and error 1, as the
+    /// i3c-core was observed to do on hardware.
+    fn finish_rx_write(&mut self, mut write: RxWrite) {
+        if !write.truncated && !write.word.is_empty() {
+            self.push_rx_word(&mut write);
+        }
+        let (len, error) = if write.truncated {
+            (write.accepted, 1)
+        } else {
+            (write.len, write.error)
+        };
+        self.tti_rx_desc_queue_raw
+            .push_back(len | ((error as u32) << 28));
+    }
+
+    /// RX data threshold in DWORDs (2^(N+1), N = RX_DATA_THLD) while RX_DATA_THLD_STAT is
+    /// enabled.
+    fn rx_data_thld_dwords(&mut self) -> Option<usize> {
         if !self
             .interrupt_enable
             .reg
             .is_set(InterruptEnable::RxDataThldStatEn)
         {
-            return;
+            return None;
         }
         let thld = self
             .generated
             .read_i3c_ec_tti_tti_data_buffer_thld_ctrl()
             .reg
             .read(TtiDataBufferThldCtrl::RxDataThld);
-        if self.tti_rx_data_raw.len() > 1usize << (thld + 1) {
+        Some(1usize << (thld + 1))
+    }
+
+    /// Like hardware, RX_DATA_THLD_STAT is set, if enabled, by a received byte while the
+    /// RX data queue already holds 2^(N+1) complete DWORDs (N = RX_DATA_THLD). The DWORD a
+    /// byte completes is not counted yet, so a write sets it only if it leaves more than
+    /// 2^(N+1) DWORDs queued.
+    fn raise_rx_data_thld(&mut self) {
+        if self
+            .rx_data_thld_dwords()
+            .is_some_and(|thld| self.tti_rx_data_raw.len() > thld)
+        {
             self.interrupt_status
                 .reg
                 .modify(InterruptStatus::RxDataThldStat::SET);
