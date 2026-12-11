@@ -91,6 +91,7 @@ members = [
     "runtime/kernel/drivers/external_otp",
     "runtime/kernel/drivers/i3c",
     "runtime/kernel/drivers/mcu_mbox",
+    "runtime/kernel/drivers/usb",
     "runtime/kernel/veer",
     "runtime/userspace/api/caliptra-common-commands",
     "runtime/userspace/api/cert-store",
@@ -279,6 +280,7 @@ caliptra-mcu-flash-driver = { path = "runtime/kernel/drivers/flash" }
 caliptra-mcu-flash-image = { path = "common/flash-image" }
 caliptra-mcu-fusegen = { path = "provisioning/fuses/fusegen" }
 caliptra-mcu-i3c-driver = { path = "runtime/kernel/drivers/i3c" }
+caliptra-mcu-usb-driver = { path = "runtime/kernel/drivers/usb" }
 caliptra-mcu-libtockasync = { path = "runtime/userspace/libtockasync" }
 caliptra-mcu-builder = { path = "builder" }
 caliptra-mcu-fw-signer = { path = "tools/fw-signer" }
