@@ -2742,6 +2742,7 @@ dependencies = [
  "caliptra-mcu-capsules-runtime",
  "caliptra-mcu-config",
  "caliptra-mcu-flash-driver",
+ "caliptra-mcu-hw-revision",
  "caliptra-mcu-i3c-driver",
  "caliptra-mcu-mbox-driver",
  "caliptra-mcu-registers-generated",

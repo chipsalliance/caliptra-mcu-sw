@@ -44,6 +44,7 @@ mod test_mcu_mbox;
 mod test_ocp_dev_identity_provision_tool;
 mod test_owner_stable_key;
 mod test_pldm_fw_update;
+mod test_pmp_rom_patching;
 mod test_raw_lifecycle_boot;
 #[cfg(all(test, not(feature = "fpga_realtime")))]
 mod test_rom_runtime_compatibility;
@@ -165,6 +166,9 @@ mod test {
         /// If true, leave external OTP partitions 0x01/0x02 erased (`0xFF`) at boot
         /// instead of pre-seeding `ECC_DEVID_CERT_DER` and `MLDSA_IDEVID_CERT`.
         pub unprovisioned_idevid_otp: bool,
+        /// If true, capture MCU emulator exit codes in `mcu_exit_status()` instead
+        /// of terminating the test process.
+        pub capture_mcu_exit: bool,
     }
 
     impl Default for TestParams<'_> {
@@ -205,6 +209,7 @@ mod test {
                 profile: None,
                 caliptra_svn: None,
                 unprovisioned_idevid_otp: false,
+                capture_mcu_exit: false,
             }
         }
     }
@@ -976,6 +981,7 @@ mod test {
                 .collect(),
             active_i3c1: params.active_i3c1,
             use_strap_secrets: params.use_strap_secrets,
+            capture_mcu_exit: params.capture_mcu_exit,
             ..Default::default()
         })
         .unwrap()
