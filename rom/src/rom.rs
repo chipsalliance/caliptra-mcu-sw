@@ -535,7 +535,7 @@ impl Soc {
     }
 
     pub fn set_cptra_mbox_axi_user_lock(&self, index: usize, value: u32) {
-        if index >= self.registers.cptra_mbox_valid_axi_user.len() {
+        if index >= self.registers.cptra_mbox_axi_user_lock.len() {
             fatal_error(McuError::ROM_SOC_MBOX_USER_LOCK_OUT_OF_RANGE)
         }
         self.registers.cptra_mbox_axi_user_lock[index].set(value);

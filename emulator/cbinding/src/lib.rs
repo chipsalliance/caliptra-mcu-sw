@@ -655,7 +655,8 @@ pub unsafe extern "C" fn emulator_uart_rx_ready(emulator_memory: *mut CEmulator)
 }
 
 /// Get the most recent UART output (streaming mode)
-/// This function returns only the new output since the last call and clears the buffer.
+/// Removes only the bytes returned, preserving unread output for subsequent calls.
+/// Copies at most `buffer_size - 1` bytes and null-terminates the output.
 ///
 /// # Arguments
 /// * `emulator_memory` - Pointer to the initialized emulator
@@ -692,8 +693,7 @@ pub unsafe extern "C" fn emulator_get_uart_output_streaming(
 
         if copy_len > 0 {
             ptr::copy_nonoverlapping(uart_data.as_ptr() as *const c_char, output_buffer, copy_len);
-            // Clear the buffer after reading
-            uart_data.clear();
+            uart_data.drain(..copy_len);
         }
 
         // Null terminate
