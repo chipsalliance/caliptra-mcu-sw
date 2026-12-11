@@ -8,9 +8,10 @@
 
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::mci;
-use caliptra_mcu_rom_common::{fatal_error, RomEnv};
+use caliptra_mcu_rom_common::fatal_error;
 use caliptra_mcu_romtime::McuBootMilestones;
 use caliptra_mcu_romtime::McuResetReason;
+use caliptra_mcu_test_harness::RomEnv;
 use tock_registers::interfaces::{Readable, Writeable};
 
 fn wait_for_firmware_ready(mci: &caliptra_mcu_romtime::Mci, cptra: &caliptra_mcu_rom_common::Soc) {

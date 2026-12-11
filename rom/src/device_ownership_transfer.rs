@@ -21,12 +21,13 @@ use caliptra_api::mailbox::{
 };
 #[cfg(hw_capability = "owner-pk-hash-mailbox")]
 use caliptra_api::mailbox::{InstallOwnerPkHashReq, InstallOwnerPkHashResp};
+use caliptra_api::SocManager;
 #[cfg(all(not(test), feature = "cfi"))]
 use caliptra_cfi_derive::cfi_mod_fn;
 use caliptra_cfi_lib::{cfi_assert, cfi_assert_bool, cfi_launder};
 use caliptra_mcu_error::{McuError, McuResult};
 use caliptra_mcu_romtime::otp::Otp;
-use caliptra_mcu_romtime::{HexWord, McuRomBootStatus};
+use caliptra_mcu_romtime::{HexWord, McuRomBootStatus, SocManagerMailbox};
 use zerocopy::{transmute, FromBytes, Immutable, IntoBytes, KnownLayout};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -155,7 +156,7 @@ pub fn load_owner_pkhash(otp: &Otp) -> Option<OwnerPkHash> {
 /// `OwnerPkHash` words are forwarded unchanged.
 #[cfg(hw_capability = "owner-pk-hash-mailbox")]
 pub(crate) fn install_owner_pk_hash(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     owner_pk_hash: &OwnerPkHash,
 ) -> McuResult<()> {
     let req = InstallOwnerPkHashReq {
@@ -288,8 +289,8 @@ impl DotBlob {
 /// * `Ok(OwnerPkHash)` - The determined owner's public key hash on success.
 /// * `Err(McuError)` - If any step of the DOT flow fails.
 #[inline(never)]
-pub fn dot_flow(
-    env: &mut RomEnv,
+pub fn dot_flow<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     blob: &DotBlob,
     stable_key_type: CmStableKeyType,
@@ -328,8 +329,8 @@ pub fn dot_flow(
 /// # Returns
 /// * `Ok(DotEffectiveKey)` - The derived effective key handle (CMK) on success.
 /// * `Err(McuError)` - If key derivation fails.
-pub fn derive_stable_key_flow(
-    env: &mut RomEnv,
+pub fn derive_stable_key_flow<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     key_type: CmStableKeyType,
 ) -> McuResult<DotEffectiveKey> {
@@ -340,8 +341,8 @@ pub fn derive_stable_key_flow(
 }
 
 /// Calls Caliptra to derive the DOT Effective Key using the stable key derivation command.
-fn cm_derive_stable_key(
-    env: &mut RomEnv,
+fn cm_derive_stable_key<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     key_type: CmStableKeyType,
 ) -> McuResult<DotEffectiveKey> {
@@ -349,7 +350,7 @@ fn cm_derive_stable_key(
 }
 
 pub(crate) fn cm_derive_stable_key_impl(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     dot_fuses: &DotFuses,
     key_type: CmStableKeyType,
 ) -> McuResult<DotEffectiveKey> {
@@ -423,7 +424,7 @@ impl Zeroize for CmHmacDotBlobReq {
 
 /// Calls Caliptra to compute an HMAC over DotBlobFields.
 pub(crate) fn cm_hmac(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     key: &Cmk,
     fields: &DotBlobFields,
 ) -> McuResult<[u32; 16]> {
@@ -470,7 +471,7 @@ pub(crate) fn cm_hmac(
 /// * `Err(McuError)` - If HMAC verification fails (blob is corrupted or invalid).
 #[cfg_attr(all(not(test), feature = "cfi"), cfi_mod_fn)]
 pub fn verify_dot_blob(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     blob: &DotBlob,
     key: &DotEffectiveKey,
 ) -> McuResult<()> {
@@ -508,8 +509,8 @@ pub fn verify_dot_blob(
 /// # Returns
 /// * `Ok(Option<OwnerPkHash>)` - The determined owner's public key hash.
 /// * `Err(McuError)` - If owner determination fails.
-fn dot_determine_owner(
-    env: &mut RomEnv,
+fn dot_determine_owner<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     blob: &DotBlob,
 ) -> McuResult<Option<OwnerPkHash>> {
@@ -561,7 +562,11 @@ fn dot_determine_owner(
 /// # Returns
 /// * `Ok(())` - If fuse burning succeeds or no transition is needed.
 /// * `Err(McuError)` - If fuse burning fails.
-fn burn_dot_fuses(env: &mut RomEnv, dot_fuses: &DotFuses, blob: &DotBlob) -> McuResult<()> {
+fn burn_dot_fuses<S: SocManager>(
+    env: &mut RomEnv<S>,
+    dot_fuses: &DotFuses,
+    blob: &DotBlob,
+) -> McuResult<()> {
     caliptra_mcu_romtime::println!("[mcu-rom-dot] Checking for DOT fuse burn requirements");
     env.mci
         .set_flow_checkpoint(McuRomBootStatus::DeviceOwnershipBurnFuses.into());
@@ -757,7 +762,7 @@ impl Drop for RecoveryTransportZeroizeGuard<'_> {
 /// bytes of the u32 words on the caliptra side). The MLDSA words are
 /// passed through unchanged.
 pub(crate) fn cm_owner_pk_hash_sha384(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     ecc_pub_key: &EccP384PublicKey,
     mldsa_pub_key: &[u32],
 ) -> McuResult<[u8; SHA384_DIGEST_SIZE]> {
@@ -777,7 +782,7 @@ pub(crate) fn cm_owner_pk_hash_sha384(
 /// This is the core cryptographic verification shared between the MCI
 /// mailbox override flow and the I3C services override flow.
 pub(crate) fn verify_override_response(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     recovery_pk_hash: &RecoveryPkHash,
     auth: &OverrideAuth<'_>,
 ) -> McuResult<()> {
@@ -827,7 +832,7 @@ pub(crate) fn verify_override_response(
 /// After a successful override verification, burn the DOT lock fuse and
 /// write an empty DOT blob sealed with the new EVEN-state key.
 pub(crate) fn apply_override(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     otp: &Otp,
     dot_fuses: &DotFuses,
     dot_flash: &dyn FlashStorage,
@@ -870,7 +875,7 @@ const SHA384_DIGEST_SIZE: usize = 48;
 /// CM_SHA command via `exec_mailbox_req_u32_parts`.  This avoids copying
 /// large buffers (e.g. MLDSA public keys) onto the stack.
 pub(crate) fn cm_sha384(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     data_parts: &[&[u32]],
 ) -> McuResult<[u8; SHA384_DIGEST_SIZE]> {
     let total_data_bytes: usize = data_parts.iter().map(|p| p.len() * 4).sum();
@@ -909,9 +914,7 @@ pub(crate) fn cm_sha384(
 }
 
 /// Generates random bytes using Caliptra's CM_RANDOM_GENERATE command.
-pub(crate) fn cm_random_generate(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
-) -> McuResult<[u8; 48]> {
+pub(crate) fn cm_random_generate(soc_manager: &mut impl SocManager) -> McuResult<[u8; 48]> {
     #[repr(C)]
     #[derive(Default, IntoBytes, FromBytes, KnownLayout, Immutable)]
     struct CmRandomReq {
@@ -967,7 +970,7 @@ pub(crate) fn cm_random_generate(
 ///
 /// This ROM command takes raw public key coordinates (not a CMK handle).
 pub(crate) fn cm_ecdsa384_verify(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     pub_key: &EccP384PublicKey,
     signature_r: &[u8; 48],
     signature_s: &[u8; 48],
@@ -1018,7 +1021,7 @@ pub(crate) fn cm_ecdsa384_verify(
 /// The public key and signature are passed as `&[u32]` slices and streamed
 /// directly to the mailbox to avoid an ~11 KB stack allocation.
 pub(crate) fn cm_mldsa87_verify(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     pub_key: &[u32],
     signature: &[u32],
     message: &[u32],
@@ -1102,7 +1105,7 @@ impl DotRecoveryHandler for BufferedRecoveryHandler {
 /// This is the shared core of DOT_RECOVERY used by both
 /// `dot_recovery_flow` (MCI path) and the I3C services handler.
 pub(crate) fn verify_and_write_recovery_blob(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
+    soc_manager: &mut impl SocManager,
     dot_fuses: &DotFuses,
     blob_bytes: &[u8; DOT_BLOB_SIZE],
     dot_flash: &dyn FlashStorage,
@@ -1127,8 +1130,8 @@ pub(crate) fn verify_and_write_recovery_blob(
 ///
 /// After this function returns successfully, the caller should request a
 /// subsystem reset so the next boot will find a valid DOT blob.
-pub fn dot_recovery_flow(
-    env: &mut RomEnv,
+pub fn dot_recovery_flow<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     recovery_handler: &dyn DotRecoveryHandler,
     dot_flash: &dyn FlashStorage,
@@ -1171,8 +1174,8 @@ pub fn dot_recovery_flow(
 /// 7. Write a new empty DOT blob (no CAK/LAK) HMAC'd with the new EVEN-state key
 ///
 /// After success, the caller should trigger a warm reset.
-pub fn dot_override_challenge_flow(
-    env: &mut RomEnv,
+pub fn dot_override_challenge_flow<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     transport: &dyn RecoveryTransport,
     dot_flash: &dyn FlashStorage,
@@ -1304,8 +1307,8 @@ pub fn dot_override_challenge_flow(
 /// and zeroed LAK, sealed with the current DOT effective key so that the
 /// device can proceed through the normal DOT flow on next boot and recover
 /// via a DOT recovery operation.
-pub fn write_recovery_dot_blob(
-    env: &mut RomEnv,
+pub fn write_recovery_dot_blob<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     dot_flash: Option<&dyn crate::flash::hil::FlashStorage>,
 ) -> McuResult<()> {
@@ -1325,8 +1328,8 @@ pub fn write_recovery_dot_blob(
 ///
 /// This is used by manifest DOT commands (LOCK, DISABLE, ROTATE) to persist
 /// ownership credentials alongside the fuse burn.
-fn create_and_seal_dot_blob(
-    env: &mut RomEnv,
+fn create_and_seal_dot_blob<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &DotFuses,
     cak: &OwnerPkHash,
     lak: &LakPkHash,
@@ -1479,8 +1482,8 @@ impl FwManifestDotSection {
 /// # Returns
 /// * `Ok(())` on success (including when all commands are no-ops).
 /// * `Err(McuError)` on an unrecoverable error (unsupported version, OTP failure).
-pub fn process_fw_manifest_dot_commands(
-    env: &mut RomEnv,
+pub fn process_fw_manifest_dot_commands<S: SocManager>(
+    env: &mut RomEnv<S>,
     section: &FwManifestDotSection,
     dot_flash: Option<&dyn crate::flash::hil::FlashStorage>,
 ) -> McuResult<()> {
@@ -1624,14 +1627,14 @@ pub enum DotLockedRecoveryErrorPolicy {
 /// each recovery mechanism in the integrator-chosen order.  If a handler
 /// succeeds it should write the DOT blob to flash and return `Ok(())`;
 /// the caller will then trigger a warm reset.
-pub trait DotLockedRecoveryHandler {
+pub trait DotLockedRecoveryHandler<S: SocManager> {
     /// Return whether this handler provides DOT recovery over I3C.
     fn supports_i3c_dot_recovery(&self) -> bool {
         false
     }
 
     /// Attempt to recover from DOT locked state.
-    fn attempt(&self, env: &mut RomEnv, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()>;
+    fn attempt(&self, env: &mut RomEnv<S>, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()>;
 }
 
 /// Shared context passed to every [`DotLockedRecoveryHandler`].
@@ -1642,21 +1645,21 @@ pub struct DotLockedRecoveryContext<'a> {
 }
 
 /// A [`DotLockedRecoveryHandler`] paired with its error-handling policy.
-pub struct DotLockedRecoveryEntry<'a> {
-    pub handler: &'a dyn DotLockedRecoveryHandler,
+pub struct DotLockedRecoveryEntry<'a, S: SocManager> {
+    pub handler: &'a dyn DotLockedRecoveryHandler<S>,
     pub policy: DotLockedRecoveryErrorPolicy,
 }
 
 /// Manages a sequence of [`DotLockedRecoveryEntry`]s, iterating through them
 /// according to each entry's error policy.
-pub struct DotLockedRecoveryManager<'a> {
-    entries: &'a [DotLockedRecoveryEntry<'a>],
+pub struct DotLockedRecoveryManager<'a, S: SocManager> {
+    entries: &'a [DotLockedRecoveryEntry<'a, S>],
     current: usize,
     retries: u8,
 }
 
-impl<'a> DotLockedRecoveryManager<'a> {
-    pub fn new(entries: &'a [DotLockedRecoveryEntry<'a>]) -> Self {
+impl<'a, S: SocManager> DotLockedRecoveryManager<'a, S> {
+    pub fn new(entries: &'a [DotLockedRecoveryEntry<'a, S>]) -> Self {
         Self {
             entries,
             current: 0,
@@ -1667,7 +1670,11 @@ impl<'a> DotLockedRecoveryManager<'a> {
     /// Run through the handler chain.  Stops and returns `Ok(())` on the
     /// first successful handler.  Returns the last error if all are
     /// exhausted.
-    pub fn run(&mut self, env: &mut RomEnv, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
+    pub fn run(
+        &mut self,
+        env: &mut RomEnv<S>,
+        ctx: &DotLockedRecoveryContext<'_>,
+    ) -> McuResult<()> {
         let mut last_err = McuError::ROM_COLD_BOOT_DOT_NO_RECOVERY_HANDLERS;
         while self.current < self.entries.len() {
             let entry = &self.entries[self.current];
@@ -1705,8 +1712,8 @@ pub struct BackupBlobRecoveryHandler<'a> {
     pub recovery_handler: &'a dyn DotRecoveryHandler,
 }
 
-impl DotLockedRecoveryHandler for BackupBlobRecoveryHandler<'_> {
-    fn attempt(&self, env: &mut RomEnv, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
+impl<S: SocManager> DotLockedRecoveryHandler<S> for BackupBlobRecoveryHandler<'_> {
+    fn attempt(&self, env: &mut RomEnv<S>, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
         caliptra_mcu_romtime::println!("[mcu-rom-dot] Attempting backup-blob recovery");
         dot_recovery_flow(
             env,
@@ -1725,8 +1732,8 @@ pub struct OverrideChallengeRecoveryHandler<'a> {
     pub wdt_timeout: u64,
 }
 
-impl DotLockedRecoveryHandler for OverrideChallengeRecoveryHandler<'_> {
-    fn attempt(&self, env: &mut RomEnv, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
+impl<S: SocManager> DotLockedRecoveryHandler<S> for OverrideChallengeRecoveryHandler<'_> {
+    fn attempt(&self, env: &mut RomEnv<S>, ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
         if self.wdt_timeout > 0 {
             env.mci.configure_wdt(self.wdt_timeout, 1);
         }

@@ -694,7 +694,7 @@ impl RomHooks for LoggingRomHooks {
 }
 
 let hooks = LoggingRomHooks;
-caliptra_mcu_rom_common::rom_start(RomParameters {
+caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
     hooks: Some(&hooks),
     ..Default::default()
 });

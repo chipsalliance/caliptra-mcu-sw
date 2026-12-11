@@ -12,6 +12,7 @@ default = ["coverage", "builder"]
 builder = ["dep:caliptra-mcu-builder"]
 coverage = ["dep:caliptra-mcu-coverage"]
 fpga_realtime = [
+    "dep:nix",
     "dep:uio",
     "dep:caliptra-mcu-config-fpga",
     "caliptra-hw-model/fpga_subsystem",
@@ -44,6 +45,7 @@ fips204.workspace = true
 hex.workspace = true
 int-enum.workspace = true
 libc.workspace = true
+nix = { workspace = true, optional = true }
 caliptra-mcu-builder = { workspace = true, optional = true }
 caliptra-mcu-config-emulator.workspace = true
 caliptra-mcu-config-fpga = { workspace = true, optional = true }

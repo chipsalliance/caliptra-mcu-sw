@@ -5,6 +5,7 @@
 //! MCU ROM services standard USB requests without copying images through I3C.
 
 use crate::{fatal_error, rom::Soc, RecoveryInterface, RomParameters};
+use caliptra_api::SocManager;
 use caliptra_mcu_error::{McuError, McuResult};
 use caliptra_mcu_ocp::protocol::device_status::DeviceStatusValue;
 use caliptra_mcu_ocp::protocol::recovery_status::DeviceRecoveryStatus;
@@ -13,7 +14,7 @@ use caliptra_mcu_romtime::{Mci, StaticRef};
 use caliptra_mcu_usb_common::{LpcipUsbDriver, UsbParams, UsbPoll};
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
-pub(crate) fn validate(params: &RomParameters, mci: &Mci) -> McuResult<()> {
+pub(crate) fn validate<S: SocManager>(params: &RomParameters<'_, S>, mci: &Mci) -> McuResult<()> {
     let usb = params.recovery_interface == RecoveryInterface::Usb;
     let provider_boot = params.request_recovery_boot
         || mci.registers.mci_reg_generic_input_wires[1].get() & (1 << 29) != 0;
@@ -214,6 +215,7 @@ pub(crate) fn finish(registers: StaticRef<UsbCombo>, open: bool) {
 mod tests {
     extern crate std;
     use super::*;
+    use crate::rom_env::TestSoC;
     use caliptra_mcu_registers_generated::{mci, usb_dev0_mem};
     use std::boxed::Box;
 
@@ -244,7 +246,7 @@ mod tests {
         }
     }
 
-    fn params() -> RomParameters<'static> {
+    fn params() -> RomParameters<'static, TestSoC> {
         let registers = Box::leak(Box::new(unsafe { core::mem::zeroed::<UsbCombo>() }));
         let memory = Box::leak(Box::new(unsafe {
             core::mem::zeroed::<usb_dev0_mem::regs::UsbDev0Mem>()
@@ -273,7 +275,7 @@ mod tests {
     #[test]
     fn requires_matching_selection_and_platform_parameters() {
         let mci = mci();
-        assert_eq!(validate(&RomParameters::default(), &mci), Ok(()));
+        assert_eq!(validate(&RomParameters::<TestSoC>::default(), &mci), Ok(()));
         let mut params = params();
         assert_eq!(validate(&params, &mci), Ok(()));
         params.recovery_interface = RecoveryInterface::I3c;

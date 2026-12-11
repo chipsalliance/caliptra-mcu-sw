@@ -198,6 +198,12 @@ impl RomHooks for LoggingRomHooks {
 #[used]
 pub static MCU_MEMORY_MAP: McuMemoryMap = caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP;
 
+/// Caliptra's SoC interface at the addresses of this platform.
+pub type PlatformCaliptraSoC = caliptra_mcu_romtime::CaliptraSoC<
+    { caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP.soc_offset },
+    { caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP.mbox_offset },
+>;
+
 #[no_mangle]
 #[used]
 pub static MCU_STRAPS: McuStraps = caliptra_mcu_config_emulator::EMULATOR_MCU_STRAPS;
@@ -374,7 +380,7 @@ pub extern "C" fn rom_entry() -> ! {
 
     if cfg!(feature = "test-lpcip-usb-ocp-recovery") {
         #[cfg(all(hw_rev = "latest", feature = "test-lpcip-usb-ocp-recovery"))]
-        caliptra_mcu_rom_common::rom_start(RomParameters {
+        caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
             recovery_interface: caliptra_mcu_rom_common::RecoveryInterface::Usb,
             usb: Some(crate::usb::test_parameters()),
             dot_flash: Some(dot_flash),
@@ -483,7 +489,7 @@ pub extern "C" fn rom_entry() -> ! {
         macro_rules! start_flash_recovery {
             ($entries:expr) => {{
                 let manager = ImageProviderManager::new($entries);
-                caliptra_mcu_rom_common::rom_start(RomParameters {
+                caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
                     image_provider_manager: Some(manager),
                     dot_flash: Some(dot_flash),
                     owner_pk_hash_policy: read_owner_pk_hash_policy(),
@@ -571,12 +577,12 @@ pub extern "C" fn rom_entry() -> ! {
             ocp_lock_config,
             ..Default::default()
         };
-        caliptra_mcu_rom_common::rom_start(rom_parameters);
+        caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(rom_parameters);
     } else if cfg!(any(
         feature = "test-fw-manifest-dot",
         feature = "test-fw-manifest-dot-hitless"
     )) {
-        caliptra_mcu_rom_common::rom_start(RomParameters {
+        caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
             dot_flash: Some(dot_flash),
             owner_pk_hash_policy: read_owner_pk_hash_policy(),
             fw_manifest_dot_enabled: true,
@@ -678,7 +684,7 @@ pub extern "C" fn rom_entry() -> ! {
             }];
             let manager = ImageProviderManager::new(&mut entries);
 
-            caliptra_mcu_rom_common::rom_start(RomParameters {
+            caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
                 image_provider_manager: Some(manager),
                 dot_flash: Some(dot_flash),
                 cptra_mbox_axi_users: mbox_axi_users,
@@ -712,7 +718,7 @@ pub extern "C" fn rom_entry() -> ! {
                 fuse_entry: SOC_IMAGE_MIN_SVN_1,
             },
         ];
-        caliptra_mcu_rom_common::rom_start(RomParameters {
+        caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
             dot_flash: Some(dot_flash),
             owner_pk_hash_policy: read_owner_pk_hash_policy(),
             svn_manifest_enabled: true,
@@ -731,7 +737,7 @@ pub extern "C" fn rom_entry() -> ! {
         crate::network_mbox_test::run();
     } else if cfg!(feature = "test-network-boot") {
         #[cfg(feature = "test-network-boot")]
-        caliptra_mcu_rom_common::rom_start(RomParameters {
+        caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
             dot_flash: Some(dot_flash),
             request_network_boot: true,
             cptra_mbox_axi_users: mbox_axi_users,
@@ -779,7 +785,7 @@ pub extern "C" fn rom_entry() -> ! {
         let manager = ImageProviderManager::new(&mut entries);
 
         let hooks = LoggingRomHooks;
-        caliptra_mcu_rom_common::rom_start(RomParameters {
+        caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
             image_provider_manager: Some(manager),
             dot_flash: Some(dot_flash),
             owner_pk_hash_policy: read_owner_pk_hash_policy(),
@@ -847,7 +853,7 @@ pub extern "C" fn rom_entry() -> ! {
 
         let hooks = LoggingRomHooks;
 
-        caliptra_mcu_rom_common::rom_start(RomParameters {
+        caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
             dot_flash: Some(dot_flash),
             owner_pk_hash_policy: read_owner_pk_hash_policy(),
             cptra_mbox_axi_users: mbox_axi_users,
@@ -906,7 +912,8 @@ pub extern "C" fn rom_entry() -> ! {
                     )
                 };
                 static mut HANDLER_ENTRIES: core::mem::MaybeUninit<
-                    [caliptra_mcu_rom_common::DotLockedRecoveryEntry<'static>; 2],
+                    [caliptra_mcu_rom_common::DotLockedRecoveryEntry<'static, PlatformCaliptraSoC>;
+                        2],
                 > = core::mem::MaybeUninit::uninit();
                 unsafe {
                     init_static(
@@ -947,7 +954,8 @@ pub extern "C" fn rom_entry() -> ! {
                     )
                 };
                 static mut HANDLER_ENTRIES: core::mem::MaybeUninit<
-                    [caliptra_mcu_rom_common::DotLockedRecoveryEntry<'static>; 1],
+                    [caliptra_mcu_rom_common::DotLockedRecoveryEntry<'static, PlatformCaliptraSoC>;
+                        1],
                 > = core::mem::MaybeUninit::uninit();
                 unsafe {
                     init_static(

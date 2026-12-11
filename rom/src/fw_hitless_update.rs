@@ -21,15 +21,18 @@ use crate::firmware_headers::process_firmware_headers;
 #[cfg(target_arch = "riscv32")]
 use crate::MCU_MEMORY_MAP;
 use crate::{BootFlow, RomEnv, RomParameters};
+use caliptra_api::SocManager;
 #[cfg(not(feature = "test-force-hitless-update"))]
 use caliptra_api::{mailbox::MailboxRespHeader, CaliptraApiError};
 #[cfg(not(feature = "test-force-hitless-update"))]
 use caliptra_mcu_error::McuError;
+#[cfg(not(feature = "test-force-hitless-update"))]
+use caliptra_mcu_romtime::SocManagerMailbox;
 
 pub struct FwHitlessUpdate {}
 
 impl BootFlow for FwHitlessUpdate {
-    fn run(env: &mut RomEnv, _params: RomParameters) -> ! {
+    fn run<S: SocManager>(env: &mut RomEnv<S>, _params: RomParameters<'_, S>) -> ! {
         crate::call_hook(_params.hooks, |h| h.pre_fw_hitless_update());
         caliptra_mcu_romtime::println!("[mcu-rom] Starting fw hitless update flow");
 

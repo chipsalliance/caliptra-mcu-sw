@@ -20,6 +20,16 @@ mod platform {
     #[no_mangle]
     #[used]
     pub static MCU_MEMORY_MAP: McuMemoryMap = caliptra_mcu_config_fpga::FPGA_MEMORY_MAP;
+
+    /// Caliptra's SoC interface at the addresses of this platform.
+    pub type PlatformCaliptraSoC = caliptra_mcu_romtime::CaliptraSoC<
+        { caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.soc_offset },
+        { caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.mbox_offset },
+    >;
+
+    /// The ROM environment of this platform.
+    pub type RomEnv = caliptra_mcu_rom_common::RomEnv<PlatformCaliptraSoC>;
+
     #[no_mangle]
     #[used]
     pub static MCU_STRAPS: McuStraps = caliptra_mcu_config_fpga::FPGA_MCU_STRAPS;
@@ -51,6 +61,16 @@ mod platform {
     #[no_mangle]
     #[used]
     pub static MCU_MEMORY_MAP: McuMemoryMap = caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP;
+
+    /// Caliptra's SoC interface at the addresses of this platform.
+    pub type PlatformCaliptraSoC = caliptra_mcu_romtime::CaliptraSoC<
+        { caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP.soc_offset },
+        { caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP.mbox_offset },
+    >;
+
+    /// The ROM environment of this platform.
+    pub type RomEnv = caliptra_mcu_rom_common::RomEnv<PlatformCaliptraSoC>;
+
     #[no_mangle]
     #[used]
     pub static MCU_STRAPS: McuStraps = caliptra_mcu_config_emulator::EMULATOR_MCU_STRAPS;

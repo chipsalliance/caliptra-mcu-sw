@@ -1,8 +1,10 @@
 # Licensed under the Apache-2.0 license
 
 # Immutable caliptra-sw commits. The submodule gitlink defaults to latest.
-# 2.1 preserves main-2.1's Core baseline. Latest pins caliptra-2.2-dev
-# with the dedicated entropy configuration handoff (chipsalliance/caliptra-sw#4448).
+# 2.1 pins a caliptra-sw main commit and latest pins a caliptra-2.2-dev
+# commit. MCU code calls the SocManager mailbox API, so each pin needs
+# chipsalliance/caliptra-sw#4418 (main) or the port
+# chipsalliance/caliptra-sw#4568 (caliptra-2.2-dev).
 [versions]
-"2.1" = "757b7445b18483d624612f03b195cbff2b415963"
-latest = "9c4d5473dc0f6e6136f52dc7b61cf1c9b59bf8c2"
+"2.1" = "ebcdb7fd2f83bf5b3137a794b3bd297a4d7b34fb"
+latest = "85354da4ba99487d054b6473fa2e59715668d4d5"

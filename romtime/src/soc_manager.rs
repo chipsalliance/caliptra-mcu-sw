@@ -10,163 +10,83 @@ use caliptra_api::{
     },
     CaliptraApiError, SocManager,
 };
-use caliptra_mcu_registers_generated::{mbox, soc};
-use caliptra_ureg::RealMmioMut;
+use caliptra_ureg::{MmioMut, RealMmioMut};
 use zerocopy::{transmute, FromBytes, IntoBytes};
 
-pub struct CaliptraSoC {
-    _private: (), // ensure that this struct cannot be instantiated directly except through new
-    soc_ifc_addr: *mut u32,
-    soc_ifc_trng_addr: *mut u32,
-    soc_mbox_addr: *mut u32,
-}
+/// Caliptra's SoC interface at addresses that are fixed at compile time.
+///
+/// The addresses of the SoC interface and mailbox register blocks are part of
+/// the type, so a platform names its instance once with a type alias.
+#[derive(Default)]
+pub struct CaliptraSoC<const IFC_ADDR: u32, const MBOX_ADDR: u32>;
 
-impl SocManager for CaliptraSoC {
-    // we override the methods that use these
-    const SOC_MBOX_ADDR: u32 = 0;
-    const SOC_IFC_ADDR: u32 = 0;
-    const SOC_IFC_TRNG_ADDR: u32 = 0;
+impl<const IFC_ADDR: u32, const MBOX_ADDR: u32> SocManager for CaliptraSoC<IFC_ADDR, MBOX_ADDR> {
+    const SOC_IFC_ADDR: u32 = IFC_ADDR;
+    const SOC_MBOX_ADDR: u32 = MBOX_ADDR;
 
     /// Maximum number of wait cycles.
     const MAX_WAIT_CYCLES: u32 = 400_000;
 
-    /// Type alias for mutable memory-mapped I/O.
+    /// The MCU only talks to a Caliptra in subsystem mode, where the mailbox is
+    /// 16 KiB. Larger requests have to use the external mailbox (AXI staging).
+    const MAILBOX_SIZE_LIMIT: usize = SUBSYSTEM_MAILBOX_SIZE_LIMIT;
+
     type TMmio<'a> = RealMmioMut<'a>;
 
-    /// Returns a mutable reference to the memory-mapped I/O.
     fn mmio_mut(&mut self) -> Self::TMmio<'_> {
-        caliptra_ureg::RealMmioMut::default()
+        RealMmioMut::default()
     }
 
     /// Provides a delay function to be invoked when polling mailbox status.
     fn delay(&mut self) {
         core::hint::spin_loop();
     }
-
-    /// A register block that can be used to manipulate the soc_ifc peripheral
-    /// over the simulated SoC->Caliptra APB bus.
-    fn soc_ifc(&mut self) -> caliptra_registers::soc_ifc::RegisterBlock<Self::TMmio<'_>> {
-        unsafe {
-            caliptra_registers::soc_ifc::RegisterBlock::new_with_mmio(
-                self.soc_ifc_addr,
-                self.mmio_mut(),
-            )
-        }
-    }
-
-    /// A register block that can be used to manipulate the soc_ifc peripheral TRNG registers
-    /// over the simulated SoC->Caliptra APB bus.
-    fn soc_ifc_trng(&mut self) -> caliptra_registers::soc_ifc_trng::RegisterBlock<Self::TMmio<'_>> {
-        unsafe {
-            caliptra_registers::soc_ifc_trng::RegisterBlock::new_with_mmio(
-                self.soc_ifc_trng_addr,
-                self.mmio_mut(),
-            )
-        }
-    }
-
-    /// A register block that can be used to manipulate the mbox peripheral
-    /// over the simulated SoC->Caliptra APB bus.
-    fn soc_mbox(&mut self) -> caliptra_registers::mbox::RegisterBlock<Self::TMmio<'_>> {
-        unsafe {
-            caliptra_registers::mbox::RegisterBlock::new_with_mmio(
-                self.soc_mbox_addr,
-                self.mmio_mut(),
-            )
-        }
-    }
 }
 
-impl CaliptraSoC {
-    pub fn new(
-        soc_ifc_addr: Option<u32>,
-        soc_ifc_trng_addr: Option<u32>,
-        soc_mbox_addr: Option<u32>,
-    ) -> Self {
-        CaliptraSoC {
-            _private: (),
-            soc_ifc_addr: soc_ifc_addr.unwrap_or(soc::SOC_IFC_REG_ADDR) as *mut u32,
-            soc_ifc_trng_addr: soc_ifc_trng_addr.unwrap_or(soc::SOC_IFC_REG_ADDR) as *mut u32,
-            soc_mbox_addr: soc_mbox_addr.unwrap_or(mbox::MBOX_CSR_ADDR) as *mut u32,
+/// Wait for the mailbox response status. Returns `Ok(Some(dlen))` if
+/// data is ready, `Ok(None)` if the command completed with no data,
+/// or an error on failure/timeout.
+fn wait_for_resp_status<S: SocManager + ?Sized>(
+    soc: &mut S,
+) -> core::result::Result<Option<usize>, CaliptraApiError> {
+    let mut timeout_cycles = S::MAX_WAIT_CYCLES; // 100ms @400MHz
+    while soc.soc_mbox().status().read().status().cmd_busy() {
+        soc.delay();
+        timeout_cycles -= 1;
+        if timeout_cycles == 0 {
+            return Err(CaliptraApiError::MailboxTimeout);
         }
     }
-
-    pub fn is_mailbox_busy(&mut self) -> bool {
-        self.soc_mbox().status().read().status().cmd_busy()
+    let status = soc.soc_mbox().status().read().status();
+    if status.cmd_failure() {
+        soc.soc_mbox().execute().write(|w| w.execute(false));
+        let soc_ifc = soc.soc_ifc();
+        return Err(CaliptraApiError::MailboxCmdFailed(
+            if soc_ifc.cptra_fw_error_fatal().read() != 0 {
+                soc_ifc.cptra_fw_error_fatal().read()
+            } else {
+                soc_ifc.cptra_fw_error_non_fatal().read()
+            },
+        ));
     }
-
-    /// Send a command to the mailbox but don't wait for the response
-    pub fn start_mailbox_req(
-        &mut self,
-        cmd: u32,
-        len_bytes: usize,
-        buf: impl Iterator<Item = u32>,
-    ) -> core::result::Result<(), CaliptraApiError> {
-        if len_bytes > SUBSYSTEM_MAILBOX_SIZE_LIMIT {
-            return Err(CaliptraApiError::BufferTooLargeForMailbox);
-        }
-
-        self.lock_mailbox()?;
-
-        self.set_command(cmd, len_bytes)?;
-
-        for word in buf {
-            self.soc_mbox().datain().write(|_| word);
-        }
-
-        // Ask Caliptra to execute this command
-        self.soc_mbox().execute().write(|w| w.execute(true));
-
-        Ok(())
+    if status.cmd_complete() {
+        soc.soc_mbox().execute().write(|w| w.execute(false));
+        return Ok(None);
     }
-
-    /// Send a command to the mailbox from a byte buffer. The bytes are written
-    /// as native-endian dwords; a partial trailing chunk is zero-padded.
-    pub fn start_mailbox_req_bytes(
-        &mut self,
-        cmd: u32,
-        req: &[u8],
-    ) -> core::result::Result<(), CaliptraApiError> {
-        let len = req.len();
-        let dword_count = len.div_ceil(4);
-        self.start_mailbox_req(
-            cmd,
-            len,
-            (0..dword_count).map(|i| {
-                let offset = i * 4;
-                let remaining = len - offset;
-                let mut word_bytes = [0u8; 4];
-                let valid = remaining.min(4);
-                // Safety: offset and valid are bounded by len (the slice length),
-                // so this is always in-bounds.  We use get() + copy_nonoverlapping
-                // instead of direct indexing + copy_from_slice to avoid the
-                // compiler emitting a panic path that pulls in panic_is_possible.
-                if let Some(src) = req.get(offset..offset + valid) {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            src.as_ptr(),
-                            word_bytes.as_mut_ptr(),
-                            src.len(),
-                        );
-                    }
-                }
-                u32::from_ne_bytes(word_bytes)
-            }),
-        )
+    if !status.data_ready() {
+        return Err(CaliptraApiError::UnknownCommandStatus(status as u32));
     }
+    Ok(Some(soc.soc_mbox().dlen().read() as usize))
+}
 
-    pub fn execute_ext_mailbox_req(
+/// Mailbox helpers for the MCU firmware, available on every [`SocManager`].
+pub trait SocManagerMailbox: SocManager {
+    fn execute_ext_mailbox_req(
         &mut self,
         cmd: u32,
         len_bytes: usize,
         staging_axi_addr: u64,
     ) -> core::result::Result<(), CaliptraApiError> {
-        self.lock_mailbox()?;
-        self.set_command(
-            ExternalMailboxCmdReq::ID.into(),
-            core::mem::size_of::<ExternalMailboxCmdReq>(),
-        )?;
-
         let mut req = ExternalMailboxCmdReq {
             command_id: cmd,
             command_size: len_bytes as u32,
@@ -174,118 +94,23 @@ impl CaliptraSoC {
             axi_address_start_high: (staging_axi_addr >> 32) as u32,
             ..Default::default()
         };
-        let chksum = caliptra_api::calc_checksum(ExternalMailboxCmdReq::ID.into(), req.as_bytes());
+        let chksum = calc_checksum(ExternalMailboxCmdReq::ID.into(), req.as_bytes());
         req.hdr.chksum = chksum;
         let words: [u32; core::mem::size_of::<ExternalMailboxCmdReq>() / 4] = transmute!(req);
-        for word in words {
-            self.write_data(word)?;
-        }
-        self.execute_command()
-    }
-
-    pub fn initiate_request(
-        &mut self,
-        cmd: u32,
-        len_bytes: usize,
-    ) -> core::result::Result<(), CaliptraApiError> {
-        if len_bytes > SUBSYSTEM_MAILBOX_SIZE_LIMIT {
-            return Err(CaliptraApiError::BufferTooLargeForMailbox);
-        }
-
-        self.lock_mailbox()?;
-
-        self.set_command(cmd, len_bytes)?;
-
-        Ok(())
-    }
-
-    pub fn lock_mailbox(&mut self) -> core::result::Result<(), CaliptraApiError> {
-        // Read a 0 to get the lock
-        if self.soc_mbox().lock().read().lock() {
-            Err(CaliptraApiError::UnableToLockMailbox)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn set_command(
-        &mut self,
-        cmd: u32,
-        payload_len_bytes: usize,
-    ) -> core::result::Result<(), CaliptraApiError> {
-        // Mailbox lock value should read 1 now
-        // If not, the reads are likely being blocked by the PAUSER check or some other issue
-        if !(self.soc_mbox().lock().read().lock()) {
-            return Err(CaliptraApiError::UnableToLockMailbox);
-        }
-
-        self.soc_mbox().cmd().write(|_| cmd);
-
-        self.soc_mbox().dlen().write(|_| payload_len_bytes as u32);
-        Ok(())
-    }
-
-    pub fn write_data(&mut self, data: u32) -> core::result::Result<(), CaliptraApiError> {
-        if !(self.soc_mbox().lock().read().lock()) {
-            return Err(CaliptraApiError::UnableToLockMailbox);
-        }
-        self.soc_mbox().datain().write(|_| data);
-        Ok(())
-    }
-
-    pub fn execute_command(&mut self) -> core::result::Result<(), CaliptraApiError> {
-        if !(self.soc_mbox().lock().read().lock()) {
-            return Err(CaliptraApiError::UnableToLockMailbox);
-        }
-        self.soc_mbox().execute().write(|w| w.execute(true));
-        Ok(())
-    }
-
-    /// Aborts a mailbox request by clearing the execute bit, releasing the HW lock.
-    pub fn abort_request(&mut self) {
-        self.soc_mbox().execute().write(|w| w.execute(false));
-    }
-
-    /// Wait for the mailbox response status. Returns `Ok(Some(dlen))` if
-    /// data is ready, `Ok(None)` if the command completed with no data,
-    /// or an error on failure/timeout.
-    fn wait_for_resp_status(&mut self) -> core::result::Result<Option<usize>, CaliptraApiError> {
-        let mut timeout_cycles = Self::MAX_WAIT_CYCLES; // 100ms @400MHz
-        while self.soc_mbox().status().read().status().cmd_busy() {
-            self.delay();
-            timeout_cycles -= 1;
-            if timeout_cycles == 0 {
-                return Err(CaliptraApiError::MailboxTimeout);
-            }
-        }
-        let status = self.soc_mbox().status().read().status();
-        if status.cmd_failure() {
-            self.soc_mbox().execute().write(|w| w.execute(false));
-            let soc_ifc = self.soc_ifc();
-            return Err(CaliptraApiError::MailboxCmdFailed(
-                if soc_ifc.cptra_fw_error_fatal().read() != 0 {
-                    soc_ifc.cptra_fw_error_fatal().read()
-                } else {
-                    soc_ifc.cptra_fw_error_non_fatal().read()
-                },
-            ));
-        }
-        if status.cmd_complete() {
-            self.soc_mbox().execute().write(|w| w.execute(false));
-            return Ok(None);
-        }
-        if !status.data_ready() {
-            return Err(CaliptraApiError::UnknownCommandStatus(status as u32));
-        }
-        Ok(Some(self.soc_mbox().dlen().read() as usize))
+        self.start_mailbox_exec_words(
+            ExternalMailboxCmdReq::ID.into(),
+            core::mem::size_of::<ExternalMailboxCmdReq>(),
+            words,
+        )
     }
 
     /// Finished a mailbox request, validating the checksum of the response.
-    pub fn finish_mailbox_resp(
+    fn finish_mailbox_resp(
         &mut self,
         resp_min_size: usize,
         resp_size: usize,
-    ) -> core::result::Result<Option<CaliptraMailboxResponse<'_>>, CaliptraApiError> {
+    ) -> core::result::Result<Option<CaliptraMailboxResponse<Self::TMmio<'_>>>, CaliptraApiError>
+    {
         if resp_size < mem::size_of::<MailboxRespHeader>() {
             return Err(CaliptraApiError::MailboxRespTypeTooSmall);
         }
@@ -293,7 +118,7 @@ impl CaliptraSoC {
             return Err(CaliptraApiError::MailboxRespTypeTooSmall);
         }
 
-        let dlen_bytes = match self.wait_for_resp_status()? {
+        let dlen_bytes = match wait_for_resp_status(self)? {
             Some(dlen) => dlen,
             None => return Ok(None),
         };
@@ -318,7 +143,7 @@ impl CaliptraSoC {
     /// stack — the caller can pass references to wherever the data already
     /// lives (SRAM, flash, etc.).  All slices are `&[u32]` because the MCI
     /// mailbox SRAM may not be byte-addressable.
-    pub fn exec_mailbox_req_u32_parts(
+    fn exec_mailbox_req_u32_parts(
         &mut self,
         cmd: u32,
         hdr: &mut [u32],
@@ -375,7 +200,7 @@ impl CaliptraSoC {
             .iter()
             .copied()
             .chain(data_parts.iter().flat_map(|p| p.iter().copied()));
-        self.start_mailbox_req(cmd, total_bytes, iter)?;
+        self.start_mailbox_exec_words(cmd, total_bytes, iter)?;
         let resp_len_bytes = resp.len() * 4;
         match self.finish_mailbox_resp(resp_len_bytes, resp_len_bytes) {
             Ok(Some(mut resp_iter)) => {
@@ -396,7 +221,7 @@ impl CaliptraSoC {
     /// writing the response to a u32 slice.
     /// This is useful for code size to avoid unaligned and byte-level access,
     /// when possible.
-    pub fn exec_mailbox_req_u32(
+    fn exec_mailbox_req_u32(
         &mut self,
         cmd: u32,
         req: &mut [u32],
@@ -413,7 +238,7 @@ impl CaliptraSoC {
         let header = MailboxReqHeader::mut_from_bytes(header_bytes as &mut [u8]).unwrap();
         header.chksum = calc_checksum(cmd, payload_bytes);
 
-        self.start_mailbox_req(cmd, req.len() * 4, req.iter().copied())?;
+        self.start_mailbox_exec_words(cmd, req.len() * 4, req.iter().copied())?;
         let resp_len_bytes = resp.len() * 4;
         match self.finish_mailbox_resp(resp_len_bytes, resp_len_bytes) {
             Ok(Some(mut resp_iter)) => {
@@ -438,11 +263,11 @@ impl CaliptraSoC {
     /// The response (including `MailboxRespHeader`) is written to `resp`.
     /// The caller should use `zerocopy::FromBytes::read_from_bytes` to parse the
     /// response into a typed struct.
-    pub fn finish_mailbox_resp_bytes(
+    fn finish_mailbox_resp_bytes(
         &mut self,
         resp: &mut [u8],
     ) -> core::result::Result<usize, CaliptraApiError> {
-        let dlen_bytes = match self.wait_for_resp_status()? {
+        let dlen_bytes = match wait_for_resp_status(self)? {
             Some(dlen) => dlen,
             None => return Ok(0),
         };
@@ -511,7 +336,7 @@ impl CaliptraSoC {
     /// the response, reads it into `resp`, and verifies the checksum.
     ///
     /// Returns the number of response bytes written to `resp`.
-    pub fn exec_mailbox_req(
+    fn exec_mailbox_req(
         &mut self,
         cmd: u32,
         req: &mut [u8],
@@ -532,24 +357,26 @@ impl CaliptraSoC {
             }
         }
 
-        self.start_mailbox_req_bytes(cmd, req)?;
+        self.start_mailbox_exec(cmd, req)?;
         self.finish_mailbox_resp_bytes(resp)
     }
 
-    pub fn read_vendor_pk_hash(&mut self) -> [u32; 12] {
+    fn read_vendor_pk_hash(&mut self) -> [u32; 12] {
         self.soc_ifc().fuse_vendor_pk_hash().read()
     }
 }
 
-pub struct CaliptraMailboxResponse<'a> {
-    soc_mbox: caliptra_registers::mbox::RegisterBlock<RealMmioMut<'a>>,
+impl<S: SocManager + ?Sized> SocManagerMailbox for S {}
+
+pub struct CaliptraMailboxResponse<M: MmioMut> {
+    soc_mbox: caliptra_registers::mbox::RegisterBlock<M>,
     idx: usize,
     dlen_bytes: usize,
     checksum: u32,
     expected_checksum: u32,
 }
 
-impl CaliptraMailboxResponse<'_> {
+impl<M: MmioMut> CaliptraMailboxResponse<M> {
     pub fn verify_checksum(&self) -> Result<(), CaliptraApiError> {
         let checksum = 0u32.wrapping_sub(self.checksum);
         if checksum == self.expected_checksum {
@@ -571,7 +398,7 @@ impl CaliptraMailboxResponse<'_> {
     }
 }
 
-impl Iterator for CaliptraMailboxResponse<'_> {
+impl<M: MmioMut> Iterator for CaliptraMailboxResponse<M> {
     type Item = u32;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -604,7 +431,7 @@ impl Iterator for CaliptraMailboxResponse<'_> {
     }
 }
 
-impl Drop for CaliptraMailboxResponse<'_> {
+impl<M: MmioMut> Drop for CaliptraMailboxResponse<M> {
     fn drop(&mut self) {
         // Release the lock
         self.soc_mbox.execute().write(|w| w.execute(false));

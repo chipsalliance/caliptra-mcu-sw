@@ -16,10 +16,11 @@ use crate::{fatal_error, Cmk, RomEnv};
 use caliptra_api::mailbox::{
     CmDeriveStableKeyReq, CmDeriveStableKeyResp, CmStableKeyType, CommandId,
 };
+use caliptra_api::SocManager;
 use caliptra_mcu_error::{McuError, McuResult};
 use caliptra_mcu_registers_generated::{fuses, soc};
 use caliptra_mcu_romtime::otp::{Otp, HEK_OFFSETS, HEK_SEED_SIZE, HEK_ZER_MARKER_OFFSET};
-use caliptra_mcu_romtime::{McuRomBootStatus, StaticRef};
+use caliptra_mcu_romtime::{McuRomBootStatus, SocManagerMailbox, StaticRef};
 use tock_registers::interfaces::Writeable;
 use zerocopy::transmute;
 
@@ -110,8 +111,8 @@ pub(crate) fn set_hek_fuses(registers: StaticRef<soc::regs::Soc>, otp: &Otp) {
     );
 }
 
-fn read_personalization_seed(
-    env: &RomEnv,
+fn read_personalization_seed<S: SocManager>(
+    env: &RomEnv<S>,
 ) -> McuResult<[u8; STABLE_OWNER_KEY_PERSONALIZATION_SEED_SIZE]> {
     let mut seed = [0u8; STABLE_OWNER_KEY_PERSONALIZATION_SEED_SIZE];
     if fuses::STABLE_OWNER_KEY_PERSONALIZATION_SEED.byte_size != seed.len() {
@@ -123,7 +124,7 @@ fn read_personalization_seed(
     Ok(seed)
 }
 
-pub(crate) fn derive_stable_owner_key(env: &mut RomEnv) -> McuResult<Cmk> {
+pub(crate) fn derive_stable_owner_key<S: SocManager>(env: &mut RomEnv<S>) -> McuResult<Cmk> {
     caliptra_mcu_romtime::println!("[mcu-rom] Deriving stable owner key");
     env.mci
         .set_flow_checkpoint(McuRomBootStatus::StableOwnerKeyDerivationStarted.into());

@@ -18,6 +18,7 @@ use crate::{
     configure_mcu_mbox_axi_users, fatal_error, verify_mcu_mbox_axi_users, AxiUsers, BootFlow,
     RomEnv, RomParameters, MCU_MEMORY_MAP,
 };
+use caliptra_api::SocManager;
 use caliptra_api_types::{DeviceLifecycle, SecurityState};
 use caliptra_cfi_lib::{cfi_assert, cfi_assert_bool, cfi_launder};
 use caliptra_mcu_error::McuError;
@@ -27,7 +28,7 @@ use core::ops::Deref;
 pub struct WarmBoot {}
 
 impl BootFlow for WarmBoot {
-    fn run(env: &mut RomEnv, params: RomParameters) -> ! {
+    fn run<S: SocManager>(env: &mut RomEnv<S>, params: RomParameters<'_, S>) -> ! {
         crate::call_hook(params.hooks, |h| h.pre_warm_boot());
         env.mci
             .reset_flow_milestones(McuBootMilestones::ROM_STARTED.into());

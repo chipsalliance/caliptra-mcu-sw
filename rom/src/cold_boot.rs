@@ -30,7 +30,7 @@ use caliptra_api::mailbox::{
 use caliptra_api::mailbox::{
     OcpLockReportHekMetadataReq, OcpLockReportHekMetadataResp, OcpLockReportHekMetadataRespFlags,
 };
-use caliptra_api::{calc_checksum, CaliptraApiError};
+use caliptra_api::{calc_checksum, CaliptraApiError, SocManager};
 use caliptra_api_types::{DeviceLifecycle, SecurityState};
 use caliptra_cfi_lib::{
     cfi_assert, cfi_assert_bool, cfi_assert_eq_12_words, cfi_launder, CfiCounter, CfiError,
@@ -45,8 +45,8 @@ use caliptra_mcu_romtime::handoff::{HandoffData, STABLE_OWNER_KEY_CMK_SIZE};
 #[cfg(feature = "ocp-lock")]
 use caliptra_mcu_romtime::ocp_lock::HekState;
 use caliptra_mcu_romtime::{
-    CaliptraSoC, HexBytes, HexWord, LifecycleControllerState, LifecycleToken, McuBootMilestones,
-    McuRomBootStatus,
+    HexBytes, HexWord, LifecycleControllerState, LifecycleToken, McuBootMilestones,
+    McuRomBootStatus, SocManagerMailbox,
 };
 use core::ops::Deref;
 
@@ -169,8 +169,8 @@ const GCM_TAG_SIZE: usize = 16;
 
 pub struct ColdBoot {}
 
-fn mcu_rom_capabilities(
-    params: &RomParameters,
+fn mcu_rom_capabilities<S: SocManager>(
+    params: &RomParameters<'_, S>,
 ) -> caliptra_mcu_romtime::handoff::McuRomCapabilities {
     use caliptra_mcu_romtime::handoff::McuRomCapabilities;
 
@@ -251,6 +251,7 @@ mod capability_tests {
     };
     use crate::hil::{FlashDrvError, FlashStorage};
     use crate::recovery::{ErrorPolicy, ImageProvider, ImageProviderEntry, ImageProviderManager};
+    use crate::rom_env::TestSoC;
     use caliptra_mcu_error::McuResult;
     use caliptra_mcu_romtime::handoff::{FirmwareBootType, McuRomCapabilities};
 
@@ -276,20 +277,28 @@ mod capability_tests {
 
     struct TestRecoveryHandler;
 
-    impl DotLockedRecoveryHandler for TestRecoveryHandler {
-        fn attempt(&self, _env: &mut RomEnv, _ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
+    impl DotLockedRecoveryHandler<TestSoC> for TestRecoveryHandler {
+        fn attempt(
+            &self,
+            _env: &mut RomEnv<TestSoC>,
+            _ctx: &DotLockedRecoveryContext<'_>,
+        ) -> McuResult<()> {
             Ok(())
         }
     }
 
     struct TestI3cRecoveryHandler;
 
-    impl DotLockedRecoveryHandler for TestI3cRecoveryHandler {
+    impl DotLockedRecoveryHandler<TestSoC> for TestI3cRecoveryHandler {
         fn supports_i3c_dot_recovery(&self) -> bool {
             true
         }
 
-        fn attempt(&self, _env: &mut RomEnv, _ctx: &DotLockedRecoveryContext<'_>) -> McuResult<()> {
+        fn attempt(
+            &self,
+            _env: &mut RomEnv<TestSoC>,
+            _ctx: &DotLockedRecoveryContext<'_>,
+        ) -> McuResult<()> {
             Ok(())
         }
     }
@@ -312,7 +321,7 @@ mod capability_tests {
 
     #[test]
     fn capabilities_follow_compiled_and_platform_enabled_features() {
-        let mut params = RomParameters {
+        let mut params = RomParameters::<TestSoC> {
             fw_manifest_dot_enabled: true,
             svn_manifest_enabled: true,
             ..Default::default()
@@ -349,7 +358,7 @@ mod capability_tests {
             handler: &handler,
             policy: DotLockedRecoveryErrorPolicy::Continue,
         }];
-        let mut params = RomParameters {
+        let mut params = RomParameters::<TestSoC> {
             dot_flash: Some(&flash),
             dot_locked_recovery_handlers: &handlers,
             i3c_services: Some(I3cServicesModes::DOT_RECOVERY),
@@ -398,7 +407,7 @@ mod capability_tests {
                 boot_type: FirmwareBootType::Network,
             },
         ];
-        let params = RomParameters {
+        let params = RomParameters::<TestSoC> {
             image_provider_manager: Some(ImageProviderManager::new(&mut entries)),
             ..Default::default()
         };
@@ -419,7 +428,7 @@ mod capability_tests {
             policy: ErrorPolicy::Continue,
             boot_type: FirmwareBootType::UsbStreaming,
         }];
-        let params = RomParameters {
+        let params = RomParameters::<TestSoC> {
             image_provider_manager: Some(ImageProviderManager::new(&mut entries)),
             ..Default::default()
         };
@@ -436,7 +445,7 @@ mod capability_tests {
     #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
     #[test]
     fn hardware_usb_capability_does_not_require_an_image_provider() {
-        let mut params = RomParameters {
+        let mut params = RomParameters::<TestSoC> {
             recovery_interface: crate::RecoveryInterface::Usb,
             ..Default::default()
         };
@@ -468,7 +477,7 @@ fn is_production_lifecycle(mci: &caliptra_mcu_romtime::Mci) -> bool {
 }
 
 /// Loads the fused owner PK hash, failing if force-fuse recovery has no owner.
-fn load_required_fuse_owner(env: &RomEnv) -> Option<OwnerPkHash> {
+fn load_required_fuse_owner<S: SocManager>(env: &RomEnv<S>) -> Option<OwnerPkHash> {
     let owner = device_ownership_transfer::load_owner_pkhash(&env.otp);
     if owner.as_ref().is_none_or(|h| h.0.iter().all(|&w| w == 0)) {
         fatal_error(McuError::ROM_DOT_FORCE_FUSE_OWNER_NOT_PROVISIONED);
@@ -495,10 +504,10 @@ fn maybe_enter_dot_recovery_reset_failure_flow(
 ///
 /// On success, re-reads the active copy and runs the normal DOT flow so the
 /// current cold boot can continue with the recovered owner.
-fn attempt_dot_backup_recovery(
-    env: &mut RomEnv,
+fn attempt_dot_backup_recovery<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &crate::DotFuses,
-    params: &RomParameters,
+    params: &RomParameters<'_, S>,
     dot_flash: &dyn crate::hil::FlashStorage,
     key_type: CmStableKeyType,
 ) -> Option<caliptra_mcu_error::McuResult<Option<OwnerPkHash>>> {
@@ -532,10 +541,10 @@ fn attempt_dot_backup_recovery(
 /// If it cannot restore a valid active blob, ROM reports the failure to the BMC
 /// through the reset-recovery flow. Platforms using the legacy handler chain
 /// retain their existing behavior when reset recovery is disabled.
-fn recover_locked_dot_or_fail(
-    env: &mut RomEnv,
+fn recover_locked_dot_or_fail<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &crate::DotFuses,
-    params: &RomParameters,
+    params: &RomParameters<'_, S>,
     dot_flash: &dyn crate::hil::FlashStorage,
     i3c_base: I3cRegs,
     original_err: McuError,
@@ -593,7 +602,11 @@ impl ColdBoot {
     /// `sha384` is the SHA-384 digest of the ciphertext, obtained from the
     /// GET_MCU_FW_SIZE response (computed by Caliptra RT during the recovery flow).
     /// After decryption the plaintext replaces the ciphertext in SRAM.
-    fn decrypt_firmware(soc_manager: &mut CaliptraSoC, ciphertext_size: u32, sha384: &[u8; 48]) {
+    fn decrypt_firmware(
+        soc_manager: &mut impl SocManager,
+        ciphertext_size: u32,
+        sha384: &[u8; 48],
+    ) {
         if ciphertext_size == 0 {
             fatal_error(McuError::ROM_COLD_BOOT_ENCRYPTED_FW_DECRYPT_SIZE_ZERO);
         }
@@ -629,7 +642,7 @@ impl ColdBoot {
     }
 
     /// Calculate SHA384 hash of ROM and compare it against the stored value. Optionally stash it.
-    fn rom_digest_integrity(soc_manager: &mut CaliptraSoC, stash: bool) {
+    fn rom_digest_integrity(soc_manager: &mut impl SocManager, stash: bool) {
         const DIGEST_SIZE: usize = 48;
         // Safety: MCU_MEMORY_MAP fields are linker-provided constants.
         let rom_size = unsafe { MCU_MEMORY_MAP.rom_size } as usize;
@@ -664,7 +677,11 @@ impl ColdBoot {
         }
     }
 
-    fn stash_measurement(soc_manager: &mut CaliptraSoC, metadata: [u8; 4], measurement: &[u8; 48]) {
+    fn stash_measurement(
+        soc_manager: &mut impl SocManager,
+        metadata: [u8; 4],
+        measurement: &[u8; 48],
+    ) {
         let mut req = StashMeasurementReq {
             hdr: MailboxReqHeader { chksum: 0 },
             metadata,
@@ -676,7 +693,7 @@ impl ColdBoot {
         let chksum = calc_checksum(cmd, &req.as_bytes()[4..]);
         req.hdr.chksum = chksum;
 
-        if let Err(err) = soc_manager.start_mailbox_req_bytes(cmd, req.as_bytes()) {
+        if let Err(err) = soc_manager.start_mailbox_exec(cmd, req.as_bytes()) {
             caliptra_mcu_romtime::println!(
                 "[mcu-rom] STASH_MEASUREMENT start error: {}",
                 HexWord(Self::err_code(&err))
@@ -711,7 +728,7 @@ impl ColdBoot {
     }
 
     /// Import the test AES key via CM_IMPORT and return the CMK handle.
-    fn cm_import_aes_key(soc_manager: &mut CaliptraSoC) -> Cmk {
+    fn cm_import_aes_key(soc_manager: &mut impl SocManager) -> Cmk {
         let mut input = [0u8; 64]; // MAX_KEY_SIZE = 64
         match input.get_mut(..32) {
             Some(dst) => dst.copy_from_slice(&MCU_TEST_AES_KEY),
@@ -730,10 +747,7 @@ impl ColdBoot {
         let chksum = calc_checksum(cmd, &req.as_bytes()[4..]);
         req.hdr.chksum = chksum;
 
-        if soc_manager
-            .start_mailbox_req_bytes(cmd, req.as_bytes())
-            .is_err()
-        {
+        if soc_manager.start_mailbox_exec(cmd, req.as_bytes()).is_err() {
             fatal_error(McuError::ROM_COLD_BOOT_ENCRYPTED_FW_DECRYPT_KEY_IMPORT_START_FAILED);
         }
 
@@ -758,7 +772,7 @@ impl ColdBoot {
 
     /// Issue CM_AES_GCM_DECRYPT_DMA to decrypt firmware in-place via DMA.
     fn cm_aes_gcm_decrypt_dma(
-        soc_manager: &mut CaliptraSoC,
+        soc_manager: &mut impl SocManager,
         cmk: &Cmk,
         tag: &[u8; GCM_TAG_SIZE],
         encrypted_data_sha384: &[u8; 48],
@@ -784,10 +798,7 @@ impl ColdBoot {
         let chksum = calc_checksum(cmd, &req.as_bytes()[4..]);
         req.hdr.chksum = chksum;
 
-        if soc_manager
-            .start_mailbox_req_bytes(cmd, req.as_bytes())
-            .is_err()
-        {
+        if soc_manager.start_mailbox_exec(cmd, req.as_bytes()).is_err() {
             fatal_error(McuError::ROM_COLD_BOOT_ENCRYPTED_FW_DECRYPT_DMA_START_FAILED);
         }
 
@@ -826,7 +837,7 @@ impl ColdBoot {
     /// forever after the upcoming `trigger_warm_reset()`, because
     /// `mcu_sram_fw_exec_region_lock` (= Caliptra's `FW_EXEC_CTRL[MCU]`)
     /// is what gates reset release.
-    fn activate_firmware_initial(soc_manager: &mut CaliptraSoC, ciphertext_size: u32) {
+    fn activate_firmware_initial(soc_manager: &mut impl SocManager, ciphertext_size: u32) {
         let mut req = ActivateFirmwareReq {
             fw_id_count: 1,
             mcu_fw_image_size: ciphertext_size,
@@ -839,10 +850,7 @@ impl ColdBoot {
         let chksum = calc_checksum(cmd, &req.as_bytes()[4..]);
         req.hdr.chksum = chksum;
 
-        if soc_manager
-            .start_mailbox_req_bytes(cmd, req.as_bytes())
-            .is_err()
-        {
+        if soc_manager.start_mailbox_exec(cmd, req.as_bytes()).is_err() {
             fatal_error(McuError::ROM_COLD_BOOT_ENCRYPTED_FW_ACTIVATE_START_FAILED);
         }
 
@@ -862,13 +870,13 @@ impl ColdBoot {
     /// ciphertext length in bytes (GCM tag excluded — Caliptra RT strips it)
     /// and `sha384` is the SHA-384 digest of the ciphertext only, computed
     /// by Caliptra RT during the recovery flow.
-    fn get_mcu_fw_size(soc_manager: &mut CaliptraSoC) -> (u32, [u8; 48]) {
+    fn get_mcu_fw_size(soc_manager: &mut impl SocManager) -> (u32, [u8; 48]) {
         let mut req = MailboxReqHeader { chksum: 0 };
         let chksum = calc_checksum(CMD_GET_MCU_FW_SIZE, &[]);
         req.chksum = chksum;
 
         if soc_manager
-            .start_mailbox_req_bytes(CMD_GET_MCU_FW_SIZE, req.as_bytes())
+            .start_mailbox_exec(CMD_GET_MCU_FW_SIZE, req.as_bytes())
             .is_err()
         {
             fatal_error(McuError::ROM_COLD_BOOT_GET_FW_SIZE_START_FAILED);
@@ -924,7 +932,7 @@ impl ColdBoot {
     fn handle_fips_zeroization(
         mci: &caliptra_mcu_romtime::Mci,
         lc: &caliptra_mcu_romtime::Lifecycle,
-        soc_manager: &mut CaliptraSoC,
+        soc_manager: &mut impl SocManager,
     ) -> ! {
         caliptra_mcu_romtime::println!("[mcu-rom] Executing FIPS zeroization flow");
 
@@ -949,7 +957,7 @@ impl ColdBoot {
         req.hdr.chksum = chksum;
 
         if let Err(err) =
-            soc_manager.start_mailbox_req_bytes(CommandId::ZEROIZE_UDS_FE.into(), req.as_bytes())
+            soc_manager.start_mailbox_exec(CommandId::ZEROIZE_UDS_FE.into(), req.as_bytes())
         {
             caliptra_mcu_romtime::println!(
                 "[mcu-rom] FIPS zeroization: ZEROIZE_UDS_FE send failed: {}",
@@ -1001,10 +1009,7 @@ impl ColdBoot {
 
     /// Report HEK metadata to Caliptra ROM via the REPORT_HEK_METADATA mailbox command.
     #[cfg(feature = "ocp-lock")]
-    fn report_hek_metadata(
-        hek_state: Option<HekState>,
-        soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
-    ) {
+    fn report_hek_metadata(hek_state: Option<HekState>, soc_manager: &mut impl SocManager) {
         if cfg!(feature = "core_test") {
             return;
         }
@@ -1031,7 +1036,7 @@ impl ColdBoot {
         );
         req.hdr.chksum = chksum;
 
-        if let Err(err) = soc_manager.start_mailbox_req_bytes(cmd, req.as_bytes()) {
+        if let Err(err) = soc_manager.start_mailbox_exec(cmd, req.as_bytes()) {
             caliptra_mcu_romtime::println!(
                 "[mcu-rom] REPORT_HEK_METADATA start error: {}",
                 HexWord(Self::err_code(&err))
@@ -1065,10 +1070,10 @@ impl ColdBoot {
 /// The integrator controls the order and retry policy via
 /// `RomParameters::dot_locked_recovery_handlers`.
 #[inline(never)]
-fn attempt_dot_locked_recovery(
-    env: &mut RomEnv,
+fn attempt_dot_locked_recovery<S: SocManager>(
+    env: &mut RomEnv<S>,
     dot_fuses: &crate::DotFuses,
-    params: &RomParameters,
+    params: &RomParameters<'_, S>,
     dot_flash: &dyn crate::hil::FlashStorage,
     key_type: CmStableKeyType,
 ) -> McuError {
@@ -1104,14 +1109,16 @@ pub struct I3cDotLockedRecoveryHandler {
     pub i3c_target_addr: u8,
 }
 
-impl crate::device_ownership_transfer::DotLockedRecoveryHandler for I3cDotLockedRecoveryHandler {
+impl<S: SocManager> crate::device_ownership_transfer::DotLockedRecoveryHandler<S>
+    for I3cDotLockedRecoveryHandler
+{
     fn supports_i3c_dot_recovery(&self) -> bool {
         self.services.contains(I3cServicesModes::DOT_RECOVERY)
     }
 
     fn attempt(
         &self,
-        env: &mut RomEnv,
+        env: &mut RomEnv<S>,
         ctx: &crate::device_ownership_transfer::DotLockedRecoveryContext<'_>,
     ) -> caliptra_mcu_error::McuResult<()> {
         let dot_ctx = crate::DotContext {
@@ -1140,12 +1147,12 @@ impl crate::device_ownership_transfer::DotLockedRecoveryHandler for I3cDotLocked
 /// be acquired. Releases ownership after the handler returns, including on error.
 /// Sets boot status checkpoints on entry and successful exit.
 #[inline(never)]
-fn enter_i3c_services(
+fn enter_i3c_services<S: SocManager>(
     mci: &caliptra_mcu_romtime::Mci,
     i3c_base: caliptra_mcu_romtime::StaticRef<caliptra_mcu_registers_generated::i3c::regs::I3c>,
     services: I3cServicesModes,
     target_addr: u8,
-    dot_ctx: Option<crate::DotContext<'_>>,
+    dot_ctx: Option<crate::DotContext<'_, S>>,
 ) {
     // Extend the watchdog timeout for I3C services since the loop may run
     // for an extended period waiting for commands from the BMC.
@@ -1267,7 +1274,13 @@ mod i3c_services_tests {
             .write(MboxExecute::Execute::SET);
 
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            enter_i3c_services(&mci, i3c, I3cServicesModes::DOT_RECOVERY, 0x20, None);
+            enter_i3c_services::<crate::rom_env::TestSoC>(
+                &mci,
+                i3c,
+                I3cServicesModes::DOT_RECOVERY,
+                0x20,
+                None,
+            );
         }))
         .expect_err("Mailbox ownership failure must be fatal");
         assert_eq!(
@@ -1298,7 +1311,13 @@ mod i3c_services_tests {
         mci.registers
             .mcu_mbox0_csr_mbox_execute
             .write(MboxExecute::Execute::SET);
-        enter_i3c_services(&mci, i3c, I3cServicesModes::DOT_RECOVERY, 0x20, None);
+        enter_i3c_services::<crate::rom_env::TestSoC>(
+            &mci,
+            i3c,
+            I3cServicesModes::DOT_RECOVERY,
+            0x20,
+            None,
+        );
         assert_eq!(
             mci.flow_checkpoint(),
             u16::from(McuRomBootStatus::I3cServicesReady)
@@ -1316,7 +1335,7 @@ mod i3c_services_tests {
 }
 
 impl BootFlow for ColdBoot {
-    fn run(env: &mut RomEnv, mut params: RomParameters) -> ! {
+    fn run<S: SocManager>(env: &mut RomEnv<S>, mut params: RomParameters<'_, S>) -> ! {
         #[cfg(feature = "ocp-lock")]
         let mut params = params;
 
@@ -1912,8 +1931,6 @@ impl BootFlow for ColdBoot {
 
         #[cfg(all(hw_rev = "latest", not(feature = "core_test")))]
         {
-            use caliptra_api::SocManager;
-
             // ROM measurements use the runtime mailbox, so finish the register-bank
             // handshake before Core waits for it on the way to runtime readiness.
             env.soc_manager
@@ -1940,7 +1957,7 @@ impl BootFlow for ColdBoot {
         });
 
         crate::call_hook(params.hooks, |h| h.pre_load_firmware());
-        if let Err(err) = env.soc_manager.start_mailbox_req_bytes(ri_cmd, &[]) {
+        if let Err(err) = env.soc_manager.start_mailbox_exec(ri_cmd, &[]) {
             match err {
                 CaliptraApiError::MailboxCmdFailed(code) => {
                     caliptra_mcu_romtime::println!(
@@ -1963,7 +1980,6 @@ impl BootFlow for ColdBoot {
             let mut resp_buf = [0u8; core::mem::size_of::<MailboxRespHeader>()];
             #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
             if let Some(recovery) = usb_recovery.as_mut() {
-                use caliptra_api::SocManager;
                 // Host enumeration/transfer is governed by recovery watchdogs,
                 // not the mailbox API's short command-response polling bound.
                 while env
@@ -2219,9 +2235,7 @@ impl BootFlow for ColdBoot {
     }
 }
 
-fn reinitialize_cfi_state(
-    soc_manager: &mut caliptra_mcu_romtime::CaliptraSoC,
-) -> caliptra_mcu_error::McuResult<()> {
+fn reinitialize_cfi_state(soc_manager: &mut impl SocManager) -> caliptra_mcu_error::McuResult<()> {
     let mut gen = || {
         let bytes = device_ownership_transfer::cm_random_generate(soc_manager)
             .map_err(|e| CfiError(u32::from(e)))?;

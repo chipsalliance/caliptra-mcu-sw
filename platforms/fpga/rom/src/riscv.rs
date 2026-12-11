@@ -204,6 +204,12 @@ impl RomHooks for LoggingRomHooks {
 #[used]
 pub static MCU_MEMORY_MAP: McuMemoryMap = caliptra_mcu_config_fpga::FPGA_MEMORY_MAP;
 
+/// Caliptra's SoC interface at the addresses of this platform.
+pub type PlatformCaliptraSoC = caliptra_mcu_romtime::CaliptraSoC<
+    { caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.soc_offset },
+    { caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.mbox_offset },
+>;
+
 #[no_mangle]
 #[used]
 pub static MCU_STRAPS: McuStraps = {
@@ -513,7 +519,7 @@ pub extern "C" fn rom_entry() -> ! {
         ..Default::default()
     };
 
-    caliptra_mcu_rom_common::rom_start(RomParameters {
+    caliptra_mcu_rom_common::rom_start::<PlatformCaliptraSoC>(RomParameters {
         lifecycle_transition,
         burn_lifecycle_tokens,
         // The DOT/recovery FPGA tests inject OTP fuses (DOT state + the
@@ -595,7 +601,7 @@ pub extern "C" fn rom_entry() -> ! {
                 )
             };
             static mut HANDLER_ENTRIES: core::mem::MaybeUninit<
-                [caliptra_mcu_rom_common::DotLockedRecoveryEntry<'static>; 1],
+                [caliptra_mcu_rom_common::DotLockedRecoveryEntry<'static, PlatformCaliptraSoC>; 1],
             > = core::mem::MaybeUninit::uninit();
             unsafe {
                 init_static(

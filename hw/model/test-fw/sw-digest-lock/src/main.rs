@@ -12,8 +12,9 @@
 #![no_std]
 
 use caliptra_mcu_registers_generated::fuses;
-use caliptra_mcu_rom_common::{fatal_error, RomEnv};
+use caliptra_mcu_rom_common::fatal_error;
 use caliptra_mcu_romtime::otp::Otp;
+use caliptra_mcu_test_harness::RomEnv;
 
 const DIGEST_IV: u64 = 0x90C7_F21F_6224_F027;
 const DIGEST_CONST: u128 = 0xF98C_48B1_F937_7284_4A22_D4B7_8FE0_266F;
