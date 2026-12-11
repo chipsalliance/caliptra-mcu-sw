@@ -212,6 +212,7 @@ test-ekp = ["test-mcu-mbox-cmds", "ocp-lock"]
 test-mcu-mbox-soc-requester-loopback = []
 test-mcu-rom-flash-access = []
 test-mctp-capsule-loopback = []
+test-mctp-usb-loopback = []
 test-mctp-capsule-loopback-warm-reset = []
 # --- Test features: user-app ---
 test-do-nothing = []
@@ -264,6 +265,7 @@ test-mctp-spdm-attestation-hitless-tcb = ["spdm", "flash-boot", "firmware-update
 test-mctp-spdm-attestation-hitless-mixed = ["spdm", "flash-boot", "firmware-update"]
 test-mctp-spdm-attestation-pcr-quote = ["spdm", "pcr-quote"]
 test-mctp-spdm-responder-conformance = ["spdm"]
+test-mctp-usb-spdm-responder-conformance = ["spdm"]
 # Test-only certificate provisioning path. Enables flash-backed certificate
 # installation without production authorization/key-binding. Implies
 # `attested-csr`, which sizes scratch and response buffers for large

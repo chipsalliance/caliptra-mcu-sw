@@ -22,6 +22,7 @@ caliptra-mcu-external-otp-emulator.workspace = true
 caliptra-mcu-flash-ctrl-emulator.workspace = true
 caliptra-mcu-flash-driver.workspace = true
 caliptra-mcu-i3c-driver.workspace = true
+caliptra-mcu-usb-driver = { workspace = true, optional = true }
 kernel.workspace = true
 caliptra-mcu-components.workspace = true
 caliptra-mcu-config.workspace = true
@@ -65,6 +66,7 @@ flash-boot = ["userspace-log"]
 firmware-update = ["userspace-log"]
 mcu-mbox-service = []
 mctp-vdm-service = []
+mctp-usb = ["dep:caliptra-mcu-usb-driver"]
 doe = [
 	"spdm",
 	"dep:caliptra-mcu-doe-transport",
@@ -144,6 +146,7 @@ test-mcu-mbox-soc-requester-loopback = []
 test-mcu-mbox-usermode = ["mcu-mbox-service"]
 test-mctp-ctrl-cmds = ["spdm", "streaming-boot", "mctp-vdm-service"]
 test-mctp-capsule-loopback = []
+test-mctp-usb-loopback = ["dep:caliptra-mcu-usb-driver"]
 test-mctp-user-loopback = ["mctp-vdm-service"]
 test-mctp-vdm-cmds = ["mctp-vdm-service", "userspace-log"]
 test-mctp-vdm-production = ["mctp-vdm-service"]
@@ -160,6 +163,7 @@ test-pldm-fw-update-e2e = ["firmware-update"]
 test-pldm-streaming-boot = ["streaming-boot"]
 test-streaming-boot-flash-write-back = ["streaming-boot", "firmware-update"]
 test-mctp-spdm-responder-conformance = ["spdm"]
+test-mctp-usb-spdm-responder-conformance = ["spdm", "mctp-usb"]
 test-mctp-spdm-attestation = ["spdm", "flash-boot"]
 test-mctp-spdm-attestation-tcb = ["spdm", "flash-boot"]
 test-mctp-spdm-attestation-mixed = ["spdm", "flash-boot"]

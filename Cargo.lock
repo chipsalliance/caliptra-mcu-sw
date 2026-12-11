@@ -2345,6 +2345,7 @@ dependencies = [
  "caliptra-mcu-registers-generated",
  "caliptra-mcu-romtime",
  "caliptra-mcu-tock-veer",
+ "caliptra-mcu-usb-driver",
  "capsules-core",
  "capsules-extra",
  "capsules-system",
@@ -2775,7 +2776,14 @@ dependencies = [
 name = "caliptra-mcu-usb-driver"
 version = "0.1.0"
 dependencies = [
+ "caliptra-mcu-hw-revision",
+ "caliptra-mcu-ocp",
+ "caliptra-mcu-registers-generated",
+ "caliptra-mcu-romtime",
+ "caliptra-mcu-usb-common",
  "kernel",
+ "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]

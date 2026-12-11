@@ -14,6 +14,8 @@ pub const DMA_EVENT_IRQ: u8 = 0x17;
 pub const DMA_ERROR_IRQ: u8 = 0x18;
 #[cfg(any(feature = "doe", feature = "test-doe-transport-loopback"))]
 pub const DOE_MBOX_EVENT_IRQ: u8 = 0x19;
+#[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
+pub const USB_IRQ: u8 = 0x1A;
 
 pub struct EmulatorPeripherals<'a> {
     pub uart: SemihostUart<'a>,
@@ -22,6 +24,8 @@ pub struct EmulatorPeripherals<'a> {
     pub dma: caliptra_mcu_dma_driver::axicdma::AxiCDMA<'a, InternalTimers<'a>>,
     #[cfg(any(feature = "doe", feature = "test-doe-transport-loopback"))]
     pub doe_transport: caliptra_mcu_doe_mbox_driver::EmulatedDoeTransport<'a, InternalTimers<'a>>,
+    #[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
+    pub usb: caliptra_mcu_usb_driver::lpcip::LpcipUsbBulkDriver<'a>,
 }
 
 impl<'a> EmulatorPeripherals<'a> {
@@ -43,6 +47,35 @@ impl<'a> EmulatorPeripherals<'a> {
             doe_transport: caliptra_mcu_doe_mbox_driver::EmulatedDoeTransport::new(
                 caliptra_mcu_doe_mbox_driver::DOE_MBOX_BASE,
                 alarm,
+            ),
+            #[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
+            usb: caliptra_mcu_usb_driver::lpcip::LpcipUsbBulkDriver::new(
+                caliptra_mcu_usb_driver::lpcip::UsbParams {
+                    shared_phy_owner: true,
+                    // Match emulator ROM's test-only VID/PID so runtime does not
+                    // re-enumerate with a different identity.
+                    registers: unsafe {
+                        caliptra_mcu_romtime::StaticRef::new(
+                            caliptra_mcu_registers_generated::usb_combo::USB_COMBO_ADDR as *const _,
+                        )
+                    },
+                    packet_memory: unsafe {
+                        caliptra_mcu_romtime::StaticRef::new(
+                            caliptra_mcu_registers_generated::usb_dev0_mem::USB_DEV0_MEM_ADDR
+                                as *const _,
+                        )
+                    },
+                    vendor_id: 0xffff,
+                    product_id: 0xffff,
+                    device_revision: 0x0100,
+                    self_powered: true,
+                    max_power_2ma: 0,
+                    remote_wakeup: false,
+                    force_full_speed: false,
+                    enable_hub: false,
+                    enable_logs: false,
+                    poll_limit: 10_000,
+                },
             ),
         }
     }
@@ -80,6 +113,11 @@ impl<'a> InterruptService for EmulatorPeripherals<'a> {
         #[cfg(any(feature = "doe", feature = "test-doe-transport-loopback"))]
         if interrupt == DOE_MBOX_EVENT_IRQ as u32 {
             self.doe_transport.handle_interrupt();
+            return true;
+        }
+        #[cfg(any(feature = "mctp-usb", feature = "test-mctp-usb-loopback"))]
+        if interrupt == USB_IRQ as u32 {
+            self.usb.handle_interrupt();
             return true;
         }
         false
