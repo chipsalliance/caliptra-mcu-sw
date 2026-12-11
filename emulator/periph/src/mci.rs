@@ -82,6 +82,15 @@ pub struct Mci {
 
     /// Shared flag: Caliptra CPU is held until MCU ROM writes CPTRA_BOOT_GO
     cptra_boot_go: Rc<Cell<bool>>,
+
+    /// Number of word writes to the MCU ROM Patch SRAM since power-up.
+    ///
+    /// Models the RTL patch SRAM write pointer: `HW_FLOW_STATUS.mcu_rom_patch_active` is set while
+    /// the pointer is non-zero, and the pointer clears only on a cold reset (`mci_pwrgood`), so
+    /// `warm_reset` leaves it alone. Read gating below the pointer, in-order write checks and
+    /// lifecycle gating are not modelled.
+    #[cfg(hw_rev = "latest")]
+    rom_patch_sram_write_count: u32,
 }
 
 impl Mci {
@@ -135,6 +144,9 @@ impl Mci {
             soc_regs,
 
             cptra_boot_go,
+
+            #[cfg(hw_rev = "latest")]
+            rom_patch_sram_write_count: 0,
         }
     }
 
@@ -267,6 +279,28 @@ impl MciPeripheral for Mci {
 
     fn generated(&mut self) -> Option<&mut MciGenerated> {
         Some(&mut self.generated)
+    }
+
+    /// Stores the word, then advances the modelled patch SRAM write pointer that drives
+    /// `HW_FLOW_STATUS.mcu_rom_patch_active`.
+    #[cfg(hw_rev = "latest")]
+    fn write_mcu_rom_patch_sram(&mut self, val: RvData, index: usize) {
+        self.generated.write_mcu_rom_patch_sram(val, index);
+        self.rom_patch_sram_write_count = self.rom_patch_sram_write_count.saturating_add(1);
+    }
+
+    /// Reports `mcu_rom_patch_active` as set once the patch SRAM has taken a write.
+    #[cfg(hw_rev = "latest")]
+    fn read_mci_reg_hw_flow_status(
+        &mut self,
+    ) -> ReadWriteRegister<u32, caliptra_mcu_registers_generated::mci::bits::HwFlowStatus::Register>
+    {
+        use caliptra_mcu_registers_generated::mci::bits::HwFlowStatus;
+        let reg = self.generated.read_mci_reg_hw_flow_status();
+        let active = self.rom_patch_sram_write_count != 0;
+        reg.reg
+            .modify(HwFlowStatus::McuRomPatchActive.val(u32::from(active)));
+        reg
     }
 
     fn write_mci_reg_cptra_boot_go(
@@ -1682,6 +1716,48 @@ mod tests {
             1 => actions.drain().next(),
             _ => panic!("More than one action scheduled; unexpected"),
         }
+    }
+
+    #[cfg(hw_rev = "latest")]
+    #[test]
+    fn test_mcu_rom_patch_active_flag() {
+        const HW_FLOW_STATUS_OFFSET: u32 = 0x34;
+        const MCU_ROM_PATCH_SRAM_OFFSET: u32 = 0x20_0000;
+        const MCU_ROM_PATCH_ACTIVE: u32 = 1 << 4;
+        let clock = Clock::new();
+        let ext = caliptra_emu_periph::mci::Mci::new(vec![]);
+        let pic = caliptra_emu_cpu::Pic::new();
+        let mci = Mci::new(
+            &clock,
+            ext,
+            Rc::new(RefCell::new(pic.register_irq(1))),
+            None,
+            None,
+            None,
+            [0, 0],
+            false,
+            Rc::new(Cell::new(true)),
+        );
+        let mut bus = MciBus {
+            periph: Box::new(mci),
+        };
+        let flow = |bus: &mut MciBus| bus.read(RvSize::Word, HW_FLOW_STATUS_OFFSET).unwrap();
+
+        // Clear at power-up.
+        assert_eq!(flow(&mut bus) & MCU_ROM_PATCH_ACTIVE, 0);
+
+        // The first write sets it, and the word reads back.
+        bus.write(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET, 0x1234_5678)
+            .unwrap();
+        assert_eq!(
+            bus.read(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET).unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(flow(&mut bus) & MCU_ROM_PATCH_ACTIVE, MCU_ROM_PATCH_ACTIVE);
+
+        // A warm reset keeps it: only a cold reset clears the write pointer.
+        bus.periph.warm_reset();
+        assert_eq!(flow(&mut bus) & MCU_ROM_PATCH_ACTIVE, MCU_ROM_PATCH_ACTIVE);
     }
 
     #[test]

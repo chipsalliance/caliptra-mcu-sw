@@ -1613,8 +1613,93 @@ fn initialize_cfi_state(params: &mut RomParameters) {
     }
 }
 
-pub fn rom_start(mut params: RomParameters) {
+/// Prints the ROM banner.
+///
+/// Kept as a separate, never-inlined function so that it is a real symbol with
+/// its own entry point: the `rom-patching` integration test redirects it to
+/// [`print_banner__rom_patch`].
+#[inline(never)]
+fn print_banner() {
     caliptra_mcu_romtime::println!("[mcu-rom] Hello from ROM");
+}
+
+/// The replacement for [`print_banner`] used by the ROM patching integration
+/// test: it prints `[mcu-rom] Hello from patched ROM` instead.
+///
+/// Test-only demo of a ROM patch. It follows the rules for patch functions:
+/// - the replacement is named `<original>__rom_patch`, placed in
+///   `.patch_funcs`, so it is linked into the MCI ROM Patch SRAM;
+/// - there are no strings in the ROM: the text is a `[u32; N]` static in
+///   `.patch_funcs` too, and it does not go through `println!`, whose format
+///   string would live in the ROM image;
+/// - the text is read with 32-bit loads only, since the emulator rejects byte
+///   and halfword reads of the patch SRAM (the hardware allows them). It is
+///   copied to a stack buffer, and the printer reads that buffer.
+#[cfg(all(target_arch = "riscv32", feature = "test-rom-patch-demo"))]
+#[link_section = ".patch_funcs"]
+#[inline(never)]
+#[allow(non_snake_case)]
+fn print_banner__rom_patch() {
+    use core::fmt::Write as _;
+
+    const TEXT: &[u8; 32] = b"[mcu-rom] Hello from patched ROM";
+    const TEXT_WORDS: usize = TEXT.len() / 4;
+
+    const fn text_words() -> [u32; TEXT_WORDS] {
+        let mut words = [0u32; TEXT_WORDS];
+        let mut i = 0;
+        while i < TEXT_WORDS {
+            words[i] = u32::from_le_bytes([
+                TEXT[4 * i],
+                TEXT[4 * i + 1],
+                TEXT[4 * i + 2],
+                TEXT[4 * i + 3],
+            ]);
+            i += 1;
+        }
+        words
+    }
+
+    #[link_section = ".patch_funcs.banner"]
+    static BANNER: [u32; TEXT_WORDS] = text_words();
+
+    // The text, then the newline `println!` would add, as words on the stack.
+    // No runtime indexing (only the constant `TEXT_WORDS` index) and no slice
+    // copies, so that the function cannot panic.
+    let mut words = [0u32; TEXT_WORDS + 1];
+    for (i, word) in words.iter_mut().take(TEXT_WORDS).enumerate() {
+        // SAFETY: `i < TEXT_WORDS`, and `BANNER` is an aligned `[u32; TEXT_WORDS]`.
+        *word = unsafe { core::ptr::read_volatile(BANNER.as_ptr().add(i)) };
+    }
+    words[TEXT_WORDS] = u32::from_le_bytes([b'\n', 0, 0, 0]);
+
+    // SAFETY: the ROM is single-threaded; the first `TEXT.len() + 1` bytes of
+    // `words` are initialized ASCII.
+    #[allow(static_mut_refs)]
+    unsafe {
+        if let Some(writer) = caliptra_mcu_romtime::WRITER.as_mut() {
+            let bytes = core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), TEXT.len() + 1);
+            let _ = writer.write_str(core::str::from_utf8_unchecked(bytes));
+        }
+    }
+}
+
+/// Keeps [`print_banner__rom_patch`] in the ELF: LTO drops a function nothing
+/// references, and this `#[used]` static references it.
+#[cfg(all(target_arch = "riscv32", feature = "test-rom-patch-demo"))]
+#[used]
+#[link_section = ".patch_funcs.keep"]
+static PRINT_BANNER_ROM_PATCH_KEEP: fn() = print_banner__rom_patch;
+
+pub fn rom_start(mut params: RomParameters) {
+    print_banner();
+    // Test-only: checks that a ROM exception still reaches `_exception_handler`,
+    // with and without ROM patching.
+    #[cfg(all(target_arch = "riscv32", feature = "test-rom-exception"))]
+    {
+        // SAFETY: `unimp` raises an illegal instruction exception and has no other effect.
+        unsafe { core::arch::asm!("unimp") };
+    }
     #[cfg(feature = "ocp-lock")]
     caliptra_mcu_romtime::println!("[mcu-rom] OCP LOCK feature enabled");
 

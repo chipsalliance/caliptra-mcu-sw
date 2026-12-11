@@ -235,9 +235,9 @@ mod tests {
         kernel.add_driver(&driver);
 
         let dma = DMA::<crate::DefaultSyscalls>::new();
-        // Reserved storage starts at the last 4 KiB of SRAM (0x400F_F000 in 1 MiB layout,
-        // 0xA8C7_F000 in 512 KiB FPGA layout).
-        for storage_addr in [0x400F_F000usize, 0xA8C7_F000usize] {
+        // Reserved storage is the last 4 KiB of the runtime SRAM (0x400F_5000 in the devel
+        // layout, which is 0xF_6000 bytes long, 0xA8C7_F000 in 512 KiB FPGA layout).
+        for storage_addr in [0x400F_5000usize, 0xA8C7_F000usize] {
             let slice = unsafe { core::slice::from_raw_parts(storage_addr as *const u8, 32) };
             assert_eq!(dma.mcu_sram_to_cptra_axi(slice), Err(ErrorCode::Size));
         }

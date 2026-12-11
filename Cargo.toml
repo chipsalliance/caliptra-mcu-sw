@@ -494,8 +494,8 @@ codegen-units = 1
 
 # Default development-time runtime profile.  Same size-optimization settings
 # as `release` (lto, opt-level=z, codegen-units=1) so the binary still
-# actually runs, but builds with the `*-devel.toml` bundler manifest (1 MB
-# SRAM layout vs `release`'s 512 KB) and does NOT enable the `release` cargo
+# actually runs, but builds with the `*-devel.toml` bundler manifest (about 1 MB
+# SRAM layout, 0xF_6000 bytes, vs `release`'s 512 KB) and does NOT enable the `release` cargo
 # feature.  The kernel keeps DebugWriter / Console / LowLevelDebug /
 # ProcessConsole / `debug!()` / romtime `println!()` for live debugging.
 # Default for `xtask runtime-build` and `xtask runtime`.  Artifacts land in

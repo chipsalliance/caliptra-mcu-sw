@@ -200,6 +200,11 @@ pub struct Platform {
     /// Location of the handoff table.  This is used to pass data between ROM and Runtime.
     pub handoff: Option<Memory>,
 
+    /// Location of the `.patch_funcs` window in the MCI ROM Patch SRAM (patch SRAM base + 0x48)
+    /// and its capacity.  ROM replacement functions are linked here.  If absent the platform has
+    /// no patch SRAM and the window is empty.
+    pub rom_patch_funcs: Option<Memory>,
+
     /// Size in bytes of the persistent storage region reserved at the end of SRAM.
     /// Used for attestation records and other data that must survive across firmware updates.
     /// Defaults to 0 (no storage reserved) if not specified.
@@ -241,6 +246,13 @@ impl Platform {
     /// Retrieve the handoff memory layout.  If not specified it is empty.
     pub fn handoff(&self) -> Memory {
         self.handoff
+            .clone()
+            .unwrap_or(Memory { offset: 0, size: 0 })
+    }
+
+    /// Retrieve the ROM patch functions window.  If not specified it is empty.
+    pub fn rom_patch_funcs(&self) -> Memory {
+        self.rom_patch_funcs
             .clone()
             .unwrap_or(Memory { offset: 0, size: 0 })
     }
@@ -697,6 +709,7 @@ mod tests {
                 size: handoff_size,
             }),
             flash: None,
+            rom_patch_funcs: None,
             storage_size: None,
         }
     }

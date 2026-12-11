@@ -11,6 +11,21 @@ use caliptra_image_crypto::RustCrypto as Crypto;
 use caliptra_image_gen::{from_hw_format, ImageGeneratorCrypto};
 use caliptra_mcu_firmware_bundler::args::{BuildArgs, Commands, Common, LdArgs};
 
+/// Extra rustc flags for an emulator ROM built with the `rom-patching` hardware capability.
+///
+/// `-align-all-functions=2` gives every function compiled from source a 4-byte aligned entry, so
+/// the NA4 PMP entry that redirects a patched function covers exactly the function's first
+/// instruction word. The precompiled `compiler_builtins` functions (`memcpy`, `memmove`, `memset`,
+/// `memcmp`) stay 2-byte aligned, so a patch builder must refuse them as targets.
+const ROM_PATCHING_RUSTFLAGS: &str = "-Cllvm-args=-align-all-functions=2";
+
+/// Returns whether the ROM for `platform` is built with ROM patching: only the emulator ROM
+/// implements it, and only on hardware revisions with the `rom-patching` capability.
+fn rom_patching_enabled(platform: Option<&str>) -> Result<bool> {
+    Ok(matches!(platform, None | Some("emulator"))
+        && crate::hardware_revision()?.supports(caliptra_mcu_hw_revision::Capability::RomPatching))
+}
+
 pub fn rom_build(args: &crate::CaliptraBuildArgs) -> Result<PathBuf> {
     rom_build_inner(
         args.platform.map(String::from),
@@ -42,12 +57,17 @@ fn rom_build_inner(
     };
     let rom_size = rom_size_for_platform(platform.as_deref().unwrap_or("emulator"));
     let rom_binary = common.release_dir().map(|t| t.join(format!("{rom}.bin")))?;
+    // The bundler leaves the ROM ELF under the target name, and the next ROM build overwrites it.
+    let bundler_elf = common.release_dir().map(|t| t.join(&target_name))?;
+    let rom_rustflags =
+        rom_patching_enabled(platform.as_deref())?.then(|| ROM_PATCHING_RUSTFLAGS.to_string());
     let build_cmd = Commands::Build {
         common,
         ld: LdArgs::default(),
         build: BuildArgs {
             binary_output: Some(rom_binary.clone()),
             rom_features: features.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            rom_rustflags,
             no_default_features: true,
             ..Default::default()
         },
@@ -56,6 +76,9 @@ fn rom_build_inner(
 
     caliptra_mcu_firmware_bundler::execute(build_cmd)?;
     assert!(rom_binary.exists(), "{rom_binary:?} does not exist");
+    // Keep this build's ELF next to the `.bin`, as `<rom>.elf`, for tools that need its symbols and
+    // sections (e.g. to build a ROM patch for exactly this ROM).
+    std::fs::copy(&bundler_elf, rom_binary.with_extension("elf"))?;
     append_rom_digest(&rom_binary, rom_size)?;
     write_legacy_rom_alias(&rom_binary)?;
     crate::write_hardware_provenance(&rom_binary)?;

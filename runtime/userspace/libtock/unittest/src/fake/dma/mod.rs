@@ -115,7 +115,8 @@ impl SyscallDriver for FakeDMADriver {
                 }
 
                 const SRAM_LOCAL_BASE: u32 = 0x4000_0000;
-                const SRAM_TOTAL_SIZE: u32 = 1024 * 1024;
+                // Devel runtime SRAM: 0xF_6000 bytes, ending where the ROM patch blob starts.
+                const SRAM_TOTAL_SIZE: u32 = 0xF_6000;
                 const STORAGE_SIZE: u32 = 0x1000;
                 const DMA_SRAM_SIZE: u32 = SRAM_TOTAL_SIZE - STORAGE_SIZE;
                 const FPGA_SRAM_TOTAL_SIZE: u32 = 512 * 1024;

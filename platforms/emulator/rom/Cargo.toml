@@ -30,6 +30,7 @@ zeroize.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
+caliptra-mcu-rom-patch = { workspace = true, features = ["rom"] }
 riscv-csr.workspace = true
 rv32i.workspace = true
 
@@ -65,6 +66,8 @@ active-i3c1 = ["caliptra-mcu-config-emulator/active-i3c1"]
 test-i3c-services = ["caliptra-mcu-rom-common/test-i3c-services"]
 test-dot-recovery-reset-flow = ["caliptra-mcu-rom-common/test-dot-recovery-reset-flow"]
 test-rom-hooks = []
+test-rom-patch-demo = ["caliptra-mcu-rom-common/test-rom-patch-demo"]
+test-rom-exception = ["caliptra-mcu-rom-common/test-rom-exception"]
 test-stash-rom-digest = []
 test-usb-ocp-recovery = ["hw-2-1"]
 test-lpcip-usb-enumeration = ["dep:caliptra-mcu-usb-common", "caliptra-mcu-usb-common/test-enumeration"]

@@ -16,8 +16,22 @@ Abstract:
 
 use crate::io::{EMULATOR_EXITER, EMULATOR_WRITER, FATAL_ERROR_HANDLER};
 
-#[cfg(target_arch = "riscv32")]
-core::arch::global_asm!(include_str!("start.s"));
+// `ROM_RESET_MTVEC` is the mtvec value at reset, used by start.s. It is defined
+// in the same `global_asm!` as start.s, so it does not depend on codegen unit
+// ordering. With ROM patching it is the non-patchable fault handler, so a fault
+// before `rom_patch.rs` sets mtvec must not run the patchable
+// `exception_handler`.
+#[cfg(all(target_arch = "riscv32", not(hw_capability = "rom-patching")))]
+core::arch::global_asm!(
+    include_str!("start.s"),
+    ".set ROM_RESET_MTVEC, _exception_handler"
+);
+
+#[cfg(all(target_arch = "riscv32", hw_capability = "rom-patching"))]
+core::arch::global_asm!(
+    include_str!("start.s"),
+    ".set ROM_RESET_MTVEC, _nonpatchable_fault_handler"
+);
 
 use crate::flash::flash_boot_cfg::FlashBootCfg;
 use crate::flash::flash_drv::{

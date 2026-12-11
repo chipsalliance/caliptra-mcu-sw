@@ -28,8 +28,9 @@ pub(crate) fn write_if_changed(path: &Path, contents: impl AsRef<[u8]>) -> std::
 // the real device).  Built by the default `release` cargo profile.
 const EMU_USER_APP_MANIFEST: &str = "firmware-bundler/reference/emulator/user-app.toml";
 const EMU_EXAMPLE_APP_MANIFEST: &str = "firmware-bundler/reference/emulator/example-app.toml";
-// `devel` profile mirrors the dev-time layout with 1 MB SRAM so the debug-only
-// Tock components (Console / DebugWriter / LowLevelDebug / ProcessConsole) fit
+// `devel` profile mirrors the dev-time layout with a larger SRAM (0xF_6000 bytes
+// of the 1 MiB MCU SRAM, which ends before the ROM patch blob stand-in at
+// 0x400F_6000) so the debug-only Tock components (Console / DebugWriter / LowLevelDebug / ProcessConsole) fit
 // alongside the kernel and apps.  Only emulator gets a `*-devel.toml` for now —
 // FPGA SRAM is fixed by the FPGA fabric and always uses the single layout.
 const EMU_USER_APP_MANIFEST_DEVEL: &str = "firmware-bundler/reference/emulator/user-app-devel.toml";
@@ -47,8 +48,8 @@ pub fn manifest_file(platform: Option<&str>, example_app: bool) -> Result<PathBu
 /// Resolve the bundler platform manifest for `platform`, optionally swapping
 /// to the shipping `*.toml` variant when `profile == Some("release")`.  All
 /// other profile names — including `None`, `"devel"`, and any custom name —
-/// fall through to the dev-time `*-devel.toml` manifest with the 1 MB SRAM
-/// layout.  This matches `xtask`'s default-profile semantics: `runtime-build`
+/// fall through to the dev-time `*-devel.toml` manifest with the larger
+/// (0xF_6000 bytes) SRAM layout.  This matches `xtask`'s default-profile semantics: `runtime-build`
 /// uses `devel` unless the caller explicitly opts into `--profile release`.
 pub fn manifest_file_for_profile(
     platform: Option<&str>,
@@ -126,10 +127,12 @@ mod tests {
                 );
                 assert_eq!(
                     manifest["platform"]["runtime_memory"]["sram"]["size"].as_integer(),
+                    // The devel runtime stops before the ROM patch blob stand-in
+                    // at 0x400F_6000.
                     Some(if profile == Some("release") {
                         0x8_0000
                     } else {
-                        0x10_0000
+                        0xF_6000
                     })
                 );
             }

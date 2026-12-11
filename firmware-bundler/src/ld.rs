@@ -452,6 +452,8 @@ RAM_START = $RAM_START;
 RAM_LENGTH = $RAM_LENGTH;
 HANDOFF_ADDR = $HANDOFF_ADDR;
 HANDOFF_SIZE = $HANDOFF_SIZE;
+PATCH_FUNCS_START = $PATCH_FUNCS_START;
+PATCH_FUNCS_LENGTH = $PATCH_FUNCS_LENGTH;
 STACK_SIZE = $STACK_SIZE;
 ESTACK_SIZE = $ESTACK_SIZE;
 INCLUDE $BASE_LD_CONTENTS
@@ -468,6 +470,10 @@ INCLUDE $BASE_LD_CONTENTS
         let handoff = self.manifest.platform.handoff();
         sub_map.insert("HANDOFF_ADDR", format!("{:#x}", handoff.offset));
         sub_map.insert("HANDOFF_SIZE", format!("{:#x}", handoff.size));
+
+        let patch_funcs = self.manifest.platform.rom_patch_funcs();
+        sub_map.insert("PATCH_FUNCS_START", format!("{:#x}", patch_funcs.offset));
+        sub_map.insert("PATCH_FUNCS_LENGTH", format!("{:#x}", patch_funcs.size));
         // If the stack isn't specified we are in a sizing build, and it doesnt matter.  Therefore
         // default to 0.
         sub_map.insert(
@@ -732,6 +738,7 @@ mod tests {
             }),
             flash: None,
             handoff: None,
+            rom_patch_funcs: None,
             storage_size: None,
         }
     }
@@ -1145,5 +1152,40 @@ mod tests {
         );
         let result = generate(&manifest, &test_common(&temp), &test_ld_args());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn rom_linker_defines_patch_funcs_window() {
+        let temp = TempDir::new().unwrap();
+        let mut platform = test_platform(0x1000, 0x1000, 0x1000, 0x1000);
+        platform.rom_patch_funcs = Some(Memory {
+            offset: 0x2120_0048,
+            size: 0x400,
+        });
+        let manifest = test_manifest(
+            platform,
+            Some(test_binary("rom", 0x100, 0x100)),
+            RuntimeVariant::Kernel(test_binary("kernel", 0x100, 0x100)),
+            vec![],
+        );
+        let script = generate_rom(&manifest, &test_common(&temp), &test_ld_args()).unwrap();
+        let content = std::fs::read_to_string(script.linker_script).unwrap();
+        assert!(content.contains("PATCH_FUNCS_START = 0x21200048;"));
+        assert!(content.contains("PATCH_FUNCS_LENGTH = 0x400;"));
+    }
+
+    #[test]
+    fn rom_linker_patch_funcs_window_defaults_to_empty() {
+        let temp = TempDir::new().unwrap();
+        let manifest = test_manifest(
+            test_platform(0x1000, 0x1000, 0x1000, 0x1000),
+            Some(test_binary("rom", 0x100, 0x100)),
+            RuntimeVariant::Kernel(test_binary("kernel", 0x100, 0x100)),
+            vec![],
+        );
+        let script = generate_rom(&manifest, &test_common(&temp), &test_ld_args()).unwrap();
+        let content = std::fs::read_to_string(script.linker_script).unwrap();
+        assert!(content.contains("PATCH_FUNCS_START = 0x0;"));
+        assert!(content.contains("PATCH_FUNCS_LENGTH = 0x0;"));
     }
 }
