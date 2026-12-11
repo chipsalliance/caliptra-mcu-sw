@@ -2865,6 +2865,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "caliptra-mcu1-test-loader"
+version = "0.1.0"
+dependencies = [
+ "caliptra-mcu-config-fpga",
+]
+
+[[package]]
 name = "caliptra-ocp-eat"
 version = "0.1.0"
 dependencies = [
