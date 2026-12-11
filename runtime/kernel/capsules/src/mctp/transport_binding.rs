@@ -30,16 +30,13 @@ pub trait MCTPTransportBinding<'a> {
     /// Set the client that will be called when the packet is received.
     fn set_rx_client(&self, client: &'a dyn TransportRxClient);
 
-    /// Set the buffer that will be used for receiving packets.
-    fn set_rx_buffer(&self, rx_buf: &'static mut [u8]);
-
     fn transmit(
         &self,
         tx_buffer: &'static mut [u8],
         len: usize,
     ) -> Result<(), (ErrorCode, &'static mut [u8])>;
 
-    /// Enable/Disable the I3C target device
+    /// Enable/Disable the transport target device.
     fn enable(&self);
     fn disable(&self);
 
@@ -56,12 +53,9 @@ pub trait TransportTxClient {
 }
 
 pub trait TransportRxClient {
-    /// Called when a complete MCTP packet is received and ready to be processed by the client.
-    fn receive(&self, rx_buffer: &'static mut [u8], len: usize);
-
-    /// Called when the I3C Controller has requested a private Write by addressing the target
-    /// and the driver needs buffer to receive the data.
-    fn write_expected(&self);
+    /// Called synchronously with one complete MCTP packet (transport framing
+    /// and PEC stripped). The slice is valid only for the duration of this call.
+    fn receive(&self, packet: &[u8]);
 }
 
 pub struct MCTPI3CBinding<'a> {
@@ -80,10 +74,12 @@ pub struct MCTPI3CBinding<'a> {
     pending_read_ibi_len_bytes: usize,
     /// Buffer to store the transmitted packet.
     tx_buffer: TakeCell<'static, [u8]>,
+    /// RX buffer handed to the I3C target on its first `write_expected`.
+    rx_buffer: TakeCell<'static, [u8]>,
 }
 
 impl<'a> MCTPI3CBinding<'a> {
-    pub fn new(i3c_target: &'a dyn I3CTarget<'a>) -> MCTPI3CBinding<'a> {
+    pub fn new(i3c_target: &'a dyn I3CTarget<'a>, rx_buf: &'static mut [u8]) -> MCTPI3CBinding<'a> {
         MCTPI3CBinding {
             i3c_target,
             rx_client: OptionalCell::empty(),
@@ -93,6 +89,7 @@ impl<'a> MCTPI3CBinding<'a> {
             max_write_len: Cell::new(0),
             pending_read_ibi_len_bytes: 0,
             tx_buffer: TakeCell::empty(),
+            rx_buffer: TakeCell::new(rx_buf),
         }
     }
 
@@ -145,6 +142,29 @@ impl<'a> MCTPI3CBinding<'a> {
         }
         crc
     }
+    /// Validate length and PEC, returning the MCTP packet slice without PEC.
+    fn checked_packet<'b>(&self, rx_buffer: &'b [u8], len: usize) -> Option<&'b [u8]> {
+        if len > self.max_write_len.get() {
+            return None;
+        }
+        let (&received_pec, packet) = rx_buffer.get(..len)?.split_last()?;
+        // Rx is a write operation from the I3C controller. Set the R/W bit at LSB to 0.
+        let addr = self.device_address.get() << 1;
+        let expected_pec = Self::compute_pec(addr, packet, packet.len());
+        if expected_pec == received_pec {
+            Some(packet)
+        } else {
+            capsule_debug!(
+                "MCTP",
+                "Invalid PEC {:02x} (expected {:02x}) for address {:02x}. Dropping packet. len={}",
+                received_pec,
+                expected_pec,
+                addr >> 1,
+                len,
+            );
+            None
+        }
+    }
 }
 
 impl<'a> MCTPTransportBinding<'a> for MCTPI3CBinding<'a> {
@@ -154,10 +174,6 @@ impl<'a> MCTPTransportBinding<'a> for MCTPI3CBinding<'a> {
 
     fn set_rx_client(&self, rx_client: &'a dyn TransportRxClient) {
         self.rx_client.set(rx_client);
-    }
-
-    fn set_rx_buffer(&self, rx_buf: &'static mut [u8]) {
-        self.i3c_target.set_rx_buffer(rx_buf);
     }
 
     fn transmit(
@@ -238,38 +254,16 @@ impl TxClient for MCTPI3CBinding<'_> {
 
 impl RxClient for MCTPI3CBinding<'_> {
     fn receive_write(&self, rx_buffer: &'static mut [u8], len: usize) {
-        // check if len is > 0 and <= max_write_len
-        // if yes, compute PEC and check if it matches with the last byte of the buffer
-        // if yes, call the client's receive_write function
-        // if no, drop the packet and set_rx_buffer on i3c_target to receive the next packet
-        if len == 0 || len > self.max_write_len.get() || len > rx_buffer.len() {
-            self.i3c_target.set_rx_buffer(rx_buffer);
-            return;
+        if let Some(packet) = self.checked_packet(rx_buffer, len) {
+            self.rx_client.map(|client| client.receive(packet));
         }
-        // Rx is a write operation from the I3C controller. Set the R/W bit at LSB to 0.
-        let addr = self.device_address.get() << 1;
-        let pec = MCTPI3CBinding::compute_pec(addr, rx_buffer, len - 1);
-        if pec == rx_buffer[len - 1] {
-            self.rx_client.map(|client| {
-                client.receive(rx_buffer, len - 1);
-            });
-        } else {
-            capsule_debug!(
-                "MCTP",
-                "Invalid PEC {:02x} (expected {:02x}) for address {:02x}. Dropping packet. len={}",
-                rx_buffer[len - 1],
-                pec,
-                addr >> 1,
-                len,
-            );
-            self.i3c_target.set_rx_buffer(rx_buffer);
-        }
+        self.i3c_target.set_rx_buffer(rx_buffer);
     }
 
     fn write_expected(&self) {
-        self.rx_client.map(|client| {
-            client.write_expected();
-        });
+        if let Some(rx_buf) = self.rx_buffer.take() {
+            self.i3c_target.set_rx_buffer(rx_buf);
+        }
     }
 }
 
@@ -334,10 +328,14 @@ mod tests {
         }
     }
 
+    fn rx_buf() -> &'static mut [u8] {
+        Box::leak(Box::new([0u8; MCTP_I3C_MAXBUF]))
+    }
+
     #[test]
     fn transmit_uses_read_limit_including_pec() {
         let target = TestTarget::new(MCTP_I3C_MIN_PACKET_SIZE);
-        let binding = MCTPI3CBinding::new(&target);
+        let binding = MCTPI3CBinding::new(&target, rx_buf());
         binding.setup_mctp_i3c();
         let buffer = Box::leak(Box::new([0; MCTP_I3C_MIN_PACKET_SIZE + 1]));
         let ptr = buffer.as_ptr();
@@ -357,7 +355,7 @@ mod tests {
     fn receive_returns_buffer_for_invalid_lengths() {
         for len in [0, 3, MCTP_I3C_MAXBUF + 1] {
             let target = TestTarget::new(MCTP_I3C_MIN_PACKET_SIZE);
-            let binding = MCTPI3CBinding::new(&target);
+            let binding = MCTPI3CBinding::new(&target, rx_buf());
             binding.setup_mctp_i3c();
             let buffer = Box::leak(Box::new([0xA5; 2]));
             let ptr = buffer.as_ptr();
@@ -368,6 +366,63 @@ mod tests {
             assert_eq!(buffer.as_ptr(), ptr);
             assert_eq!(buffer, &[0xA5; 2]);
         }
+    }
+
+    #[test]
+    fn receive_arms_rearms_across_valid_and_bad_pec_and_no_client() {
+        use core::cell::RefCell;
+
+        struct RecordingClient(RefCell<Vec<Vec<u8>>>);
+        impl TransportRxClient for RecordingClient {
+            fn receive(&self, packet: &[u8]) {
+                self.0.borrow_mut().push(packet.to_vec());
+            }
+        }
+
+        let target = TestTarget::new(MCTP_I3C_MAXBUF);
+        let buf = rx_buf();
+        let ptr = buf.as_ptr();
+        let binding = MCTPI3CBinding::new(&target, buf);
+        binding.setup_mctp_i3c();
+
+        // First write_expected hands the owned buffer to the target.
+        binding.write_expected();
+        let write_frame = |buf: &mut [u8], payload: &[u8], corrupt_pec: bool| -> usize {
+            buf[..payload.len()].copy_from_slice(payload);
+            let pec = MCTPI3CBinding::compute_pec(0x10 << 1, payload, payload.len());
+            buf[payload.len()] = if corrupt_pec { pec ^ 0xFF } else { pec };
+            payload.len() + 1
+        };
+
+        // Valid packet with no rx_client still rearms the same buffer.
+        let armed = target.rx_buffer.take().unwrap();
+        assert_eq!(armed.as_ptr(), ptr);
+        let len = write_frame(armed, &[1, 2, 3, 4], false);
+        binding.receive_write(armed, len);
+
+        let client = RecordingClient(RefCell::new(Vec::new()));
+        binding.set_rx_client(&client);
+
+        // Valid -> bad PEC -> valid on the same buffer.
+        for (payload, corrupt) in [
+            (&[0x01, 0x0A, 0x08, 0xC0, 0x11][..], false),
+            (&[0x01, 0x0A, 0x08, 0xC0, 0x22][..], true),
+            (&[0x01, 0x0A, 0x08, 0xC0, 0x33][..], false),
+        ] {
+            let armed = target.rx_buffer.take().unwrap();
+            assert_eq!(armed.as_ptr(), ptr);
+            let len = write_frame(armed, payload, corrupt);
+            binding.receive_write(armed, len);
+        }
+
+        assert_eq!(
+            *client.0.borrow(),
+            vec![
+                vec![0x01, 0x0A, 0x08, 0xC0, 0x11],
+                vec![0x01, 0x0A, 0x08, 0xC0, 0x33],
+            ]
+        );
+        assert_eq!(target.rx_buffer.take().unwrap().as_ptr(), ptr);
     }
 
     fn calculate_crc8(data: &[u8]) -> u8 {
@@ -458,7 +513,7 @@ mod tests {
     #[test]
     fn pending_read_ibi_is_mdb_only_by_default() {
         let target = TestTarget::new(MCTP_I3C_MAXBUF);
-        let binding = MCTPI3CBinding::new(&target);
+        let binding = MCTPI3CBinding::new(&target, rx_buf());
         binding.setup_mctp_i3c();
 
         binding.transmit(packet(10), 10).unwrap();
@@ -470,7 +525,7 @@ mod tests {
     #[test]
     fn pending_read_ibi_appends_big_endian_read_length() {
         let target = TestTarget::new(MCTP_I3C_MAXBUF);
-        let binding = MCTPI3CBinding::new(&target).with_pending_read_ibi_len_bytes(2);
+        let binding = MCTPI3CBinding::new(&target, rx_buf()).with_pending_read_ibi_len_bytes(2);
         binding.setup_mctp_i3c();
 
         binding.transmit(packet(255), 255).unwrap();
@@ -485,7 +540,7 @@ mod tests {
     #[test]
     fn one_length_byte_rejects_packet_above_mtu() {
         let target = TestTarget::new(MCTP_I3C_MAXBUF);
-        let binding = MCTPI3CBinding::new(&target).with_pending_read_ibi_len_bytes(1);
+        let binding = MCTPI3CBinding::new(&target, rx_buf()).with_pending_read_ibi_len_bytes(1);
         binding.setup_mctp_i3c();
 
         // one length byte limits the MTU to 254
@@ -500,7 +555,8 @@ mod tests {
     fn mtu_follows_pending_read_ibi_len_bytes() {
         let target = TestTarget::new(MCTP_I3C_MAXBUF);
         for (len_bytes, mtu) in [(0, 255), (1, 254), (2, 255), (4, 255)] {
-            let binding = MCTPI3CBinding::new(&target).with_pending_read_ibi_len_bytes(len_bytes);
+            let binding =
+                MCTPI3CBinding::new(&target, rx_buf()).with_pending_read_ibi_len_bytes(len_bytes);
             binding.setup_mctp_i3c();
             assert_eq!(binding.get_mtu_size(), mtu, "len_bytes = {len_bytes}");
         }
@@ -509,7 +565,7 @@ mod tests {
     #[test]
     fn one_length_byte_sends_full_mtu_packet() {
         let target = TestTarget::new(MCTP_I3C_MAXBUF);
-        let binding = MCTPI3CBinding::new(&target).with_pending_read_ibi_len_bytes(1);
+        let binding = MCTPI3CBinding::new(&target, rx_buf()).with_pending_read_ibi_len_bytes(1);
         binding.setup_mctp_i3c();
 
         binding.transmit(packet(254), 254).unwrap();

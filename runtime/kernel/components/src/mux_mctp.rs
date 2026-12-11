@@ -100,8 +100,10 @@ impl<A: Alarm<'static>> Component for MCTPMuxComponent<A> {
         &'static MuxMCTPDriver<'static, VirtualMuxAlarm<'static, A>, MCTPI3CBinding<'static>>;
 
     fn finalize(self, static_buffer: Self::StaticInput) -> Self::Output {
+        let tx_pkt_buffer = static_buffer.1.write([0; MAX_READ_WRITE_SIZE]);
+        let rx_pkt_buffer = static_buffer.2.write([0; MAX_READ_WRITE_SIZE]);
         let mctp_device = static_buffer.3.write(
-            MCTPI3CBinding::new(self.i3c_target)
+            MCTPI3CBinding::new(self.i3c_target, rx_pkt_buffer)
                 .with_pending_read_ibi_len_bytes(self.pending_read_ibi_len_bytes),
         );
         mctp_device.setup_mctp_i3c();
@@ -109,8 +111,6 @@ impl<A: Alarm<'static>> Component for MCTPMuxComponent<A> {
         self.i3c_target.set_rx_client(mctp_device);
 
         let mtu = mctp_device.get_mtu_size();
-        let tx_pkt_buffer = static_buffer.1.write([0; MAX_READ_WRITE_SIZE]);
-        let rx_pkt_buffer = static_buffer.2.write([0; MAX_READ_WRITE_SIZE]);
         let local_eid = 0; // could be a default value or 0 until dynamically assigned
 
         let mux_mctp_alarm = static_buffer.0.write(VirtualMuxAlarm::new(self.mux_alarm));
@@ -122,7 +122,6 @@ impl<A: Alarm<'static>> Component for MCTPMuxComponent<A> {
             self.uuid,
             mtu,
             tx_pkt_buffer,
-            rx_pkt_buffer,
             mux_mctp_alarm,
         ));
 
