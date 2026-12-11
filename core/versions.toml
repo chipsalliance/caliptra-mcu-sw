@@ -1,16 +1,10 @@
 # Licensed under the Apache-2.0 license
 
 # Immutable caliptra-sw commits. The submodule gitlink defaults to latest.
-# 2.1 preserves main-2.1's Core baseline. Latest pins caliptra-2.2-dev
-# with the dedicated entropy configuration handoff (chipsalliance/caliptra-sw#4448).
-#
-# TEMPORARY: both pins also carry the SocManager mailbox/logging/lock API from
-# the leongross/caliptra-sw fork (see .gitmodules). Each is the upstream pin
-# + the five commits of leongross/socmgr-rework, in these fork branches:
-#   2.1    = 757b744 + chipsalliance/caliptra-sw#4394 + 5 commits,
-#            leongross/socmgr-core-2.1
-#   latest = 9c4d547 + 5 commits, leongross/socmgr-core-latest
-# TODO: restore the upstream pins once the caliptra-sw changes are merged.
+# 2.1 pins a caliptra-sw main commit and latest pins a caliptra-2.2-dev
+# commit. MCU code calls the SocManager mailbox API, so each pin needs
+# chipsalliance/caliptra-sw#4418 (main) or the port
+# chipsalliance/caliptra-sw#4568 (caliptra-2.2-dev).
 [versions]
-"2.1" = "992943b5e2537d7ff037343276dbad70816562a5"
-latest = "d5616df39e7f165decc5ce02127977868559cea9"
+"2.1" = "ebcdb7fd2f83bf5b3137a794b3bd297a4d7b34fb"
+latest = "85354da4ba99487d054b6473fa2e59715668d4d5"
