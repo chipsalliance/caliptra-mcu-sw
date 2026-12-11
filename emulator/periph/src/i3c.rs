@@ -15,8 +15,8 @@ use caliptra_emu_types::RvData;
 use caliptra_mcu_emulator_registers_generated::i3c::{I3cGenerated, I3cPeripheral};
 use caliptra_mcu_registers_generated::i3c::bits::{
     DeviceReset, DeviceStatus0, ExtcapHeader, IndirectFifoCtrl0, IndirectFifoStatus0,
-    InterruptEnable, InterruptStatus, RecIntfCfg, RecoveryCtrl, Status, StbyCrCapabilities,
-    StbyCrDeviceAddr, TtiQueueSize,
+    InterruptEnable, InterruptStatus, QueueStatus, RecIntfCfg, RecoveryCtrl, Status,
+    StbyCrCapabilities, StbyCrDeviceAddr, TtiDataBufferThldCtrl, TtiQueueSize,
 };
 use caliptra_mcu_testing_common::i3c::{
     DynamicI3cAddress, I3cTcriCommand, I3cTcriResponseXfer, IbiDescriptor, ResponseDescriptor,
@@ -61,10 +61,9 @@ pub struct I3c {
     i3c_target: I3cTarget,
     /// RX Command in u32
     tti_rx_desc_queue_raw: VecDeque<u32>,
-    /// RX DATA in u8
-    tti_rx_data_raw: VecDeque<Vec<u8>>,
-    /// RX DATA currently being read from driver
-    tti_rx_current: VecDeque<u8>,
+    /// RX data queue in DWORDs. Like hardware, one queue is shared by all writes
+    /// (not bounded here).
+    tti_rx_data_raw: VecDeque<u32>,
     /// TX Command in u32
     tti_tx_desc_queue_raw: VecDeque<u32>,
     /// TX DATA in u8
@@ -167,7 +166,6 @@ impl I3c {
             timer,
             tti_rx_desc_queue_raw: VecDeque::new(),
             tti_rx_data_raw: VecDeque::new(),
-            tti_rx_current: VecDeque::new(),
             tti_tx_desc_queue_raw: VecDeque::new(),
             tti_tx_data_raw: VecDeque::new(),
             tx_desc_in_flight: false,
@@ -247,9 +245,39 @@ impl I3c {
                 _ => xfer.data,
             };
             // Empty writes have a descriptor but no data words in the FIFO.
+            // Each write starts on a DWORD boundary; its last word is zero-padded.
             if !data.is_empty() {
-                self.tti_rx_data_raw.push_back(data);
+                self.tti_rx_data_raw.extend(data.chunks(4).map(|chunk| {
+                    let mut word = [0; 4];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    u32::from_le_bytes(word)
+                }));
+                self.raise_rx_data_thld();
             }
+        }
+    }
+
+    /// Like hardware, RX_DATA_THLD_STAT is set, if enabled, by a received byte while the
+    /// RX data queue already holds 2^(N+1) complete DWORDs (N = RX_DATA_THLD). The DWORD a
+    /// byte completes is not counted yet, so a write sets it only if it leaves more than
+    /// 2^(N+1) DWORDs queued.
+    fn raise_rx_data_thld(&mut self) {
+        if !self
+            .interrupt_enable
+            .reg
+            .is_set(InterruptEnable::RxDataThldStatEn)
+        {
+            return;
+        }
+        let thld = self
+            .generated
+            .read_i3c_ec_tti_tti_data_buffer_thld_ctrl()
+            .reg
+            .read(TtiDataBufferThldCtrl::RxDataThld);
+        if self.tti_rx_data_raw.len() > 1usize << (thld + 1) {
+            self.interrupt_status
+                .reg
+                .modify(InterruptStatus::RxDataThldStat::SET);
         }
     }
 
@@ -286,6 +314,7 @@ impl I3c {
 
         self.irq.set_level(status.reg.any_matching_bits_set(
             InterruptStatus::RxDescStat::SET
+                + InterruptStatus::RxDataThldStat::SET
                 + InterruptStatus::TxDescStat::SET
                 + InterruptStatus::RxDescTimeout::SET
                 + InterruptStatus::TxDescTimeout::SET
@@ -721,6 +750,18 @@ impl I3cPeripheral for I3c {
         ReadWriteRegister::new(ExtcapHeader::CapId.val(0xc4).value)
     }
 
+    fn read_i3c_ec_tti_queue_status(&mut self) -> ReadWriteRegister<u32, QueueStatus::Register> {
+        // The RX flags follow the queues; TX and IBI keep their reset value (empty).
+        ReadWriteRegister::new(
+            (QueueStatus::RxDescQueueEmpty.val(self.tti_rx_desc_queue_raw.is_empty() as u32)
+                + QueueStatus::RxDataQueueEmpty.val(self.tti_rx_data_raw.is_empty() as u32)
+                + QueueStatus::TxDescQueueEmpty::SET
+                + QueueStatus::TxDataQueueEmpty::SET
+                + QueueStatus::IbiQueueEmpty::SET)
+                .value,
+        )
+    }
+
     fn read_i3c_ec_tti_rx_desc_queue_port(&mut self) -> u32 {
         let desc = self.tti_rx_desc_queue_raw.pop_front().unwrap_or(0);
         self.check_interrupts();
@@ -730,13 +771,20 @@ impl I3cPeripheral for I3c {
     fn read_i3c_ec_tti_rx_data_port(&mut self) -> u32 {
         // Descriptor pops must not flush unread data. Otherwise a driver that
         // fails to drain a rejected packet would appear to recover correctly.
-        if self.tti_rx_current.is_empty() {
-            self.tti_rx_current = self.tti_rx_data_raw.pop_front().unwrap_or_default().into();
+        let Some(data) = self.tti_rx_data_raw.pop_front() else {
+            return 0;
+        };
+        // Like hardware, popping a word from the RX data queue clears RX_DATA_THLD_STAT.
+        if self
+            .interrupt_status
+            .reg
+            .is_set(InterruptStatus::RxDataThldStat)
+        {
+            self.interrupt_status
+                .reg
+                .modify(InterruptStatus::RxDataThldStat::CLEAR);
+            self.check_interrupts();
         }
-        let mut data = self.tti_rx_current.pop_front().unwrap_or(0) as u32;
-        data |= (self.tti_rx_current.pop_front().unwrap_or(0) as u32) << 8;
-        data |= (self.tti_rx_current.pop_front().unwrap_or(0) as u32) << 16;
-        data |= (self.tti_rx_current.pop_front().unwrap_or(0) as u32) << 24;
         data
     }
 

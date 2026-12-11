@@ -247,3 +247,86 @@ fn rx_error_then_oversized_then_valid_write_preserves_fifo_boundaries() {
         .reg
         .is_set(InterruptStatus::RxDescStat));
 }
+
+#[test]
+fn queue_status_tracks_rx_descriptor_and_data_queues() {
+    let mut f = Fixture::new();
+    // Idle reads the RDL reset value: every queue empty.
+    assert_eq!(f.i3c.read_i3c_ec_tti_queue_status().reg.get(), 0x2aa);
+
+    f.command(false, 5, vec![1, 2, 3, 4, 5]);
+    // RX descriptor and RX data queues both non-empty.
+    assert_eq!(f.i3c.read_i3c_ec_tti_queue_status().reg.get(), 0x288);
+
+    // Data may be read ahead of its descriptor; each flag follows its own queue.
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 0x04030201);
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 5);
+    let status = f.i3c.read_i3c_ec_tti_queue_status();
+    assert!(!status.reg.is_set(QueueStatus::RxDescQueueEmpty));
+    assert!(status.reg.is_set(QueueStatus::RxDataQueueEmpty));
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_desc_queue_port(), 5);
+    assert_eq!(f.i3c.read_i3c_ec_tti_queue_status().reg.get(), 0x2aa);
+
+    // An empty write queues a descriptor but no data.
+    f.command(false, 0, vec![]);
+    let status = f.i3c.read_i3c_ec_tti_queue_status();
+    assert!(!status.reg.is_set(QueueStatus::RxDescQueueEmpty));
+    assert!(status.reg.is_set(QueueStatus::RxDataQueueEmpty));
+}
+
+impl Fixture {
+    fn rx_data_thld_stat(&self) -> bool {
+        self.i3c
+            .interrupt_status
+            .reg
+            .is_set(InterruptStatus::RxDataThldStat)
+    }
+}
+
+#[test]
+fn rx_data_threshold_is_set_by_pushes_and_cleared_by_pops() {
+    let mut f = Fixture::new();
+
+    // Disabled: never set, even above the reset threshold of 4 DWORDs.
+    f.command(false, 20, vec![0x11; 20]);
+    assert!(!f.rx_data_thld_stat());
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_desc_queue_port(), 20);
+    for _ in 0..5 {
+        assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 0x11111111);
+    }
+
+    // N = 2: a byte sets it once 2^(N+1) = 8 complete DWORDs are already queued.
+    f.i3c
+        .write_i3c_ec_tti_tti_data_buffer_thld_ctrl(ReadWriteRegister::new(
+            TtiDataBufferThldCtrl::RxDataThld.val(2).value,
+        ));
+    f.i3c
+        .write_i3c_ec_tti_interrupt_enable(ReadWriteRegister::new(
+            InterruptEnable::RxDataThldStatEn::SET.value,
+        ));
+    f.command(false, 16, vec![0x22; 16]);
+    f.command(false, 16, vec![0x33; 16]);
+    // Exactly 8 DWORDs: no byte arrived while 8 were already queued.
+    assert!(!f.rx_data_thld_stat());
+    f.command(false, 4, vec![0x44; 4]);
+    assert!(f.rx_data_thld_stat());
+
+    // Software write-1-to-clear; the next push sets it again.
+    f.i3c
+        .write_i3c_ec_tti_interrupt_status(ReadWriteRegister::new(
+            InterruptStatus::RxDataThldStat::SET.value,
+        ));
+    assert!(!f.rx_data_thld_stat());
+    f.command(false, 4, vec![0x55; 4]);
+    assert!(f.rx_data_thld_stat());
+
+    // A pop clears it. Although 9 DWORDs stay queued, it is not set again until data
+    // is pushed: neither a poll nor an empty write sets it.
+    assert_eq!(f.i3c.read_i3c_ec_tti_rx_data_port(), 0x22222222);
+    assert!(!f.rx_data_thld_stat());
+    f.i3c.poll();
+    f.command(false, 0, vec![]);
+    assert!(!f.rx_data_thld_stat());
+    f.command(false, 1, vec![0x66]);
+    assert!(f.rx_data_thld_stat());
+}
