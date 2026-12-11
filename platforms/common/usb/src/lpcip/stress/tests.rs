@@ -109,6 +109,35 @@ fn interrupt_reset_waits_for_nak_and_data0_then_primes_each_direction_once() {
 }
 
 #[test]
+fn frame_diagnostic_reads_live_info_without_changing_endpoint_state() {
+    let mut driver = driver();
+    driver.alternate = 1;
+    driver.counters = [7, 9, 2, 3];
+    for frame in [0, 1, 0x7e0, 0x7ff] {
+        unsafe {
+            let info = core::ptr::addr_of!(driver.driver.params.registers.dev0_csr_info);
+            core::ptr::write_volatile(info as *mut u32, 0xabc0_0000 | frame);
+        }
+        driver
+            .request(&setup([0xc0, 0x6a, 0, 0, 0, 0, 8, 0]))
+            .unwrap();
+        assert_eq!(&driver.data[..4], &1u32.to_le_bytes());
+        assert_eq!(&driver.data[4..8], &frame.to_le_bytes());
+        assert_eq!(driver.counters, [7, 9, 2, 3]);
+        assert_eq!(driver.alternate, 1);
+    }
+    for raw in [
+        [0xc0, 0x6a, 1, 0, 0, 0, 8, 0],
+        [0xc0, 0x6a, 0, 0, 0, 0, 7, 0],
+    ] {
+        assert!(matches!(
+            driver.request(&setup(raw)),
+            Err(UsbError::UnsupportedRequest)
+        ));
+    }
+}
+
+#[test]
 fn interrupt_self_test_preserves_enable_mask_and_does_not_fake_mmio_semantics() {
     let mut driver = driver();
     driver

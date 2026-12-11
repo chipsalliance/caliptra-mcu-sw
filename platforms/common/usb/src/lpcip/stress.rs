@@ -915,7 +915,7 @@ impl UsbStressDriver {
                     (packet >> 8) as u8,
                     0,
                     4,
-                    0x7f,
+                    0xff,
                     0,
                     0,
                     0,
@@ -1011,6 +1011,19 @@ impl UsbStressDriver {
                 }
                 self.data[28..32].copy_from_slice(&self.nak_reset_events.to_le_bytes());
                 return Ok(Response::Read(32));
+            }
+            (0xc0, 0x6a) if configured && value == 0 && index == 0 && length == 8 => {
+                // Capability bit 7: LE u32 version=1 and live 11-bit INFO frame.
+                // Observation only; no SOF injection or frame-rate qualification.
+                let frame = self
+                    .driver
+                    .params
+                    .registers
+                    .dev0_csr_info
+                    .read(usb_combo::bits::InfoT::FrameNr);
+                self.data[..4].copy_from_slice(&1u32.to_le_bytes());
+                self.data[4..8].copy_from_slice(&frame.to_le_bytes());
+                return Ok(Response::Read(8));
             }
             (0x40, 0x64) if configured && value <= 1 && index == 0 && length == 0 => {
                 return Ok(Response::Status(ControlAction::Trace(value == 0)));

@@ -528,6 +528,44 @@ fn test_fpga_usb_stress_dev0_short_loopback() -> Result<()> {
 }
 
 #[test]
+fn test_fpga_usb_stress_dev0_frame_numbers() -> Result<()> {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut fixture = Fixture::new()?;
+    let caps = fixture.read(0xc0, 0x5d, 0, 0, 16)?;
+    ensure!(
+        caps.len() == 16 && caps[12] & 0x80 != 0,
+        "missing frame diagnostics"
+    );
+    let (mut ones, mut common) = (0u32, 0x7ffu32);
+    let (mut samples, mut wraps) = (0, 0);
+    let mut previous = None;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        let result = fixture.read(0xc0, 0x6a, 0, 0, 8)?;
+        ensure!(
+            result.len() == 8 && result[..4] == 1u32.to_le_bytes(),
+            "invalid frame result"
+        );
+        let frame = u32::from_le_bytes(result[4..].try_into()?);
+        ensure!(frame <= 0x7ff, "invalid frame {frame}");
+        ones |= frame;
+        common &= frame;
+        if previous.is_some_and(|last| frame < last) {
+            wraps += 1;
+        }
+        previous = Some(frame);
+        samples += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    ensure!(
+        ones & 0x7e0 == 0x7e0 && !common & 0x7e0 == 0x7e0 && wraps > 0,
+        "insufficient SOF coverage: ones={ones:x}, common={common:x}, wraps={wraps}"
+    );
+    println!("{samples} live frame samples, {wraps} wraps; no arbitrary SOF/rate-compliance claim");
+    Ok(())
+}
+
+#[test]
 fn test_fpga_usb_stress_dev0_interrupt_registers() -> Result<()> {
     let _lock = TEST_LOCK.lock().unwrap();
     let mut fixture = Fixture::new()?;
