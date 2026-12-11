@@ -11,8 +11,8 @@ use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     TDISP_CAPS_RSP_LEN, TDISP_ERROR_UNSPECIFIED, TDISP_HEADER_LEN,
 };
 
-pub(crate) async fn handle<D, Alloc>(
-    tdisp: &TdispResponder<D>,
+pub(crate) async fn handle<D, S, Alloc>(
+    tdisp: &TdispResponder<D, S>,
     _req_hdr: TdispMessageHeader,
     req_payload: &[u8],
     scratch: &Alloc,

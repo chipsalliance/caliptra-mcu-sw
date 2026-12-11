@@ -26,19 +26,20 @@ pub use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     TDISP_ERROR_VERSION_MISMATCH, TDISP_VERSION_1_0,
 };
 pub use driver::{TdispDriver, TdispDriverError, TdispDriverResult};
-pub use state::MAX_TDISP_INTERFACES;
+pub use state::{TdispSlot, MAX_TDISP_INTERFACES};
 
 use state::TdispState;
 
-/// TDISP responder with fixed-size state storage.
-pub struct TdispResponder<D> {
+/// TDISP responder with configurable interface-table storage.
+pub struct TdispResponder<D, S = [TdispSlot; MAX_TDISP_INTERFACES]> {
     pub(crate) supported_versions: &'static [TdispVersion],
     pub(crate) driver: D,
-    pub(crate) state: TdispState,
+    pub(crate) state: TdispState<S>,
 }
 
 impl<D> TdispResponder<D> {
-    /// Creates a TDISP responder.
+    /// Creates a TDISP responder using the default inline table capacity
+    /// ([`MAX_TDISP_INTERFACES`]).
     pub fn new(supported_versions: &'static [TdispVersion], driver: D) -> Option<Self> {
         if supported_versions.is_empty() {
             return None;
@@ -49,16 +50,65 @@ impl<D> TdispResponder<D> {
             state: TdispState::new(),
         })
     }
+}
 
+impl<D, S> TdispResponder<D, S> {
     /// Returns the inner driver.
     pub fn driver(&self) -> &D {
         &self.driver
     }
 }
 
-impl<D> TdispResponder<D>
+impl<D, S> TdispResponder<D, S>
+where
+    S: AsRef<[TdispSlot]>,
+{
+    /// Creates a TDISP responder backed by caller-supplied interface storage.
+    ///
+    /// Accepts an owned slot array or an exclusively borrowed `&mut [TdispSlot]`.
+    /// On successful construction, all slots are reset to empty, discarding any
+    /// previously tracked interfaces and pending nonces.
+    ///
+    /// Shared slices cannot be used as backing storage:
+    ///
+    /// ```compile_fail
+    /// use caliptra_mcu_spdm_vdm_handler::pci_sig::tdisp::{
+    ///     TdispResponder, TdispSlot, TdispVersion,
+    /// };
+    ///
+    /// let slots = TdispSlot::array::<2>();
+    /// let _ = TdispResponder::with_storage(&[TdispVersion::V10], (), &slots[..]);
+    /// ```
+    ///
+    /// Returns `None` if `supported_versions` or `slots` is empty.
+    pub fn with_storage(
+        supported_versions: &'static [TdispVersion],
+        driver: D,
+        slots: S,
+    ) -> Option<Self>
+    where
+        S: AsMut<[TdispSlot]>,
+    {
+        if supported_versions.is_empty() {
+            return None;
+        }
+        Some(Self {
+            supported_versions,
+            driver,
+            state: TdispState::with_storage(slots)?,
+        })
+    }
+
+    /// Returns the maximum number of interfaces this responder can track simultaneously.
+    pub fn capacity(&self) -> usize {
+        self.state.capacity()
+    }
+}
+
+impl<D, S> TdispResponder<D, S>
 where
     D: TdispDriver,
+    S: AsRef<[TdispSlot]>,
 {
     /// Handles a TDISP payload excluding the PCI-SIG protocol id byte.
     pub async fn handle_tdisp_payload<Alloc>(

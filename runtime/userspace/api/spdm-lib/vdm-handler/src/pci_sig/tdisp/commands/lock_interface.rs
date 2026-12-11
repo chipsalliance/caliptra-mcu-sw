@@ -5,15 +5,15 @@
 use crate::pci_sig::VDM_BUFFER_TOO_SMALL;
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
-use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder};
+use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder, TdispSlot};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     tdisp_error_code, TdispLockInterfaceParam, TdispMessageHeader, START_INTERFACE_NONCE_SIZE,
     TDISP_ERROR_INSUFFICIENT_ENTROPY, TDISP_ERROR_INVALID_INTERFACE, TDISP_ERROR_UNSPECIFIED,
     TDISP_HEADER_LEN,
 };
 
-pub(crate) async fn handle<D, Alloc>(
-    tdisp: &TdispResponder<D>,
+pub(crate) async fn handle<D, S, Alloc>(
+    tdisp: &TdispResponder<D, S>,
     req_hdr: TdispMessageHeader,
     req_payload: &[u8],
     scratch: &Alloc,
@@ -21,6 +21,7 @@ pub(crate) async fn handle<D, Alloc>(
 ) -> McuResult<TdispHandlerResult>
 where
     D: TdispDriver,
+    S: AsRef<[TdispSlot]>,
     Alloc: SpdmPalAlloc,
 {
     if tdisp.state.interface_state(req_hdr.interface_id).is_none() {

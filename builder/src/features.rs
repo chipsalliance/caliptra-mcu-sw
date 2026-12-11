@@ -48,6 +48,7 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-mbox-sram",
     "test-external-otp",
     "test-handoff",
+    "test-pmp-rom-patching",
     "test-dpe-handle-store",
     "test-sw-pcr-store",
     "test-warm-reset",

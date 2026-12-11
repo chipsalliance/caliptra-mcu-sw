@@ -18,6 +18,7 @@ pub enum Capability {
     NamedSocIfcConfig,
     DedicatedItrngConfig,
     VendorPkHashLockMasks,
+    RomPatching,
     RomI3cDotRecovery,
 }
 
@@ -33,6 +34,7 @@ impl Capability {
         Self::NamedSocIfcConfig,
         Self::DedicatedItrngConfig,
         Self::VendorPkHashLockMasks,
+        Self::RomPatching,
         Self::RomI3cDotRecovery,
     ];
 
@@ -48,6 +50,7 @@ impl Capability {
             Self::NamedSocIfcConfig => "named-soc-ifc-config",
             Self::DedicatedItrngConfig => "dedicated-itrng-config",
             Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
+            Self::RomPatching => "rom-patching",
             Self::RomI3cDotRecovery => "rom-i3c-dot-recovery",
         }
     }
@@ -76,6 +79,7 @@ impl HardwareRevision {
                 Capability::NamedSocIfcConfig,
                 Capability::DedicatedItrngConfig,
                 Capability::VendorPkHashLockMasks,
+                Capability::RomPatching,
             ],
         }
     }
@@ -223,6 +227,7 @@ mod tests {
                 NamedSocIfcConfig,
                 DedicatedItrngConfig,
                 VendorPkHashLockMasks,
+                RomPatching,
             ]
         );
         for revision in [HardwareRevision::V2_1, HardwareRevision::Latest] {
@@ -244,6 +249,10 @@ mod tests {
             );
             assert_eq!(
                 revision.supports(VendorPkHashLockMasks),
+                revision == HardwareRevision::Latest
+            );
+            assert_eq!(
+                revision.supports(RomPatching),
                 revision == HardwareRevision::Latest
             );
         }

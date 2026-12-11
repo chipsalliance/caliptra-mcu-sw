@@ -246,6 +246,7 @@ test-mcu-mbox-cmds = [
 test-mcu-mbox-fips-self-test = ["mcu-mbox-test-handlers"]
 test-ocp-lock = ["ocp-lock"]
 test-handoff = ["mcu-caliptra-api/ocp-lock"]
+test-pmp-rom-patching = []
 test-pldm-discovery = []
 test-pldm-fw-update = []
 test-pldm-fw-update-e2e = []
