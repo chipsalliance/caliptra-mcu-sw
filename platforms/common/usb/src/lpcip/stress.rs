@@ -1,17 +1,139 @@
 // Licensed under the Apache-2.0 license
 
+//! CST1 test-stress personality: alternate 0 is inactive; 1 retains EP1 bulk.
+//! Version 5 advertises up to 84 static profiles: adjacent odd-OUT/even-IN
+//! pairs, then same-number EP2, EP1, EP3..EP14, each in BB/BI/IB/II order.
+//! Only one OUT/IN pair is active; SET_INTERFACE commits after the EP0 status
+//! ACK. Limits derive from CONFIG, not a fixed controller endpoint count.
+//!
+//! Interrupt SRAM entries require T=RF=1, TR=0. TR loads bit 27 as the toggle;
+//! DATA0 reset uses an inactive generic T=TV=0/TR=1 entry and interrupt-on-NAK.
+//! Each direction waits for its event and EPTOGGLE=0 before normal rearming.
+//! Vendor IN 0x63 reports mapping version, OUT/IN limits, selected endpoint
+//! numbers/types and alternate. Capability bit 4 advertises this layout.
+//! Optional tracing uses OUT 0x64 (0=start/clear, 1=stop), IN 0x65
+//! (wValue=record index) and IN 0x66 (metadata); records freeze at capacity.
+//!
+//! Capability bit 5 adds a separate trailing EP1 ISO loopback alternate
+//! (86 at full limits), leaving the 84 sweep profiles unchanged. ISO uses
+//! T=1/RF=TR=0 with no toggle-reset handshake or halt. IN 0x68 returns version,
+//! ISO alternate, u16 packet/received sizes, ready/active bytes and u32 OUT/IN
+//! counts (16 bytes, little-endian). Schedule OUT, poll ready, then IN; this
+//! is a one-packet echo, not streaming/high-bandwidth qualification.
+
 use super::*;
 use tock_registers::interfaces::ReadWriteable;
 use usb_combo::bits::CaliptraCtrl;
 
+#[cfg(test)]
 const BULK_OUT: usize = 4;
+#[cfg(test)]
 const BULK_IN: usize = 6;
 const BULK_OUT_BUFFER: usize = 0x200;
 const BULK_IN_BUFFER: usize = 0x400;
 const BULK_MAX: usize = 512;
 const CONTROL_MAX: usize = 1024;
+const RESPONSE_MAX: usize = 2048;
+const TRACE_CAPACITY: usize = 32;
+const TRACE_WORDS: usize = 16;
 const TOGGLE: u32 = 1 << 27;
 const TOGGLE_RESET: u32 = 1 << 28;
+const ENDPOINT_TYPE: u32 = 1 << 26;
+// RF/TV shares bit 27 with the bulk endpoint's data-toggle field.
+const INTERRUPT_TYPE: u32 = ENDPOINT_TYPE | (1 << 27);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
+enum TransferType {
+    Isochronous = 1,
+    Bulk = 2,
+    Interrupt = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EndpointProfile {
+    out: u8,
+    input: u8,
+    out_type: TransferType,
+    in_type: TransferType,
+}
+
+impl EndpointProfile {
+    fn pair_count(physical: u32) -> u32 {
+        let out_max = physical.div_ceil(2);
+        let in_max = physical / 2;
+        out_max.div_ceil(2).min(in_max / 2)
+    }
+
+    const DEFAULT: Self = Self {
+        out: 1,
+        input: 1,
+        out_type: TransferType::Bulk,
+        in_type: TransferType::Bulk,
+    };
+
+    const ISO_LOOPBACK: Self = Self {
+        out: 1,
+        input: 1,
+        out_type: TransferType::Isochronous,
+        in_type: TransferType::Isochronous,
+    };
+
+    fn iso_alternate(physical: u32) -> u8 {
+        (2 + 4 * (Self::pair_count(physical) + physical / 2)) as u8
+    }
+
+    fn for_alternate(alternate: u8, physical: u32) -> Option<Self> {
+        if alternate <= 1 {
+            return Some(Self::DEFAULT);
+        }
+        if physical >= 2 && alternate == Self::iso_alternate(physical) {
+            return Some(Self::ISO_LOOPBACK);
+        }
+        let in_max = physical / 2;
+        let index = u32::from(alternate - 2);
+        let different_count = Self::pair_count(physical) * 4;
+        if index >= different_count {
+            let same_index = index - different_count;
+            if same_index >= in_max * 4 {
+                return None;
+            }
+            let mut endpoint = same_index / 4 + 1;
+            // Preserve the version 4 EP2 bulk baseline's alternate number.
+            if in_max >= 2 && endpoint <= 2 {
+                endpoint = 3 - endpoint;
+            }
+            return Some(Self {
+                out: endpoint as u8,
+                input: endpoint as u8,
+                out_type: if same_index & 2 != 0 {
+                    TransferType::Interrupt
+                } else {
+                    TransferType::Bulk
+                },
+                in_type: if same_index & 1 != 0 {
+                    TransferType::Interrupt
+                } else {
+                    TransferType::Bulk
+                },
+            });
+        }
+        Some(Self {
+            out: (index / 4 * 2 + 1) as u8,
+            input: (index / 4 * 2 + 2) as u8,
+            out_type: if index & 2 != 0 {
+                TransferType::Interrupt
+            } else {
+                TransferType::Bulk
+            },
+            in_type: if index & 1 != 0 {
+                TransferType::Interrupt
+            } else {
+                TransferType::Bulk
+            },
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 enum ControlAction {
@@ -21,6 +143,7 @@ enum ControlAction {
     Halt { input: bool, halted: bool },
     Store(usize),
     SourceLength(usize),
+    Trace(bool),
 }
 
 enum Response {
@@ -46,43 +169,88 @@ enum ControlStage {
     StatusIn(ControlAction),
 }
 
-/// Source/sink and loopback personality on EP1, independent of OCP recovery.
+/// Caller-owned software buffers. Initialize statically to avoid startup stack temporaries.
+pub struct UsbStressBuffers {
+    data: [u8; RESPONSE_MAX],
+    stored: [u8; CONTROL_MAX],
+    sink_data: [u8; BULK_MAX],
+    trace: [[u32; TRACE_WORDS]; TRACE_CAPACITY],
+}
+
+impl UsbStressBuffers {
+    pub const fn new() -> Self {
+        Self {
+            data: [0; RESPONSE_MAX],
+            stored: [0; CONTROL_MAX],
+            sink_data: [0; BULK_MAX],
+            trace: [[0; TRACE_WORDS]; TRACE_CAPACITY],
+        }
+    }
+}
+
+impl Default for UsbStressBuffers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Source/sink and loopback personality, independent of OCP recovery.
 pub struct UsbStressDriver {
     driver: LpcipUsbDriver,
     control: ControlStage,
-    data: [u8; CONTROL_MAX],
-    stored: [u8; CONTROL_MAX],
+    data: &'static mut [u8; RESPONSE_MAX],
+    stored: &'static mut [u8; CONTROL_MAX],
     stored_length: usize,
     alternate: u8,
     mode: u8,
     halted: [bool; 2],
     armed: [bool; 2],
+    toggle_reset_pending: [bool; 2],
+    nak_reset_events: u32,
+    interrupt_test: [u32; 7],
     in_length: usize,
     loopback_pending: bool,
     counters: [u32; 4],
-    sink_data: [u8; BULK_MAX],
+    sink_data: &'static mut [u8; BULK_MAX],
     sink_length: usize,
     source_length: usize,
+    profile: EndpointProfile,
+    trace: &'static mut [[u32; TRACE_WORDS]; TRACE_CAPACITY],
+    trace_count: usize,
+    trace_enabled: bool,
 }
 
 impl UsbStressDriver {
-    pub const fn new(params: UsbParams) -> Self {
+    pub const fn new(params: UsbParams, buffers: &'static mut UsbStressBuffers) -> Self {
+        let UsbStressBuffers {
+            data,
+            stored,
+            sink_data,
+            trace,
+        } = buffers;
         Self {
             driver: LpcipUsbDriver::new(params),
             control: ControlStage::Idle,
-            data: [0; CONTROL_MAX],
-            stored: [0; CONTROL_MAX],
+            data,
+            stored,
             stored_length: 0,
             alternate: 0,
             mode: 0,
             halted: [false; 2],
             armed: [false; 2],
+            toggle_reset_pending: [false; 2],
+            nak_reset_events: 0,
+            interrupt_test: [0; 7],
             in_length: 0,
             loopback_pending: false,
             counters: [0; 4],
-            sink_data: [0; BULK_MAX],
+            sink_data,
             sink_length: 0,
             source_length: BULK_MAX,
+            profile: EndpointProfile::DEFAULT,
+            trace,
+            trace_count: 0,
+            trace_enabled: false,
         }
     }
 
@@ -122,12 +290,157 @@ impl UsbStressDriver {
         }
     }
 
+    fn physical_endpoints(&self) -> u32 {
+        // INTSTAT[30:31] are frame/device events, not endpoint completions.
+        self.driver
+            .params
+            .registers
+            .dev0_csr_config
+            .read(ConfigT::Nbphysep)
+            .min(28)
+    }
+
+    fn endpoint(&self, input: bool) -> u8 {
+        if input {
+            self.profile.input | 0x80
+        } else {
+            self.profile.out
+        }
+    }
+
+    fn descriptor_index(&self, input: bool) -> usize {
+        usize::from(self.endpoint(input) & 15) * 4 + usize::from(input) * 2
+    }
+
+    fn endpoint_bit(&self, input: bool) -> u32 {
+        1 << (u32::from(self.endpoint(input) & 15) * 2 + u32::from(input))
+    }
+
+    pub fn interrupt_mask(&self) -> u32 {
+        (1 << 31) | 3 | self.endpoint_bit(false) | self.endpoint_bit(true)
+    }
+
+    fn trace_event(&mut self, event: u32) -> Result<(), UsbError> {
+        if !self.trace_enabled || self.trace_count == TRACE_CAPACITY {
+            return Ok(());
+        }
+        let regs = self.driver.params.registers;
+        let record = [
+            self.trace_count as u32,
+            event,
+            u32::from(self.alternate),
+            u32::from(self.endpoint(false)) | (u32::from(self.endpoint(true)) << 8),
+            regs.dev0_csr_intstat.get(),
+            regs.dev0_csr_inten.get(),
+            regs.dev0_csr_epskip.get(),
+            regs.dev0_csr_eptoggle.get(),
+            self.driver.read_word(self.descriptor_index(false))?,
+            self.driver.read_word(self.descriptor_index(true))?,
+            self.driver.read_word(BULK_OUT_BUFFER / 4)?,
+            self.driver.read_word(BULK_OUT_BUFFER / 4 + 1)?,
+            self.driver.read_word(BULK_IN_BUFFER / 4)?,
+            self.driver.read_word(BULK_IN_BUFFER / 4 + 1)?,
+            regs.dev0_csr_devcmdstat.get(),
+            caliptra_mcu_romtime::mcycle() as u32,
+        ];
+        self.trace[self.trace_count] = record;
+        self.trace_count += 1;
+        Ok(())
+    }
+
+    fn alternate_count(&self) -> u8 {
+        if self.physical_endpoints() >= 2 {
+            EndpointProfile::iso_alternate(self.physical_endpoints()) + 1
+        } else {
+            2
+        }
+    }
+
+    fn configuration_descriptor(&mut self, kind: u8) -> usize {
+        let length = 18 + usize::from(self.alternate_count() - 1) * 23;
+        let [lo, hi] = (length as u16).to_le_bytes();
+        self.data[..18].copy_from_slice(&[
+            9,
+            kind,
+            lo,
+            hi,
+            1,
+            1,
+            0,
+            if self.driver.params.self_powered {
+                0xc0
+            } else {
+                0x80
+            },
+            self.driver.params.max_power_2ma,
+            9,
+            4,
+            0,
+            0,
+            0,
+            0xff,
+            0,
+            0,
+            1,
+        ]);
+        let packet = if kind == 7 {
+            576 - self.packet_size()
+        } else {
+            self.packet_size()
+        };
+        let [lo, hi] = (packet as u16).to_le_bytes();
+        for alternate in 1..self.alternate_count() {
+            let profile = EndpointProfile::for_alternate(alternate, self.physical_endpoints())
+                .expect("validated alternate count");
+            let start = 18 + usize::from(alternate - 1) * 23;
+            self.data[start..start + 23].copy_from_slice(&[
+                9,
+                4,
+                0,
+                alternate,
+                2,
+                0xff,
+                0,
+                0,
+                1,
+                7,
+                5,
+                profile.out,
+                profile.out_type as u8,
+                lo,
+                hi,
+                if profile.out_type != TransferType::Bulk {
+                    4
+                } else {
+                    0
+                },
+                7,
+                5,
+                profile.input | 0x80,
+                profile.in_type as u8,
+                lo,
+                hi,
+                if profile.in_type != TransferType::Bulk {
+                    4
+                } else {
+                    0
+                },
+            ]);
+        }
+        length
+    }
+
     fn reset_session(&mut self) {
         self.control = ControlStage::Idle;
         self.alternate = 0;
+        self.profile = EndpointProfile::DEFAULT;
         self.mode = 0;
         self.halted = [false; 2];
         self.armed = [false; 2];
+        self.toggle_reset_pending = [false; 2];
+        self.nak_reset_events = 0;
+        self.interrupt_test = [0; 7];
+        self.driver.nak_interrupts = 0;
         self.loopback_pending = false;
         self.counters = [0; 4];
         self.sink_length = 0;
@@ -166,10 +479,100 @@ impl UsbStressDriver {
         )
     }
 
+    fn endpoint_type_bits(&self, input: bool) -> u32 {
+        let kind = if input {
+            self.profile.in_type
+        } else {
+            self.profile.out_type
+        };
+        match kind {
+            TransferType::Bulk => 0,
+            TransferType::Interrupt => INTERRUPT_TYPE,
+            TransferType::Isochronous => ENDPOINT_TYPE,
+        }
+    }
+
+    fn endpoint_state_bits(&self, input: bool, word: u32) -> u32 {
+        let kind = self.endpoint_type_bits(input);
+        if kind != 0 {
+            kind
+        } else if word & ENDPOINT_TYPE != 0 {
+            TOGGLE_RESET
+        } else {
+            word & (TOGGLE | TOGGLE_RESET)
+        }
+    }
+
+    fn endpoint_reset_bits(&self, input: bool) -> u32 {
+        let kind = self.endpoint_type_bits(input);
+        if kind != 0 {
+            kind
+        } else {
+            kind | TOGGLE_RESET
+        }
+    }
+
+    fn update_nak_interrupts(&mut self) {
+        self.driver.nak_interrupts = if self.toggle_reset_pending.iter().any(|&pending| pending) {
+            DevcmdstatT::IntonnakAo::SET.value | DevcmdstatT::IntonnakAi::SET.value
+        } else {
+            0
+        };
+        self.driver.command(self.driver.connected, 0);
+    }
+
+    fn start_toggle_reset(&mut self, input: bool) -> Result<(), UsbError> {
+        if self.endpoint_type_bits(input) != INTERRUPT_TYPE {
+            return Ok(());
+        }
+        self.cancel_bulk_endpoint(input)?;
+        let offset = if input {
+            BULK_IN_BUFFER
+        } else {
+            BULK_OUT_BUFFER
+        };
+        let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
+        // Inactive generic descriptor: the next token NAKs and loads TV=0.
+        self.driver.write_word(
+            self.descriptor_index(input),
+            (address as u32 >> 6) | TOGGLE_RESET,
+        )?;
+        self.toggle_reset_pending[usize::from(input)] = true;
+        self.update_nak_interrupts();
+        Ok(())
+    }
+
+    fn poll_toggle_resets(&mut self) -> Result<(), UsbError> {
+        for input in [false, true] {
+            let direction = usize::from(input);
+            let bit = self.endpoint_bit(input);
+            if self.toggle_reset_pending[direction]
+                && self.driver.params.registers.dev0_csr_intstat.get() & bit != 0
+                && self.driver.params.registers.dev0_csr_eptoggle.get() & bit == 0
+            {
+                let offset = if input {
+                    BULK_IN_BUFFER
+                } else {
+                    BULK_OUT_BUFFER
+                };
+                let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
+                self.driver.write_word(
+                    self.descriptor_index(input),
+                    (address as u32 >> 6) | self.endpoint_type_bits(input),
+                )?;
+                self.driver.params.registers.dev0_csr_intstat.set(bit);
+                self.nak_reset_events = self.nak_reset_events.wrapping_add(1);
+                self.toggle_reset_pending[direction] = false;
+                self.update_nak_interrupts();
+            }
+        }
+        Ok(())
+    }
+
     fn cancel_bulk_endpoint(&mut self, input: bool) -> Result<(), UsbError> {
         let direction = usize::from(input);
-        let descriptor = if input { BULK_IN } else { BULK_OUT };
-        let bit = 1 << (2 + direction);
+        let descriptor = self.descriptor_index(input);
+        let bit = self.endpoint_bit(input);
         if self.armed[direction] {
             self.driver.params.registers.dev0_csr_epskip.set(bit);
             self.driver.wait(
@@ -179,8 +582,12 @@ impl UsbStressDriver {
         }
         self.driver.params.registers.dev0_csr_intstat.set(bit);
         self.driver
-            .write_word(descriptor, DISABLED | TOGGLE_RESET)?;
+            .write_word(descriptor, DISABLED | self.endpoint_reset_bits(input))?;
         self.armed[direction] = false;
+        if self.toggle_reset_pending[direction] {
+            self.toggle_reset_pending[direction] = false;
+            self.update_nak_interrupts();
+        }
         Ok(())
     }
 
@@ -195,64 +602,72 @@ impl UsbStressDriver {
     fn arm_bulk(&mut self, input: bool, length: usize) -> Result<(), UsbError> {
         let direction = usize::from(input);
         let (descriptor, offset) = if input {
-            (BULK_IN, BULK_IN_BUFFER)
+            (self.descriptor_index(true), BULK_IN_BUFFER)
         } else {
-            (BULK_OUT, BULK_OUT_BUFFER)
+            (self.descriptor_index(false), BULK_OUT_BUFFER)
         };
         if length > BULK_MAX {
             return Err(UsbError::InvalidPacketMemory);
         }
         let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
-        let toggle = self.driver.read_word(descriptor)? & (TOGGLE | TOGGLE_RESET);
+        let state = self.endpoint_state_bits(input, self.driver.read_word(descriptor)?);
         self.driver.write_word(
             descriptor,
-            (address as u32 >> 6) | ((length as u32) << 11) | ACTIVE | toggle,
+            (address as u32 >> 6) | ((length as u32) << 11) | ACTIVE | state,
         )?;
         self.armed[direction] = true;
         if input {
             self.in_length = length;
         }
+        self.trace_event(if input { 3 } else { 2 })?;
         Ok(())
     }
 
     fn enable_idle_bulk(&self, input: bool) -> Result<(), UsbError> {
         let (descriptor, offset) = if input {
-            (BULK_IN, BULK_IN_BUFFER)
+            (self.descriptor_index(true), BULK_IN_BUFFER)
         } else {
-            (BULK_OUT, BULK_OUT_BUFFER)
+            (self.descriptor_index(false), BULK_OUT_BUFFER)
         };
         let word = self.driver.read_word(descriptor)?;
         if word & DISABLED != 0 {
             let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
             self.driver.write_word(
                 descriptor,
-                (address as u32 >> 6) | (word & (TOGGLE | TOGGLE_RESET)),
+                (address as u32 >> 6) | self.endpoint_state_bits(input, word),
             )?;
         }
         Ok(())
     }
 
     fn poll_bulk(&mut self) -> Result<(), UsbError> {
-        if self.driver.configuration != 1 || self.alternate != 1 {
+        if self.driver.configuration != 1 || self.alternate == 0 {
             return Ok(());
         }
         let packet = self.packet_size();
+        self.poll_toggle_resets()?;
         if self.armed[1]
-            && self.driver.params.registers.dev0_csr_intstat.get() & 8 != 0
-            && self.driver.read_word(BULK_IN)? & ACTIVE == 0
+            && self.driver.params.registers.dev0_csr_intstat.get() & self.endpoint_bit(true) != 0
+            && self.driver.read_word(self.descriptor_index(true))? & ACTIVE == 0
         {
+            self.trace_event(6)?;
             self.armed[1] = false;
             self.loopback_pending = false;
             self.counters[1] = self.counters[1].wrapping_add(self.in_length as u32);
             self.counters[3] = self.counters[3].wrapping_add(1);
-            self.driver.params.registers.dev0_csr_intstat.set(8);
+            self.driver
+                .params
+                .registers
+                .dev0_csr_intstat
+                .set(self.endpoint_bit(true));
         }
         if self.armed[0]
-            && self.driver.params.registers.dev0_csr_intstat.get() & 4 != 0
-            && self.driver.read_word(BULK_OUT)? & ACTIVE == 0
+            && self.driver.params.registers.dev0_csr_intstat.get() & self.endpoint_bit(false) != 0
+            && self.driver.read_word(self.descriptor_index(false))? & ACTIVE == 0
         {
+            self.trace_event(4)?;
             self.armed[0] = false;
-            let residual = (self.driver.read_word(BULK_OUT)? >> 11) & 0x7fff;
+            let residual = (self.driver.read_word(self.descriptor_index(false))? >> 11) & 0x7fff;
             let received = packet
                 .checked_sub(residual as usize)
                 .ok_or(UsbError::InvalidPacketMemory)?;
@@ -265,7 +680,11 @@ impl UsbStressDriver {
                     .copy_from_slice(&word.to_le_bytes()[..count]);
             }
             self.sink_length = received;
-            self.driver.params.registers.dev0_csr_intstat.set(4);
+            self.driver
+                .params
+                .registers
+                .dev0_csr_intstat
+                .set(self.endpoint_bit(false));
             if self.mode == 1 {
                 for index in 0..received.div_ceil(4) {
                     self.driver.write_word(
@@ -275,9 +694,10 @@ impl UsbStressDriver {
                 }
                 self.loopback_pending = true;
                 self.in_length = received;
+                self.trace_event(5)?;
             }
         }
-        if !self.halted[1] && !self.armed[1] {
+        if !self.halted[1] && !self.armed[1] && !self.toggle_reset_pending[1] {
             if self.mode == 0 {
                 for index in 0..packet / 4 {
                     self.driver.write_word(BULK_IN_BUFFER / 4 + index, 0)?;
@@ -291,10 +711,11 @@ impl UsbStressDriver {
         }
         if !self.halted[0]
             && !self.armed[0]
+            && !self.toggle_reset_pending[0]
             && (self.mode == 0 || (!self.loopback_pending && !self.halted[1]))
         {
             self.arm_bulk(false, packet)?;
-        } else if !self.halted[0] && !self.armed[0] {
+        } else if !self.halted[0] && !self.armed[0] && !self.toggle_reset_pending[0] {
             self.enable_idle_bulk(false)?;
         }
         Ok(())
@@ -313,6 +734,7 @@ impl UsbStressDriver {
                 self.reset_bulk()?;
                 self.driver.configuration = configuration;
                 self.alternate = 0;
+                self.profile = EndpointProfile::DEFAULT;
                 self.mode = 0;
                 self.counters = [0; 4];
                 return Ok(UsbPoll::ConfigurationChanged(configuration));
@@ -320,7 +742,18 @@ impl UsbStressDriver {
             ControlAction::Standard(Action::None) => {}
             ControlAction::Alternate(alternate) => {
                 self.reset_bulk()?;
+                self.profile = EndpointProfile::for_alternate(alternate, self.physical_endpoints())
+                    .ok_or(UsbError::UnsupportedRequest)?;
                 self.alternate = alternate;
+                if self.profile == EndpointProfile::ISO_LOOPBACK {
+                    self.mode = 1;
+                    self.counters = [0; 4];
+                    self.sink_length = 0;
+                }
+                if alternate != 0 {
+                    self.start_toggle_reset(false)?;
+                    self.start_toggle_reset(true)?;
+                }
             }
             ControlAction::Mode(mode) => {
                 self.reset_bulk()?;
@@ -329,21 +762,29 @@ impl UsbStressDriver {
             }
             ControlAction::Halt { input, halted } => {
                 let direction = usize::from(input);
-                let descriptor = if input { BULK_IN } else { BULK_OUT };
+                let descriptor = self.descriptor_index(input);
                 if halted {
                     self.cancel_bulk_endpoint(input)?;
-                    self.driver.write_word(descriptor, STALL | TOGGLE_RESET)?;
+                    self.driver
+                        .write_word(descriptor, STALL | self.endpoint_reset_bits(input))?;
                     if input && self.mode == 1 {
-                        self.cancel_bulk_endpoint(false)?;
+                        if !self.toggle_reset_pending[0] {
+                            self.cancel_bulk_endpoint(false)?;
+                        }
                         self.loopback_pending = false;
                     }
+                } else if self.endpoint_type_bits(input) == INTERRUPT_TYPE {
+                    self.start_toggle_reset(input)?;
                 } else if self.halted[direction] {
-                    self.driver.write_word(descriptor, TOGGLE_RESET)?;
+                    self.driver
+                        .write_word(descriptor, self.endpoint_reset_bits(input))?;
                 } else {
                     // Reset DATA0 without abandoning a queued transfer.
                     let word = self.driver.read_word(descriptor)?;
-                    self.driver
-                        .write_word(descriptor, (word & !TOGGLE) | TOGGLE_RESET)?;
+                    self.driver.write_word(
+                        descriptor,
+                        (word & !(TOGGLE | TOGGLE_RESET)) | self.endpoint_reset_bits(input),
+                    )?;
                 }
                 self.halted[direction] = halted;
             }
@@ -354,6 +795,16 @@ impl UsbStressDriver {
             ControlAction::SourceLength(length) => {
                 self.reset_bulk()?;
                 self.source_length = length;
+            }
+            ControlAction::Trace(enabled) => {
+                if !enabled {
+                    self.trace_event(7)?;
+                }
+                self.trace_enabled = enabled;
+                if enabled {
+                    self.trace_count = 0;
+                    self.trace_event(1)?;
+                }
             }
         }
         self.poll_bulk()?;
@@ -385,60 +836,8 @@ impl UsbStressDriver {
                         && index == 0
                         && (kind == 2 || !self.driver.params.force_full_speed) =>
                 {
-                    let packet = if kind == 7 {
-                        576 - self.packet_size()
-                    } else {
-                        self.packet_size()
-                    };
-                    let [lo, hi] = (packet as u16).to_le_bytes();
-                    self.data[..41].copy_from_slice(&[
-                        9,
-                        kind,
-                        41,
-                        0,
-                        1,
-                        1,
-                        0,
-                        if self.driver.params.self_powered {
-                            0xc0
-                        } else {
-                            0x80
-                        },
-                        self.driver.params.max_power_2ma,
-                        9,
-                        4,
-                        0,
-                        0,
-                        0,
-                        0xff,
-                        0,
-                        0,
-                        1,
-                        9,
-                        4,
-                        0,
-                        1,
-                        2,
-                        0xff,
-                        0,
-                        0,
-                        1,
-                        7,
-                        5,
-                        1,
-                        2,
-                        lo,
-                        hi,
-                        0,
-                        7,
-                        5,
-                        0x81,
-                        2,
-                        lo,
-                        hi,
-                        0,
-                    ]);
-                    return Ok(Response::Read(41));
+                    let length = self.configuration_descriptor(kind);
+                    return Ok(Response::Read(length));
                 }
                 3 if value == 0x301 && index == LANG_ID_ENGLISH_US => {
                     let text = b"Caliptra USB stress";
@@ -456,29 +855,37 @@ impl UsbStressDriver {
                 self.data[0] = self.alternate;
                 return Ok(Response::Read(1));
             }
-            (1, 11) if configured && value <= 1 && index == 0 && length == 0 => {
+            (1, 11)
+                if configured
+                    && value < u16::from(self.alternate_count())
+                    && index == 0
+                    && length == 0 =>
+            {
                 return Ok(Response::Status(ControlAction::Alternate(value as u8)));
             }
             (0x82, 0)
                 if configured
-                    && self.alternate == 1
+                    && self.alternate != 0
                     && value == 0
-                    && matches!(index, 1 | 0x81)
+                    && (index == u16::from(self.endpoint(false))
+                        || index == u16::from(self.endpoint(true)))
                     && length == 2 =>
             {
-                self.data[..2]
-                    .copy_from_slice(&[u8::from(self.halted[usize::from(index == 0x81)]), 0]);
+                let direction = usize::from(index == u16::from(self.endpoint(true)));
+                self.data[..2].copy_from_slice(&[u8::from(self.halted[direction]), 0]);
                 return Ok(Response::Read(2));
             }
             (2, operation @ (1 | 3))
                 if configured
-                    && self.alternate == 1
+                    && self.alternate != 0
+                    && self.profile != EndpointProfile::ISO_LOOPBACK
                     && value == 0
-                    && matches!(index, 1 | 0x81)
+                    && (index == u16::from(self.endpoint(false))
+                        || index == u16::from(self.endpoint(true)))
                     && length == 0 =>
             {
                 return Ok(Response::Status(ControlAction::Halt {
-                    input: index == 0x81,
+                    input: index == u16::from(self.endpoint(true)),
                     halted: operation == 3,
                 }));
             }
@@ -508,7 +915,7 @@ impl UsbStressDriver {
                     (packet >> 8) as u8,
                     0,
                     4,
-                    0x0f,
+                    0xff,
                     0,
                     0,
                     0,
@@ -527,6 +934,121 @@ impl UsbStressDriver {
             (0xc0, 0x60) if configured && value == 0 && index == 0 => {
                 self.data[..self.sink_length].copy_from_slice(&self.sink_data[..self.sink_length]);
                 return Ok(Response::Read(self.sink_length));
+            }
+            (0xc0, 0x63) if configured && value == 0 && index == 0 => {
+                let count = self.physical_endpoints();
+                self.data[..8].copy_from_slice(&[
+                    5,
+                    count.div_ceil(2) as u8,
+                    (count / 2) as u8,
+                    self.profile.out,
+                    self.profile.input,
+                    self.profile.out_type as u8,
+                    self.profile.in_type as u8,
+                    self.alternate,
+                ]);
+                return Ok(Response::Read(8));
+            }
+            (0xc0, 0x68) if configured && value == 0 && index == 0 => {
+                let active = self.profile == EndpointProfile::ISO_LOOPBACK;
+                let packet = self.packet_size() as u16;
+                self.data[..16].fill(0);
+                self.data[0] = 1;
+                self.data[1] = EndpointProfile::iso_alternate(self.physical_endpoints());
+                self.data[2..4].copy_from_slice(&packet.to_le_bytes());
+                self.data[4..6].copy_from_slice(&(self.sink_length as u16).to_le_bytes());
+                self.data[6] = u8::from(active && self.loopback_pending && self.armed[1]);
+                self.data[7] = u8::from(active);
+                self.data[8..12].copy_from_slice(&self.counters[2].to_le_bytes());
+                self.data[12..16].copy_from_slice(&self.counters[3].to_le_bytes());
+                return Ok(Response::Read(16));
+            }
+            (0xc0, 0x69) if configured && value == 0 && index == 0 && length == 32 => {
+                // Capability bit 6: at alt0 test each data-endpoint set/read/W1C bit
+                // with delivery masked; refuse existing pending events. Other alts
+                // read the cached snapshot plus live NAK/DATA0 reset count.
+                // LE u32s: version, mask, pending, set_seen, clear_seen, saved/restored
+                // enables, NAK resets. Synthetic EP0/frame/device events are excluded.
+                if self.alternate == 0 {
+                    let regs = self.driver.params.registers;
+                    let mask = ((1u32 << self.physical_endpoints()) - 1) << 2;
+                    let enabled = regs.dev0_csr_inten.get();
+                    regs.dev0_csr_inten.set(0);
+                    let pending = regs.dev0_csr_intstat.get() & mask;
+                    let mut set_seen = 0;
+                    let mut clear_seen = 0;
+                    if pending == 0 {
+                        // Do not synthesize EP0, frame or device events during EP0 service.
+                        for bit in (0..30)
+                            .map(|index| 1u32 << index)
+                            .filter(|bit| bit & mask != 0)
+                        {
+                            regs.dev0_csr_intsetstat.set(bit);
+                            if regs.dev0_csr_intstat.get() & mask == bit {
+                                set_seen |= bit;
+                            }
+                            regs.dev0_csr_intstat.set(bit);
+                            if regs.dev0_csr_intstat.get() & mask == 0 {
+                                clear_seen |= bit;
+                            }
+                            // Also clean up unexpected synthetic bits on a failing controller.
+                            regs.dev0_csr_intstat.set(mask);
+                        }
+                    }
+                    regs.dev0_csr_inten.set(enabled);
+                    self.interrupt_test = [
+                        1,
+                        mask,
+                        pending,
+                        set_seen,
+                        clear_seen,
+                        enabled,
+                        regs.dev0_csr_inten.get(),
+                    ];
+                }
+                for (bytes, word) in self.data[..28].chunks_exact_mut(4).zip(self.interrupt_test) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+                self.data[28..32].copy_from_slice(&self.nak_reset_events.to_le_bytes());
+                return Ok(Response::Read(32));
+            }
+            (0xc0, 0x6a) if configured && value == 0 && index == 0 && length == 8 => {
+                // Capability bit 7: LE u32 version=1 and live 11-bit INFO frame.
+                // Observation only; no SOF injection or frame-rate qualification.
+                let frame = self
+                    .driver
+                    .params
+                    .registers
+                    .dev0_csr_info
+                    .read(usb_combo::bits::InfoT::FrameNr);
+                self.data[..4].copy_from_slice(&1u32.to_le_bytes());
+                self.data[4..8].copy_from_slice(&frame.to_le_bytes());
+                return Ok(Response::Read(8));
+            }
+            (0x40, 0x64) if configured && value <= 1 && index == 0 && length == 0 => {
+                return Ok(Response::Status(ControlAction::Trace(value == 0)));
+            }
+            (0xc0, 0x65) if configured && index == 0 && usize::from(value) < self.trace_count => {
+                for (bytes, word) in self.data[..64]
+                    .chunks_exact_mut(4)
+                    .zip(self.trace[usize::from(value)].iter())
+                {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+                return Ok(Response::Read(64));
+            }
+            (0xc0, 0x66) if configured && value == 0 && index == 0 => {
+                self.data[..8].copy_from_slice(&[
+                    1,
+                    self.trace_count as u8,
+                    TRACE_CAPACITY as u8,
+                    TRACE_WORDS as u8,
+                    u8::from(self.trace_enabled),
+                    0,
+                    0,
+                    0,
+                ]);
+                return Ok(Response::Read(8));
             }
             (0x40, 0x61)
                 if configured

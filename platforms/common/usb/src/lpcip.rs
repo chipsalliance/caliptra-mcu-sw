@@ -11,7 +11,7 @@ use zerocopy::IntoBytes;
 #[cfg(feature = "test-stress")]
 mod stress;
 #[cfg(feature = "test-stress")]
-pub use stress::UsbStressDriver;
+pub use stress::{UsbStressBuffers, UsbStressDriver};
 
 const PACKET_SIZE: usize = 64;
 const SETUP_OFFSET: usize = 0x100;
@@ -135,6 +135,7 @@ pub struct LpcipUsbDriver {
     connected: bool,
     status_only: bool,
     buffer_base: u32,
+    nak_interrupts: u32,
 }
 
 impl LpcipUsbDriver {
@@ -148,6 +149,7 @@ impl LpcipUsbDriver {
             connected: false,
             status_only: false,
             buffer_base: 0,
+            nak_interrupts: 0,
         }
     }
 
@@ -167,6 +169,7 @@ impl LpcipUsbDriver {
     /// Disconnect, initialize SRAM/ULPI, validate the reference PHY and wait for VBUS
     /// before asserting DCON. Errors leave Device 0 disconnected with its clock on.
     pub fn initialize(&mut self) -> Result<(), UsbError> {
+        self.nak_interrupts = 0;
         if self.params.enable_logs {
             caliptra_mcu_romtime::println!(
                 "[usb] Initializing Device 0: hub={} force_full_speed={}",
@@ -336,6 +339,7 @@ impl LpcipUsbDriver {
                 } else {
                     0
                 }
+                | self.nak_interrupts
                 | clear,
         );
     }

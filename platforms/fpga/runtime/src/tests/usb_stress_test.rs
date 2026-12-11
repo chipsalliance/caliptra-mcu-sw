@@ -6,7 +6,7 @@ compile_error!("USB kernel stress tests require latest hardware");
 use caliptra_mcu_registers_generated::{mci, usb_combo};
 use caliptra_mcu_romtime::StaticRef;
 use caliptra_mcu_tock_veer::timers::InternalTimers;
-use caliptra_mcu_usb_common::{UsbParams, UsbPoll, UsbStressDriver};
+use caliptra_mcu_usb_common::{UsbParams, UsbPoll, UsbStressBuffers, UsbStressDriver};
 use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
 use core::cell::{Cell, RefCell};
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
@@ -19,7 +19,6 @@ type TestAlarm = VirtualMuxAlarm<'static, InternalTimers<'static>>;
 const START: u32 = 0x4353_5401;
 const READY: u32 = 0x4353_5452;
 const FAILED: u32 = 0x4353_5446;
-const USB_INTERRUPTS: u32 = 0x8000_000f;
 
 pub(crate) struct StressService {
     driver: RefCell<UsbStressDriver>,
@@ -71,7 +70,9 @@ impl StressService {
                 } else if event == UsbPoll::BusReset && self.reconnecting.replace(false) {
                     self.mci.mci_reg_generic_output_wires[1].set(READY);
                 }
-                self.registers.dev0_csr_inten.set(USB_INTERRUPTS);
+                self.registers
+                    .dev0_csr_inten
+                    .set(self.driver.borrow().interrupt_mask());
                 // A new SETUP can replace an OUT completion during service.
                 // Its status flag must not depend on a second interrupt edge.
                 if self.registers.dev0_csr_devcmdstat.get()
@@ -108,7 +109,9 @@ impl AlarmClient for StressService {
                     self.mci.mci_reg_generic_output_wires[1].set(READY);
                 }
                 self.registers.dev0_csr_introute.set(0);
-                self.registers.dev0_csr_inten.set(USB_INTERRUPTS);
+                self.registers
+                    .dev0_csr_inten
+                    .set(self.driver.borrow().interrupt_mask());
             }
             Err(error) => {
                 self.fail(error);
@@ -136,6 +139,7 @@ pub(crate) unsafe fn start(
     mux: &'static MuxAlarm<'static, InternalTimers<'static>>,
     peripherals: &'static crate::interrupts::FpgaPeripherals<'static>,
 ) {
+    static mut BUFFERS: UsbStressBuffers = UsbStressBuffers::new();
     let alarm = kernel::static_init!(TestAlarm, TestAlarm::new(mux));
     alarm.setup();
     let params = UsbParams {
@@ -154,10 +158,12 @@ pub(crate) unsafe fn start(
         poll_limit: 1_000_000,
     };
     let registers = params.registers;
+    // start() is called once; the buffers are zero-initialized in BSS, not on this stack.
+    let buffers = unsafe { &mut *core::ptr::addr_of_mut!(BUFFERS) };
     let service = kernel::static_init!(
         StressService,
         StressService {
-            driver: RefCell::new(UsbStressDriver::new(params)),
+            driver: RefCell::new(UsbStressDriver::new(params, buffers)),
             alarm,
             mci: unsafe { StaticRef::new(crate::MCU_MEMORY_MAP.mci_offset as *const _) },
             started: Cell::new(false),
