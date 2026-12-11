@@ -528,6 +528,47 @@ fn test_fpga_usb_stress_dev0_short_loopback() -> Result<()> {
 }
 
 #[test]
+fn test_fpga_usb_stress_dev0_length_randomization() -> Result<()> {
+    // Workload boundaries span HS512; actual packets are split at the host's 64-byte limit.
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut fixture = Fixture::new()?;
+    fixture.select_bulk(1)?;
+    let seed = 29u32;
+    let mut state = seed;
+    let mut lengths = vec![0usize, 1, 63, 64, 65, 511, 512, 513, 2048];
+    for _ in 0..32 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        lengths.push((state % 2049) as usize);
+    }
+    let mut packets = 0u32;
+    let mut bytes = 0u32;
+    for (case, length) in lengths.into_iter().enumerate() {
+        let payload: Vec<u8> = (0..length)
+            .map(|index| {
+                (seed as u8)
+                    .wrapping_add(case as u8)
+                    .wrapping_add(index as u8)
+            })
+            .collect();
+        let chunks: Vec<&[u8]> = if payload.is_empty() {
+            vec![&[]]
+        } else {
+            payload.chunks(64).collect()
+        };
+        for chunk in chunks {
+            fixture
+                .loopback(chunk, packets % 2 == 1)
+                .with_context(|| format!("seed {seed}, case {case}, workload {length}"))?;
+            packets += 1;
+        }
+        bytes += length as u32;
+    }
+    fixture.check_counters([bytes, bytes, packets, packets])?;
+    println!("seed {seed}: randomized workloads through 2048 bytes; physical packets <=64, not full HS512/ISO/HBW qualification");
+    Ok(())
+}
+
+#[test]
 fn test_fpga_usb_stress_dev0_endpoint_sweep() -> Result<()> {
     let _lock = TEST_LOCK.lock().unwrap();
     let mut fixture = Fixture::new()?;
