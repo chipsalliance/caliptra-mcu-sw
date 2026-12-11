@@ -8,6 +8,7 @@ edition.workspace = true
 
 [dependencies]
 caliptra-mcu-error.workspace = true
+zerocopy.workspace = true
 
 [features]
 # Places `apply` and its helpers in the ROM's `.text.nonpatchable` section.
