@@ -48,11 +48,15 @@ impl std::fmt::Display for UsbStall {
 
 impl std::error::Error for UsbStall {}
 
-fn out_packet_accepted(pid: u8) -> Result<bool> {
+fn out_packet_accepted(pid: u8, allow_nyet: bool) -> Result<bool> {
     // This HS controller returns NYET after accepting an OUT packet when its
     // endpoint buffer is exhausted. Do not replay the accepted payload.
     match pid {
-        PID_NIB_ACK | PID_NIB_NYET => Ok(true),
+        PID_NIB_ACK => Ok(true),
+        PID_NIB_NYET => {
+            ensure!(allow_nyet, "NYET is invalid for interrupt OUT");
+            Ok(true)
+        }
         PID_NIB_NAK => Ok(false),
         PID_NIB_STALL => Err(UsbStall.into()),
         other => bail!("Unexpected PID 0x{other:x} on OUT packet"),
@@ -391,7 +395,25 @@ impl FpgaUlpiUsbHost {
             (1..=127).contains(&addr) && (1..=15).contains(&endpoint),
             "invalid bulk target"
         );
-        self.write_packet(addr, endpoint, data, data1, &mut step, timeout)
+        self.write_packet(addr, endpoint, data, data1, &mut step, timeout, false)
+    }
+
+    /// Send one HS interrupt packet, with 1-ms pacing for bInterval=4.
+    /// This is raw token polling, not a periodic-bandwidth scheduler.
+    pub fn interrupt_write_packet<F: FnMut()>(
+        &self,
+        addr: u8,
+        endpoint: u8,
+        data: &[u8],
+        data1: bool,
+        step: F,
+        timeout: Duration,
+    ) -> Result<()> {
+        ensure!(
+            (1..=127).contains(&addr) && (1..=15).contains(&endpoint),
+            "invalid interrupt target"
+        );
+        self.write_packet(addr, endpoint, data, data1, step, timeout, true)
     }
 
     /// Begin an EP0 transfer without completing its data/status stages.
@@ -416,9 +438,10 @@ impl FpgaUlpiUsbHost {
         timeout: Duration,
     ) -> Result<()> {
         ensure!(addr <= 127, "invalid control target");
-        self.write_packet(addr, 0, data, data1, step, timeout)
+        self.write_packet(addr, 0, data, data1, step, timeout, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_packet<F: FnMut()>(
         &self,
         addr: u8,
@@ -427,31 +450,41 @@ impl FpgaUlpiUsbHost {
         data1: bool,
         mut step: F,
         timeout: Duration,
+        interrupt: bool,
     ) -> Result<()> {
         ensure!(
             data.len() <= 64,
             "Architecture-B packets are limited to 64 bytes"
         );
+        let transfer = if interrupt { "interrupt" } else { "bulk" };
+        let retry_delay = if interrupt {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_micros(50)
+        };
+        if interrupt {
+            std::thread::sleep(retry_delay);
+        }
         self.write_tx_buf(data);
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
-                .context("bulk OUT packet timed out")?;
+                .with_context(|| format!("{transfer} OUT packet timed out"))?;
             let status = self.exec_cmd(
                 Self::make_cmd(OP_OUT, data1, addr, endpoint, data.len()),
                 remaining,
             )?;
             ensure!(
                 !status.timeout_err,
-                "ambiguous bulk OUT hardware timeout: {status:?}"
+                "ambiguous {transfer} OUT hardware timeout: {status:?}"
             );
-            if out_packet_accepted(status.rx_pid)? {
+            if out_packet_accepted(status.rx_pid, !interrupt)? {
                 return Ok(());
             }
             step();
-            std::thread::sleep(Duration::from_micros(50));
+            std::thread::sleep(retry_delay);
         }
     }
 
@@ -468,7 +501,25 @@ impl FpgaUlpiUsbHost {
             (1..=127).contains(&addr) && (1..=15).contains(&endpoint),
             "invalid bulk target"
         );
-        self.read_packet(addr, endpoint, out, data1, step, timeout)
+        self.read_packet(addr, endpoint, out, data1, step, timeout, false)
+    }
+
+    /// Receive one HS interrupt packet, with 1-ms pacing for bInterval=4.
+    /// This is raw token polling, not a periodic-bandwidth scheduler.
+    pub fn interrupt_read_packet<F: FnMut()>(
+        &self,
+        addr: u8,
+        endpoint: u8,
+        out: &mut [u8],
+        data1: bool,
+        step: F,
+        timeout: Duration,
+    ) -> Result<usize> {
+        ensure!(
+            (1..=127).contains(&addr) && (1..=15).contains(&endpoint),
+            "invalid interrupt target"
+        );
+        self.read_packet(addr, endpoint, out, data1, step, timeout, true)
     }
 
     /// Receive one EP0 data/status packet without completing the transfer.
@@ -481,9 +532,10 @@ impl FpgaUlpiUsbHost {
         timeout: Duration,
     ) -> Result<usize> {
         ensure!(addr <= 127, "invalid control target");
-        self.read_packet(addr, 0, out, data1, step, timeout)
+        self.read_packet(addr, 0, out, data1, step, timeout, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_packet<F: FnMut()>(
         &self,
         addr: u8,
@@ -492,23 +544,36 @@ impl FpgaUlpiUsbHost {
         data1: bool,
         mut step: F,
         timeout: Duration,
+        interrupt: bool,
     ) -> Result<usize> {
         ensure!(
             out.len() <= 64,
             "Architecture-B packets are limited to 64 bytes"
         );
+        let transfer = if interrupt { "interrupt" } else { "bulk" };
+        let retry_delay = if interrupt {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_micros(50)
+        };
+        if interrupt {
+            std::thread::sleep(retry_delay);
+        }
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
-                .context("bulk IN packet timed out")?;
+                .with_context(|| format!("{transfer} IN packet timed out"))?;
             let status =
                 self.exec_cmd(Self::make_cmd(OP_IN, data1, addr, endpoint, 0), remaining)?;
-            ensure!(!status.timeout_err, "bulk IN hardware timeout: {status:?}");
+            ensure!(
+                !status.timeout_err,
+                "{transfer} IN hardware timeout: {status:?}"
+            );
             if status.rx_pid == PID_NIB_NAK {
                 step();
-                std::thread::sleep(Duration::from_micros(50));
+                std::thread::sleep(retry_delay);
                 continue;
             }
             if status.rx_pid == PID_NIB_STALL {
@@ -516,11 +581,11 @@ impl FpgaUlpiUsbHost {
             }
             ensure!(
                 status.rx_pid == if data1 { PID_NIB_DATA1 } else { PID_NIB_DATA0 },
-                "unexpected bulk IN PID/toggle: {status:?}"
+                "unexpected {transfer} IN PID/toggle: {status:?}"
             );
             ensure!(
                 status.rx_len <= out.len(),
-                "bulk IN packet exceeds output buffer: {status:?}"
+                "{transfer} IN packet exceeds output buffer: {status:?}"
             );
             self.read_rx_buf(out, status.rx_len);
             return Ok(status.rx_len);
@@ -620,7 +685,7 @@ impl FpgaUlpiUsbHost {
                 .ok_or_else(|| anyhow::anyhow!("Control Read STATUS OUT timeout"))?;
             let st = self.exec_cmd(Self::make_cmd(OP_OUT, true, addr, 0, 0), rem)?;
             if !st.timeout_err {
-                match out_packet_accepted(st.rx_pid)
+                match out_packet_accepted(st.rx_pid, true)
                     .with_context(|| format!("Control Read STATUS OUT: {st:?}"))?
                 {
                     true => return Ok(rx_len),
@@ -687,7 +752,7 @@ impl FpgaUlpiUsbHost {
                     rem,
                 )?;
                 if !st.timeout_err {
-                    match out_packet_accepted(st.rx_pid).with_context(|| {
+                    match out_packet_accepted(st.rx_pid, true).with_context(|| {
                         format!("Control Write DATA OUT (val=0x{w_value:04x}): {st:?}")
                     })? {
                         true => break,
@@ -1149,17 +1214,27 @@ mod tests {
 
     #[test]
     fn hs_out_nyet_accepts_the_packet_without_requesting_replay() {
-        assert!(out_packet_accepted(PID_NIB_ACK).unwrap());
-        assert!(out_packet_accepted(PID_NIB_NYET).unwrap());
-        assert!(!out_packet_accepted(PID_NIB_NAK).unwrap());
-        assert!(out_packet_accepted(PID_NIB_STALL)
+        assert!(out_packet_accepted(PID_NIB_ACK, true).unwrap());
+        assert!(out_packet_accepted(PID_NIB_NYET, true).unwrap());
+        assert!(!out_packet_accepted(PID_NIB_NAK, true).unwrap());
+        assert!(out_packet_accepted(PID_NIB_STALL, true)
             .unwrap_err()
             .downcast_ref::<UsbStall>()
             .is_some());
-        assert!(out_packet_accepted(PID_NIB_DATA1)
+        assert!(out_packet_accepted(PID_NIB_DATA1, true)
             .unwrap_err()
             .downcast_ref::<UsbStall>()
             .is_none());
+    }
+
+    #[test]
+    fn interrupt_out_rejects_nyet_instead_of_accepting_or_replaying_it() {
+        assert!(out_packet_accepted(PID_NIB_ACK, false).unwrap());
+        assert!(!out_packet_accepted(PID_NIB_NAK, false).unwrap());
+        let error = out_packet_accepted(PID_NIB_NYET, false).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("NYET is invalid for interrupt OUT"));
     }
 
     fn config() -> Vec<u8> {
@@ -1301,6 +1376,15 @@ mod tests {
             .is_err());
         assert!(host
             .bulk_write_packet(7, 0, &[1], false, || {}, Duration::from_secs(1))
+            .is_err());
+        assert!(host
+            .interrupt_write_packet(7, 1, &[0; 65], false, || {}, Duration::from_secs(1))
+            .is_err());
+        assert!(host
+            .interrupt_read_packet(7, 1, &mut [0; 65], false, || {}, Duration::from_secs(1))
+            .is_err());
+        assert!(host
+            .interrupt_write_packet(7, 0, &[1], false, || {}, Duration::from_secs(1))
             .is_err());
         assert_eq!(registers[ULPI_HOST_WRAPPER_WORD_OFFSET + REG_CMD], 0);
     }

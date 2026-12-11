@@ -19,7 +19,6 @@ type TestAlarm = VirtualMuxAlarm<'static, InternalTimers<'static>>;
 const START: u32 = 0x4353_5401;
 const READY: u32 = 0x4353_5452;
 const FAILED: u32 = 0x4353_5446;
-const USB_INTERRUPTS: u32 = 0x8000_000f;
 
 pub(crate) struct StressService {
     driver: RefCell<UsbStressDriver>,
@@ -71,7 +70,9 @@ impl StressService {
                 } else if event == UsbPoll::BusReset && self.reconnecting.replace(false) {
                     self.mci.mci_reg_generic_output_wires[1].set(READY);
                 }
-                self.registers.dev0_csr_inten.set(USB_INTERRUPTS);
+                self.registers
+                    .dev0_csr_inten
+                    .set(self.driver.borrow().interrupt_mask());
                 // A new SETUP can replace an OUT completion during service.
                 // Its status flag must not depend on a second interrupt edge.
                 if self.registers.dev0_csr_devcmdstat.get()
@@ -108,7 +109,9 @@ impl AlarmClient for StressService {
                     self.mci.mci_reg_generic_output_wires[1].set(READY);
                 }
                 self.registers.dev0_csr_introute.set(0);
-                self.registers.dev0_csr_inten.set(USB_INTERRUPTS);
+                self.registers
+                    .dev0_csr_inten
+                    .set(self.driver.borrow().interrupt_mask());
             }
             Err(error) => {
                 self.fail(error);
