@@ -635,6 +635,19 @@ impl McuHwModel for ModelFpgaRealtime {
             #[cfg(not(hw_rev = "latest"))]
             base.set_subsystem_reset(false);
         }
+        // The subsystem is still in reset, so the OTP controller has not read the seed that
+        // the base model wrote.
+        #[cfg(hw_rev = "latest")]
+        if params.blank_uds_seed {
+            use caliptra_mcu_registers_generated::fuses::{
+                SECRET_MANUF_PARTITION_BYTE_OFFSET, SECRET_MANUF_PARTITION_BYTE_SIZE,
+            };
+            let mut otp_data = base.otp_slice().to_vec();
+            otp_data[SECRET_MANUF_PARTITION_BYTE_OFFSET
+                ..SECRET_MANUF_PARTITION_BYTE_OFFSET + SECRET_MANUF_PARTITION_BYTE_SIZE]
+                .fill(0);
+            base.otp_slice().copy_from_slice(&otp_data);
+        }
         // The first boot starts here. Resetting the subsystem again once the MCU ROM runs
         // can cut one of its bus transactions short, and its next bus access then hangs.
         #[cfg(hw_rev = "latest")]
