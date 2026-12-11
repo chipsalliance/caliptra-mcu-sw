@@ -29,6 +29,8 @@ pub(crate) struct StressService {
     registers: StaticRef<usb_combo::regs::UsbCombo>,
     deferred_call: DeferredCall,
     reconnecting: Cell<bool>,
+    #[cfg(feature = "test-usb-stress-mcu1-htg940")]
+    startup_deadline: u64,
 }
 
 impl StressService {
@@ -45,7 +47,20 @@ impl StressService {
     }
 
     fn start_requested(&self) -> bool {
-        #[cfg(feature = "test-usb-stress-dev0-htg940")]
+        #[cfg(feature = "test-usb-stress-mcu1-htg940")]
+        {
+            let shared = unsafe { &*(0xa420_0000 as *const usb_combo::regs::UsbCombo) };
+            let primary = unsafe { &*(0xa800_0000 as *const mci::regs::Mci) };
+            primary.mci_reg_generic_output_wires[1].get() == READY
+                && shared.hub_control.get() & 0x10001 == 0x10001
+                && shared
+                    .recovery_caliptra_ctrl
+                    .is_set(usb_combo::bits::CaliptraCtrl::OcpPathDisable)
+        }
+        #[cfg(all(
+            feature = "test-usb-stress-dev0-htg940",
+            not(feature = "test-usb-stress-mcu1-htg940")
+        ))]
         {
             true
         }
@@ -99,6 +114,11 @@ impl AlarmClient for StressService {
         let result = if self.start_requested() {
             self.driver.borrow_mut().initialize()
         } else {
+            #[cfg(feature = "test-usb-stress-mcu1-htg940")]
+            if caliptra_mcu_romtime::mcycle() >= self.startup_deadline {
+                self.fail(caliptra_mcu_usb_common::UsbError::VbusTimeout);
+                return;
+            }
             self.schedule();
             return;
         };
@@ -137,23 +157,39 @@ impl DeferredCallClient for StressService {
 /// Call once during kernel boot, before alarm dispatch begins.
 pub(crate) unsafe fn start(
     mux: &'static MuxAlarm<'static, InternalTimers<'static>>,
-    peripherals: &'static crate::interrupts::FpgaPeripherals<'static>,
+    service_slot: &'static kernel::utilities::cells::OptionalCell<&'static StressService>,
 ) {
     static mut BUFFERS: UsbStressBuffers = UsbStressBuffers::new();
     let alarm = kernel::static_init!(TestAlarm, TestAlarm::new(mux));
     alarm.setup();
     let params = UsbParams {
-        shared_phy_owner: true,
-        registers: unsafe { StaticRef::new(0xa420_0000 as *const _) },
-        packet_memory: unsafe { StaticRef::new(0xa430_0000 as *const _) },
+        shared_phy_owner: !cfg!(feature = "test-usb-stress-mcu1-htg940"),
+        registers: unsafe {
+            StaticRef::new(if cfg!(feature = "test-usb-stress-mcu1-htg940") {
+                0xa440_0000usize
+            } else {
+                0xa420_0000usize
+            } as *const _)
+        },
+        packet_memory: unsafe {
+            StaticRef::new(if cfg!(feature = "test-usb-stress-mcu1-htg940") {
+                0xa450_0000usize
+            } else {
+                0xa430_0000usize
+            } as *const _)
+        },
         vendor_id: 0x0424,
-        product_id: 0x0007,
+        product_id: if cfg!(feature = "test-usb-stress-mcu1-htg940") {
+            0x0008
+        } else {
+            0x0007
+        },
         device_revision: 0x0102,
         self_powered: true,
         max_power_2ma: 0,
         remote_wakeup: false,
         force_full_speed: false,
-        enable_hub: true,
+        enable_hub: !cfg!(feature = "test-usb-stress-mcu1-htg940"),
         enable_logs: true,
         poll_limit: 1_000_000,
     };
@@ -171,11 +207,13 @@ pub(crate) unsafe fn start(
             registers,
             deferred_call: DeferredCall::new(),
             reconnecting: Cell::new(false),
+            #[cfg(feature = "test-usb-stress-mcu1-htg940")]
+            startup_deadline: caliptra_mcu_romtime::mcycle().saturating_add(3_600_000_000),
         }
     );
     service.mci.mci_reg_generic_output_wires[1].set(0);
     DeferredCallClient::register(service);
-    peripherals.usb_stress.set(service);
+    service_slot.set(service);
     alarm.set_alarm_client(service);
     service.schedule();
 }

@@ -69,6 +69,7 @@ members = [
     "platforms/fpga/config",
     "platforms/fpga/rom",
     "platforms/fpga/runtime",
+    "platforms/fpga/mcu1-test-loader",
     "platforms/test_harness",
     "provisioning/common",
     "provisioning/fuses/fusegen",
