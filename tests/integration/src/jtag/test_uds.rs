@@ -36,7 +36,7 @@ mod test {
             otp[SECRET_MANUF_PARTITION_BYTE_OFFSET
                 ..SECRET_MANUF_PARTITION_BYTE_OFFSET + SECRET_MANUF_PARTITION_BYTE_SIZE]
                 .fill(0);
-            model.base.otp_slice().copy_from_slice(&otp);
+            model.write_otp_memory(&otp).unwrap();
             model.base.set_subsystem_reset(false);
         }
 

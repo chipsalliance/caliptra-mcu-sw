@@ -32,6 +32,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tock_registers::interfaces::{Readable, Writeable};
+use uio::UioError;
 
 const DEFAULT_AXI_PAUSER: u32 = 0x1;
 const MCU_BOOT_FSM_READY_FOR_FUSES: u32 = 7;
@@ -51,6 +52,103 @@ const CLIENT_READ_MAX_RETRIES: u32 = 5000;
 
 /// How long the model's teardown waits for the threads spawned with the emulator state.
 const HELPER_THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// UIO device and mapping index of the OTP backing RAM. `ModelFpgaSubsystem`
+/// keeps `OTP_RAM_MAPPING` private, so `ModelFpgaRealtime` repeats the value.
+const OTP_RAM_MAPPING: (usize, usize) = (0, 4);
+
+/// See caliptra-sw: model_fpga_subsystem.rs: OTP_SIZE: usize = 8192;
+const OTP_SIZE: usize = 8192;
+
+/// A mapping of the FPGA's OTP backing RAM.
+///
+/// `ModelFpgaSubsystem` gives no access to its mapping of the OTP RAM, so
+/// `ModelFpgaRealtime` maps the RAM a second time.
+///
+/// The RAM supports only 32-bit accesses, and a byte write faults with
+/// SIGBUS. `read` and `write` use volatile word accesses, so LLVM cannot
+/// replace the loops with byte accesses.
+struct OtpBackdoor {
+    words: *mut u32,
+    map_size: usize,
+}
+
+/// Errors related to the OTP backdoor.
+#[derive(Debug)]
+pub enum OtpError {
+    RamMappingFailed(UioError),
+    OtpMappingFailed(UioError),
+    InvalidWriteSize,
+    InvalidOtpSize,
+}
+
+impl core::fmt::Display for OtpError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::RamMappingFailed(e) => {
+                write!(f, "failed to read the size of the OTP RAM mapping: {e:?}")
+            }
+            Self::OtpMappingFailed(e) => write!(f, "failed to map the OTP RAM: {e:?}"),
+            Self::InvalidWriteSize => {
+                f.write_str("OTP write data does not have the size of the OTP")
+            }
+            Self::InvalidOtpSize => f.write_str("OTP RAM mapping is smaller than the OTP"),
+        }
+    }
+}
+
+impl core::error::Error for OtpError {}
+
+impl OtpBackdoor {
+    fn new(devs: &[uio::UioDevice; 2]) -> Result<Self, OtpError> {
+        let dev = &devs[OTP_RAM_MAPPING.0];
+        let map_size = dev
+            .map_size(OTP_RAM_MAPPING.1)
+            .map_err(OtpError::RamMappingFailed)?;
+
+        if map_size < OTP_SIZE {
+            return Err(OtpError::InvalidOtpSize);
+        }
+
+        let words = dev
+            .map_mapping(OTP_RAM_MAPPING.1)
+            .map_err(OtpError::OtpMappingFailed)?
+            .cast::<u32>();
+
+        Ok(Self { words, map_size })
+    }
+
+    fn read(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(OTP_SIZE);
+
+        for index in 0..OTP_SIZE / core::mem::size_of::<u32>() {
+            let word = unsafe { self.words.add(index).read_volatile() };
+            data.extend_from_slice(&word.to_ne_bytes());
+        }
+        data
+    }
+
+    fn write(&self, data: &[u8]) -> Result<(), OtpError> {
+        if data.len() != OTP_SIZE {
+            return Err(OtpError::InvalidWriteSize);
+        }
+
+        for (index, chunk) in data.chunks_exact(core::mem::size_of::<u32>()).enumerate() {
+            let word = u32::from_ne_bytes(chunk.try_into().unwrap());
+            unsafe { self.words.add(index).write_volatile(word) };
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OtpBackdoor {
+    // UIO crate doesn't provide a way to unmap memory.
+    fn drop(&mut self) {
+        unsafe {
+            nix::sys::mman::munmap(self.words as *mut libc::c_void, self.map_size).unwrap();
+        }
+    }
+}
 
 /// Explicit vendor key parameters override `otp_memory`, as on the emulator.
 fn apply_vendor_key_overrides(
@@ -102,6 +200,7 @@ impl CaliptraMmio {
 
 pub struct ModelFpgaRealtime {
     pub base: ModelFpgaSubsystem,
+    otp: OtpBackdoor,
     // TODO(timothytrippel): remove old mechanism of connecting to OpenOCD.
     openocd: Option<TcpStream>,
     i3c_port: Option<u16>,
@@ -135,6 +234,11 @@ pub struct ModelFpgaRealtime {
 impl ModelFpgaRealtime {
     pub fn primary_flash_initial_contents(&self) -> Option<&[u8]> {
         self.primary_flash_initial_contents.as_deref()
+    }
+
+    /// Overwrites the OTP backing RAM with `data`.
+    pub fn write_otp_memory(&self, data: &[u8]) -> Result<(), OtpError> {
+        self.otp.write(data)
     }
 
     fn sync_spdm_responder_readiness(&mut self) {
@@ -583,6 +687,8 @@ impl McuHwModel for ModelFpgaRealtime {
             reg.set(value);
         }
 
+        let otp = OtpBackdoor::new(&base.devs)?;
+
         // Overlay test-provided OTP fuse contents (e.g. DOT/recovery fuses) on
         // top of the standard fuses the base model already provisioned. The
         // base `new_unbooted` powers the subsystem up at the end, latching the
@@ -592,13 +698,11 @@ impl McuHwModel for ModelFpgaRealtime {
         // requested fuses, then power back up so the OTP controller latches
         // them cleanly. OTP is one-time programmable (bits only go 0->1), and
         // the DOT/vendor-secret partitions are zero in the base image, so the
-        // standard fuses are preserved. The read-modify-write goes through a
-        // heap Vec + `copy_from_slice` so LLVM emits a memcpy: byte-by-byte
-        // writes to the FPGA block RAM fault with SIGBUS.
+        // standard fuses are preserved.
         if let Some(otp_memory) = params.otp_memory {
             base.set_subsystem_reset(true);
             std::thread::sleep(Duration::from_micros(1));
-            let mut otp_data = base.otp_slice().to_vec();
+            let mut otp_data = otp.read();
             if otp_memory.len() > otp_data.len() {
                 bail!(
                     "otp_memory ({} bytes) is larger than the OTP backing memory ({} bytes)",
@@ -622,7 +726,7 @@ impl McuHwModel for ModelFpgaRealtime {
                 params.vendor_pk_hash,
                 params.vendor_pqc_type,
             );
-            base.otp_slice().copy_from_slice(&otp_data);
+            otp.write(&otp_data)?;
             base.set_subsystem_reset(false);
         }
 
@@ -691,6 +795,7 @@ impl McuHwModel for ModelFpgaRealtime {
 
         let mut m = Self {
             base,
+            otp,
 
             openocd: None,
             // TODO: start the I3C socket and hook up to the FPGA model
@@ -723,8 +828,8 @@ impl McuHwModel for ModelFpgaRealtime {
             m.write_dot_flash(dot_flash_data)?;
         }
 
-        // OTP fuse contents were already provisioned above (before boot) using
-        // the SIGBUS-safe Vec + copy_from_slice path. Do NOT write again here:
+        // OTP fuse contents were already provisioned above (before boot) with
+        // the word-wise `OtpBackdoor::write`. Do NOT write again here:
         // byte-by-byte writes to FPGA block RAM fault with SIGBUS, corrupting
         // the data (only the last byte of each 32-bit word survives).
 
@@ -891,12 +996,12 @@ impl McuHwModel for ModelFpgaRealtime {
     }
 
     fn save_otp_memory(&self, path: &Path) -> Result<()> {
-        let s = crate::vmem::write_otp_vmem_data(self.base.otp_slice())?;
+        let s = crate::vmem::write_otp_vmem_data(&self.otp.read())?;
         Ok(std::fs::write(path, s.as_bytes())?)
     }
 
     fn read_otp_memory(&self) -> Vec<u8> {
-        self.base.otp_slice().to_vec()
+        self.otp.read()
     }
 
     fn mcu_manager(&mut self) -> impl McuManager {
