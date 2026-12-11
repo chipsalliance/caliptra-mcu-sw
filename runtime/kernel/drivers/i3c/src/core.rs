@@ -5,7 +5,7 @@
 use crate::hil::I3CTargetInfo;
 use crate::hil::{RxClient, TxClient};
 use caliptra_mcu_registers_generated::i3c::bits::{
-    InterruptEnable, InterruptStatus, Status, StbyCrDeviceAddr,
+    InterruptEnable, InterruptStatus, QueueStatus, Status, StbyCrDeviceAddr, TtiDataBufferThldCtrl,
 };
 use caliptra_mcu_registers_generated::i3c::regs::I3c;
 use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
@@ -24,6 +24,25 @@ pub const MAX_IBI_PAYLOAD_LEN: usize = 4;
 pub const MAX_READ_WRITE_SIZE: usize = 256;
 #[cfg(target_arch = "riscv32")]
 const WRITE_DELAY_CYCLES: usize = 100;
+
+/// RX data threshold for [`I3CCore::enable_rx_data_threshold_drain`]: the RX data
+/// threshold interrupt (`RX_DATA_THLD_STAT`) fires once this many DWORDs are queued.
+///
+/// The hardware field `RX_DATA_THLD` holds N for a threshold of 2^(N+1) DWORDs, so only
+/// powers of two are possible; each variant's value is that N. N = 6 and 7 do not work in
+/// the i3c-core (the threshold truncates to 0) and are not offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RxDataThreshold {
+    Dwords2 = 0,
+    Dwords4 = 1,
+    Dwords8 = 2,
+    Dwords16 = 3,
+    Dwords32 = 4,
+    /// The whole 64-DWORD RX data queue: the drain starts only once the queue is full,
+    /// which leaves no margin for a write that follows back to back.
+    Dwords64 = 5,
+}
 
 register_bitfields! {
     u32,
@@ -59,6 +78,16 @@ pub struct I3CCore<'a, A: Alarm<'a>> {
     tx_desc_complete: Cell<bool>,
     max_read_len: Cell<usize>,
     max_write_len: Cell<usize>,
+
+    // RX data threshold drain (opt-in, see `enable_rx_data_threshold_drain`): ring of RX
+    // data pulled ahead of its descriptor, oldest word at `rx_stage_head`. Disabled while
+    // `rx_stage_cap` is 0.
+    rx_stage: TakeCell<'static, [u32]>,
+    rx_stage_cap: Cell<usize>,
+    rx_stage_head: Cell<usize>,
+    rx_stage_len: Cell<usize>,
+    // `RX_DATA_THLD` field value N (see `RxDataThreshold`).
+    rx_data_thld: Cell<u32>,
 }
 
 impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
@@ -83,6 +112,11 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
             tx_desc_complete: Cell::new(false),
             max_read_len: Cell::new(MAX_READ_WRITE_SIZE),
             max_write_len: Cell::new(MAX_READ_WRITE_SIZE),
+            rx_stage: TakeCell::empty(),
+            rx_stage_cap: Cell::new(0),
+            rx_stage_head: Cell::new(0),
+            rx_stage_len: Cell::new(0),
+            rx_data_thld: Cell::new(0),
         }
     }
 
@@ -98,6 +132,59 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
         self.max_write_len.set(max_write_len);
     }
 
+    /// Opts in to draining the TTI RX data queue while a private write is still arriving,
+    /// woken by the RX data threshold interrupt (`RX_DATA_THLD_STAT`).
+    ///
+    /// The i3c-core posts a private write's RX descriptor only when the write ends, but the
+    /// write's data enters the shared 64-DWORD RX data queue as it arrives. By default the
+    /// driver reads RX data only on the RX descriptor interrupt, so a controller that sends
+    /// large writes back to back (for example MCTP with an MTU near 255) overflows the
+    /// queue and the next write is truncated. With this enabled, the RX data threshold
+    /// interrupt fires once `threshold` DWORDs are queued, and the driver moves queued data
+    /// into the `staging` ring until each write's descriptor arrives. A lower threshold
+    /// leaves more queue margin for interrupt latency, at more interrupts per write.
+    /// `staging` should hold at least one largest write (`MAX_READ_WRITE_SIZE / 4` DWORDs)
+    /// plus the data that can arrive while a write is handed to the client.
+    ///
+    /// Requires an i3c-core with TTI `QUEUE_STATUS`. May be called before or after
+    /// [`Self::enable_interrupts`]. Returns `INVAL` if `staging` is empty.
+    pub fn enable_rx_data_threshold_drain(
+        &self,
+        staging: &'static mut [u32],
+        threshold: RxDataThreshold,
+    ) -> Result<(), ErrorCode> {
+        if staging.is_empty() {
+            return Err(ErrorCode::INVAL);
+        }
+        self.rx_stage_cap.set(staging.len());
+        self.rx_stage_head.set(0);
+        self.rx_stage_len.set(0);
+        self.rx_stage.replace(staging);
+        self.rx_data_thld.set(threshold as u32);
+        if self
+            .registers
+            .tti_interrupt_enable
+            .is_set(InterruptEnable::RxDescStatEn)
+        {
+            self.arm_rx_data_threshold();
+        }
+        Ok(())
+    }
+
+    fn rx_data_threshold_drain(&self) -> bool {
+        self.rx_stage_cap.get() != 0
+    }
+
+    /// Programs `RX_DATA_THLD` and enables its interrupt (RX data threshold drain only).
+    fn arm_rx_data_threshold(&self) {
+        self.registers
+            .tti_tti_data_buffer_thld_ctrl
+            .modify(TtiDataBufferThldCtrl::RxDataThld.val(self.rx_data_thld.get()));
+        self.registers
+            .tti_interrupt_enable
+            .modify(InterruptEnable::RxDataThldStatEn::SET);
+    }
+
     pub fn init(&'static self) {
         // Most of the I3C setup is done by the ROM.
         self.alarm.setup();
@@ -106,11 +193,70 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
 
     pub fn enable_interrupts(&self) {
         caliptra_mcu_romtime::println!("[mcu-runtime-i3c] Enabling I3C interrupts");
+        if self.rx_data_threshold_drain() {
+            self.arm_rx_data_threshold();
+        }
         self.registers.tti_interrupt_enable.modify(
             InterruptEnable::RxDescStatEn::SET
                 + InterruptEnable::IbiDoneEn::SET
                 + InterruptEnable::TxDescCompleteEn::SET,
         );
+    }
+
+    /// RX data threshold drain only: moves every DWORD currently in the TTI RX data queue
+    /// into the staging ring. A no-op when the drain is not enabled.
+    ///
+    /// Stops early when the ring is full; the RX data threshold interrupt is then masked
+    /// (it would otherwise fire again on the next word) until descriptors free space.
+    fn rx_stage_pull(&self) {
+        let cap = self.rx_stage_cap.get();
+        if cap == 0 {
+            return;
+        }
+        loop {
+            let len = self.rx_stage_len.get();
+            if len >= cap {
+                self.registers
+                    .tti_interrupt_enable
+                    .modify(InterruptEnable::RxDataThldStatEn::CLEAR);
+                break;
+            }
+            if self
+                .registers
+                .tti_queue_status
+                .is_set(QueueStatus::RxDataQueueEmpty)
+            {
+                break;
+            }
+            let word = self.registers.tti_rx_data_port.get();
+            let idx = (self.rx_stage_head.get() + len) % cap;
+            self.rx_stage.map(|stage| stage[idx] = word);
+            self.rx_stage_len.set(len + 1);
+        }
+    }
+
+    /// True while an RX descriptor waits: either the queue reports one, or the interrupt
+    /// status sampled by the caller still flags RX_DESC_STAT.
+    fn rx_desc_pending(&self, sampled: LocalRegisterCopy<u32, InterruptStatus::Register>) -> bool {
+        !self
+            .registers
+            .tti_queue_status
+            .is_set(QueueStatus::RxDescQueueEmpty)
+            || sampled.read(InterruptStatus::RxDescStat) != 0
+    }
+
+    /// Next RX data word in arrival order: staged words first, then the RX data queue.
+    /// Without the RX data threshold drain nothing is staged, so this reads the queue.
+    fn rx_next_word(&self) -> u32 {
+        let len = self.rx_stage_len.get();
+        if len == 0 {
+            return self.registers.tti_rx_data_port.get();
+        }
+        let head = self.rx_stage_head.get();
+        let word = self.rx_stage.map(|stage| stage[head]).unwrap_or(0);
+        self.rx_stage_head.set((head + 1) % self.rx_stage_cap.get());
+        self.rx_stage_len.set(len - 1);
+        word
     }
 
     pub fn disable_interrupts(&self) {
@@ -133,6 +279,10 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
                 self.tx_desc_complete.set(true);
                 self.try_complete_tx();
             }
+            if self.rx_data_threshold_drain() {
+                self.handle_rx_with_threshold_drain(tti_interrupts);
+                return;
+            }
             // There is a pending Write Transaction. Software should read data from the RX Descriptor Queue and the RX Data Queue
             while tti_interrupts.read(InterruptStatus::RxDescStat) != 0 {
                 if !self.handle_incoming_write() {
@@ -143,13 +293,60 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
         }
     }
 
+    /// RX interrupt handling with the RX data threshold drain enabled.
+    fn handle_rx_with_threshold_drain(
+        &self,
+        mut tti_interrupts: LocalRegisterCopy<u32, InterruptStatus::Register>,
+    ) {
+        // Drain RX data that has arrived so far, including data of a write that is still
+        // in progress (its descriptor is posted only when it ends).
+        if tti_interrupts.read(InterruptStatus::RxDataThldStat) != 0 {
+            self.registers
+                .tti_interrupt_status
+                .write(InterruptStatus::RxDataThldStat::SET);
+        }
+        // Draining can take milliseconds on slow targets, and a write may end (posting its
+        // descriptor) while we drain; that event is not re-signalled once we are in the
+        // handler. So re-check the queues themselves, not the interrupt status sampled on
+        // entry, and repeat until no descriptor is left.
+        loop {
+            // Re-arm the RX data threshold interrupt once descriptors have freed ring space
+            // (rx_stage_pull masks it when the ring fills).
+            if self.rx_stage_len.get() < self.rx_stage_cap.get() {
+                self.registers
+                    .tti_interrupt_enable
+                    .modify(InterruptEnable::RxDataThldStatEn::SET);
+            }
+            self.rx_stage_pull();
+            if !self.rx_desc_pending(tti_interrupts) {
+                return;
+            }
+            while self.rx_desc_pending(tti_interrupts) {
+                if self.handle_incoming_write() {
+                    tti_interrupts = self.registers.tti_interrupt_status.extract();
+                } else if self.retry_incoming_write.get() {
+                    // No receive buffer: the retry alarm calls handle_interrupt again.
+                    return;
+                } else {
+                    // Empty descriptor, already popped. Reading it cleared RX_DESC_STAT,
+                    // so a descriptor queued behind it raises no new interrupt: go on
+                    // with QUEUE_STATUS alone. RX_DESC_STAT is not trusted here because a
+                    // read of the empty queue returns 0 without clearing it, so a stale
+                    // RX_DESC_STAT would spin.
+                    tti_interrupts = LocalRegisterCopy::new(0);
+                }
+            }
+        }
+    }
+
     fn set_alarm(&self, ticks: u32) {
         let now = self.alarm.now();
         self.alarm.set_alarm(now, ticks.into());
     }
 
     // called when TTI has a private Write with data for us to grab
-    // Returns false if we could not process the write (e.g., no buffer available)
+    // Returns false if no buffer is available (retry_incoming_write is then set) or the
+    // descriptor has no data (it is still popped from the queue)
     pub fn handle_incoming_write(&self) -> bool {
         self.retry_incoming_write.set(false);
         if self.rx_buffer.is_none() {
@@ -182,7 +379,7 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
         // transport: a coincidental PEC match could otherwise accept it.
         let mut output = rx_buffer.iter_mut();
         for i in (0..len).step_by(4) {
-            let data = self.registers.tti_rx_data_port.get().to_le_bytes();
+            let data = self.rx_next_word().to_le_bytes();
             if valid {
                 let count = (len - i).min(4);
                 for (destination, byte) in output.by_ref().take(count).zip(data) {
@@ -197,6 +394,9 @@ impl<'a, A: Alarm<'a>> I3CCore<'a, A> {
             return true;
         }
 
+        // RX data threshold drain: make room before the (slow) upper-layer hand-off while
+        // the next write streams in. A no-op otherwise.
+        self.rx_stage_pull();
         self.rx_client.map(|client| {
             client.receive_write(rx_buffer, len);
         });
