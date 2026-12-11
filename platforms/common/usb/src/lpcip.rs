@@ -11,7 +11,7 @@ use zerocopy::IntoBytes;
 #[cfg(feature = "test-stress")]
 mod stress;
 #[cfg(feature = "test-stress")]
-pub use stress::UsbStressDriver;
+pub use stress::{UsbStressBuffers, UsbStressDriver};
 
 const PACKET_SIZE: usize = 64;
 const SETUP_OFFSET: usize = 0x100;
