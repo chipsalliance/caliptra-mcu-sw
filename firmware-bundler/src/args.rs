@@ -134,6 +134,13 @@ pub struct BuildArgs {
     #[arg(long)]
     pub rom_features: Option<String>,
 
+    /// If specified, extra rustc flags for the ROM binary and every crate it depends on.  They are
+    /// appended to whichever variable Cargo reads: `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS` if
+    /// either is set, otherwise `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`, which Cargo appends after the
+    /// target's configured rustflags (`.cargo/config.toml`).  Runtime binaries are not affected.
+    #[arg(long, allow_hyphen_values = true)]
+    pub rom_rustflags: Option<String>,
+
     /// If specified the features to enable for the runtime binaries (kernel and apps) being
     /// compiled.  Multiple features can be specified as follows: `feature_a,feature_b,etc...`.
     #[arg(long)]

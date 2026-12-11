@@ -3,8 +3,8 @@
 # Default (`release` profile) bundler manifest for the emulator example-app
 # build.  Uses the constrained 512 KB SRAM layout that mirrors the real device,
 # paired with the `release` cargo feature (auto-enabled by `xtask runtime-build
-# --profile release`).  See `example-app-devel.toml` for the larger 1 MB
-# devel-time layout.
+# --profile release`).  See `example-app-devel.toml` for the larger
+# (0xF_6000 bytes) devel-time layout.
 
 [platform]
 name = "emulator-example-app"
@@ -15,7 +15,7 @@ storage_size = 0x1000
 
 [platform.rom]
 offset = 0x8000_0000
-size = 0x1_0000
+size = 0x2_0000
 
 [platform.runtime_memory]
 sram = { offset = 0x4000_0000, size = 0x8_0000 }
@@ -27,6 +27,12 @@ size = 0x3C00
 [platform.handoff]
 offset = 0x50003C00
 size = 1024
+
+# The `.patch_funcs` window in the MCI ROM Patch SRAM (MCI base 0x2100_0000 +
+# patch SRAM offset 0x20_0000 + 0x48) used for ROM replacement functions.
+[platform.rom_patch_funcs]
+offset = 0x2120_0048
+size = 0x400
 
 # This section is optional.
 [rom]

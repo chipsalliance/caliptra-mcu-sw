@@ -130,7 +130,7 @@ enum Commands {
         #[arg(long, default_missing_value = "caliptra-mcu-bare-metal", num_args = 0..=1)]
         bare_metal: Option<String>,
 
-        /// Cargo profile to build with.  Default: `devel` (1 MB SRAM, all
+        /// Cargo profile to build with.  Default: `devel` (0xF_6000-byte SRAM, all
         /// debug components present, `release` cargo feature OFF — suitable for
         /// live debugging and dev-time iteration).  Use `--profile release`
         /// for the constrained 512 KB SRAM layout that mirrors the real
@@ -739,8 +739,8 @@ fn main() {
                 // `println!`, DebugWriter, Console, LowLevelDebug, and
                 // ProcessConsole.  The bundler also uses the default 512 KB SRAM
                 // platform manifest.  The default `devel` profile keeps all of
-                // those for live-debugging-friendly builds with the 1 MB SRAM
-                // layout.
+                // those for live-debugging-friendly builds with the larger
+                // (0xF_6000 bytes) SRAM layout.
                 let mut features: Vec<&str> = features.iter().map(|x| x.as_str()).collect();
                 if profile == "release" && !features.contains(&"release") {
                     features.push("release");

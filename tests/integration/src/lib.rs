@@ -80,6 +80,7 @@ mod test {
     use caliptra_mcu_emulator_periph::TapDevice;
     use caliptra_mcu_hw_model::{DefaultHwModel, Fuses, InitParams, McuHwModel, McuManager};
     use caliptra_mcu_testing_common::{i3c::DynamicI3cAddress, DeviceLifecycle, EmulatorState};
+    use caliptra_ureg::MmioMut;
     use random_port::PortPicker;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::AtomicU32;
@@ -160,6 +161,10 @@ mod test {
         pub example_app: bool,
         /// Cargo profile to use for a from-source runtime build.
         pub profile: Option<&'a str>,
+        /// `(address, bytes)` pairs written over the model's bus after the model
+        /// is created and before it boots, e.g. a ROM patch blob in MCU SRAM or
+        /// a preloaded MCI ROM Patch SRAM. Each length must be a multiple of 4.
+        pub sram_preload: Vec<(u32, Vec<u8>)>,
         /// Override the Caliptra firmware SVN. Forces a from-source
         /// Caliptra FW + SoC manifest build (ignoring any prebuilt
         /// Caliptra FW) so the reported `FW_INFO.fw_svn` is known. Only
@@ -209,6 +214,7 @@ mod test {
                 seeded_log_entries: None,
                 example_app: false,
                 profile: None,
+                sram_preload: Vec::new(),
                 caliptra_svn: None,
                 unprovisioned_idevid_otp: false,
                 capture_mcu_exit: false,
@@ -302,7 +308,7 @@ mod test {
         }
     }
 
-    fn compile_rom(feature: &str) -> PathBuf {
+    pub(crate) fn compile_rom(feature: &str) -> PathBuf {
         let requested_feature = feature;
         let feature = if TEST_HW_REVISION == "2.1.0" {
             if feature.is_empty() {
@@ -358,7 +364,7 @@ mod test {
         let name = format!("runtime{}-{}.bin", feature_name, platform);
 
         // `MCU_TEST_PROFILE` opt-in: lets a developer switch the
-        // test firmware build between `devel` (default; 1 MB SRAM,
+        // test firmware build between `devel` (default; 0xF_6000-byte SRAM,
         // debug components present) and `release` (512 KB SRAM,
         // debug stripped) without code churn. Mirrors xtask's
         // semantics: when the caller asks for `release`, also enable
@@ -945,7 +951,7 @@ mod test {
             params.seeded_log_entries,
         );
 
-        caliptra_mcu_hw_model::new(InitParams {
+        let mut hw = caliptra_mcu_hw_model::new_unbooted(InitParams {
             fuses: Fuses {
                 fuse_pqc_key_type: params.vendor_pqc_type.map(|t| t as u32).unwrap_or(0),
                 vendor_pk_hash,
@@ -986,7 +992,27 @@ mod test {
             capture_mcu_exit: params.capture_mcu_exit,
             ..Default::default()
         })
-        .unwrap()
+        .unwrap();
+        for (addr, bytes) in &params.sram_preload {
+            write_words(&mut hw, *addr, bytes);
+        }
+        hw.boot().unwrap();
+        hw
+    }
+
+    /// Writes `bytes` as 32-bit words at bus address `addr` (MCU SRAM, MCI ROM Patch SRAM, ...).
+    pub(crate) fn write_words(hw: &mut DefaultHwModel, addr: u32, bytes: &[u8]) {
+        assert!(
+            bytes.len().is_multiple_of(4),
+            "SRAM preload must be whole words"
+        );
+        let mut mcu = hw.mcu_manager();
+        let mmio = mcu.mmio_mut();
+        for (i, word) in bytes.chunks_exact(4).enumerate() {
+            let word = u32::from_le_bytes(word.try_into().unwrap());
+            // SAFETY: the model's bus decodes the address.
+            unsafe { mmio.write_volatile((addr as usize + i * 4) as *mut u32, word) };
+        }
     }
 
     pub(crate) fn write_valid_partition_table_for_runtime_flash_load(flash: &mut Vec<u8>) {

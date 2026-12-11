@@ -1,9 +1,10 @@
 # Licensed under the Apache-2.0 license
 #
 # Devel-time (`devel` profile) bundler manifest for the emulator user-app
-# build.  Uses a larger 1 MB SRAM layout (vs the 512 KB shipping layout in
-# `user-app.toml`) so debug-only Tock components fit alongside the kernel +
-# app, and is paired with the default cargo features (without the `release` cargo feature).  Selected by
+# build.  Uses a larger SRAM layout (0xF_6000 bytes of the 1 MiB MCU SRAM, vs
+# the 512 KB shipping layout in `user-app.toml`) so debug-only Tock components
+# fit alongside the kernel + app, and is paired with the default cargo features
+# (without the `release` cargo feature).  Selected by
 # `xtask runtime-build --profile devel` and `xtask runtime`.
 # DCCM and the handoff region match the release layout.
 
@@ -16,10 +17,12 @@ storage_size = 0x1000
 
 [platform.rom]
 offset = 0x8000_0000
-size = 0x1_0000
+size = 0x2_0000
 
 [platform.runtime_memory]
-sram = { offset = 0x4000_0000, size = 0x10_0000 }
+# Stops short of the end of the 1 MiB MCU SRAM: 0x400F_6000.. holds the ROM patch
+# blob stand-in, which the ROM reads on every pass, so the runtime must not use it.
+sram = { offset = 0x4000_0000, size = 0xF_6000 }
 
 [platform.dccm]
 offset = 0x5000_0000
@@ -28,6 +31,12 @@ size = 0x3C00
 [platform.handoff]
 offset = 0x5000_3C00
 size = 1024
+
+# The `.patch_funcs` window in the MCI ROM Patch SRAM (MCI base 0x2100_0000 +
+# patch SRAM offset 0x20_0000 + 0x48) used for ROM replacement functions.
+[platform.rom_patch_funcs]
+offset = 0x2120_0048
+size = 0x400
 
 # This section is optional.
 [rom]

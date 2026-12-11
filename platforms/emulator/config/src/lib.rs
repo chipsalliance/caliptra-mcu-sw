@@ -7,7 +7,7 @@ use caliptra_mcu_config::{McuMemoryMap, McuStraps, MemoryRegionType};
 
 pub const EMULATOR_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     rom_offset: 0x8000_0000,
-    rom_size: 64 * 1024,
+    rom_size: 128 * 1024,
     rom_stack_size: 0x2f00,
     rom_estack_size: 0x100,
     rom_properties: MemoryRegionType::MEMORY,
@@ -17,7 +17,8 @@ pub const EMULATOR_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     dccm_properties: MemoryRegionType::MEMORY,
 
     sram_offset: 0x4000_0000,
-    // 1 MB SRAM declared.  Default `devel` builds use the full region; `release`
+    // 1 MiB SRAM declared.  Default `devel` builds use the lower 0xF_6000 bytes (the
+    // top holds the ROM patch blob stand-in at 0x400F_6000); `release`
     // builds (selected by `xtask runtime-build --profile release`) use a linker
     // layout that fits in the lower 512 KB to mirror the real device.  Setting
     // the const to the larger value covers both cases at runtime — the release
