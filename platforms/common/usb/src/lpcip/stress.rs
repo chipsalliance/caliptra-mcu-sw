@@ -13,6 +13,13 @@
 //! numbers/types and alternate. Capability bit 4 advertises this layout.
 //! Optional tracing uses OUT 0x64 (0=start/clear, 1=stop), IN 0x65
 //! (wValue=record index) and IN 0x66 (metadata); records freeze at capacity.
+//!
+//! Capability bit 5 adds a separate trailing EP1 ISO loopback alternate
+//! (86 at full limits), leaving the 84 sweep profiles unchanged. ISO uses
+//! T=1/RF=TR=0 with no toggle-reset handshake or halt. IN 0x68 returns version,
+//! ISO alternate, u16 packet/received sizes, ready/active bytes and u32 OUT/IN
+//! counts (16 bytes, little-endian). Schedule OUT, poll ready, then IN; this
+//! is a one-packet echo, not streaming/high-bandwidth qualification.
 
 use super::*;
 use tock_registers::interfaces::ReadWriteable;
@@ -36,11 +43,19 @@ const ENDPOINT_TYPE: u32 = 1 << 26;
 const INTERRUPT_TYPE: u32 = ENDPOINT_TYPE | (1 << 27);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
+enum TransferType {
+    Isochronous = 1,
+    Bulk = 2,
+    Interrupt = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct EndpointProfile {
     out: u8,
     input: u8,
-    out_interrupt: bool,
-    in_interrupt: bool,
+    out_type: TransferType,
+    in_type: TransferType,
 }
 
 impl EndpointProfile {
@@ -53,13 +68,27 @@ impl EndpointProfile {
     const DEFAULT: Self = Self {
         out: 1,
         input: 1,
-        out_interrupt: false,
-        in_interrupt: false,
+        out_type: TransferType::Bulk,
+        in_type: TransferType::Bulk,
     };
+
+    const ISO_LOOPBACK: Self = Self {
+        out: 1,
+        input: 1,
+        out_type: TransferType::Isochronous,
+        in_type: TransferType::Isochronous,
+    };
+
+    fn iso_alternate(physical: u32) -> u8 {
+        (2 + 4 * (Self::pair_count(physical) + physical / 2)) as u8
+    }
 
     fn for_alternate(alternate: u8, physical: u32) -> Option<Self> {
         if alternate <= 1 {
             return Some(Self::DEFAULT);
+        }
+        if physical >= 2 && alternate == Self::iso_alternate(physical) {
+            return Some(Self::ISO_LOOPBACK);
         }
         let in_max = physical / 2;
         let index = u32::from(alternate - 2);
@@ -77,15 +106,31 @@ impl EndpointProfile {
             return Some(Self {
                 out: endpoint as u8,
                 input: endpoint as u8,
-                out_interrupt: same_index & 2 != 0,
-                in_interrupt: same_index & 1 != 0,
+                out_type: if same_index & 2 != 0 {
+                    TransferType::Interrupt
+                } else {
+                    TransferType::Bulk
+                },
+                in_type: if same_index & 1 != 0 {
+                    TransferType::Interrupt
+                } else {
+                    TransferType::Bulk
+                },
             });
         }
         Some(Self {
             out: (index / 4 * 2 + 1) as u8,
             input: (index / 4 * 2 + 2) as u8,
-            out_interrupt: index & 2 != 0,
-            in_interrupt: index & 1 != 0,
+            out_type: if index & 2 != 0 {
+                TransferType::Interrupt
+            } else {
+                TransferType::Bulk
+            },
+            in_type: if index & 1 != 0 {
+                TransferType::Interrupt
+            } else {
+                TransferType::Bulk
+            },
         })
     }
 }
@@ -124,12 +169,37 @@ enum ControlStage {
     StatusIn(ControlAction),
 }
 
+/// Caller-owned software buffers. Initialize statically to avoid startup stack temporaries.
+pub struct UsbStressBuffers {
+    data: [u8; RESPONSE_MAX],
+    stored: [u8; CONTROL_MAX],
+    sink_data: [u8; BULK_MAX],
+    trace: [[u32; TRACE_WORDS]; TRACE_CAPACITY],
+}
+
+impl UsbStressBuffers {
+    pub const fn new() -> Self {
+        Self {
+            data: [0; RESPONSE_MAX],
+            stored: [0; CONTROL_MAX],
+            sink_data: [0; BULK_MAX],
+            trace: [[0; TRACE_WORDS]; TRACE_CAPACITY],
+        }
+    }
+}
+
+impl Default for UsbStressBuffers {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Source/sink and loopback personality, independent of OCP recovery.
 pub struct UsbStressDriver {
     driver: LpcipUsbDriver,
     control: ControlStage,
-    data: [u8; RESPONSE_MAX],
-    stored: [u8; CONTROL_MAX],
+    data: &'static mut [u8; RESPONSE_MAX],
+    stored: &'static mut [u8; CONTROL_MAX],
     stored_length: usize,
     alternate: u8,
     mode: u8,
@@ -139,22 +209,28 @@ pub struct UsbStressDriver {
     in_length: usize,
     loopback_pending: bool,
     counters: [u32; 4],
-    sink_data: [u8; BULK_MAX],
+    sink_data: &'static mut [u8; BULK_MAX],
     sink_length: usize,
     source_length: usize,
     profile: EndpointProfile,
-    trace: [[u32; TRACE_WORDS]; TRACE_CAPACITY],
+    trace: &'static mut [[u32; TRACE_WORDS]; TRACE_CAPACITY],
     trace_count: usize,
     trace_enabled: bool,
 }
 
 impl UsbStressDriver {
-    pub const fn new(params: UsbParams) -> Self {
+    pub const fn new(params: UsbParams, buffers: &'static mut UsbStressBuffers) -> Self {
+        let UsbStressBuffers {
+            data,
+            stored,
+            sink_data,
+            trace,
+        } = buffers;
         Self {
             driver: LpcipUsbDriver::new(params),
             control: ControlStage::Idle,
-            data: [0; RESPONSE_MAX],
-            stored: [0; CONTROL_MAX],
+            data,
+            stored,
             stored_length: 0,
             alternate: 0,
             mode: 0,
@@ -164,11 +240,11 @@ impl UsbStressDriver {
             in_length: 0,
             loopback_pending: false,
             counters: [0; 4],
-            sink_data: [0; BULK_MAX],
+            sink_data,
             sink_length: 0,
             source_length: BULK_MAX,
             profile: EndpointProfile::DEFAULT,
-            trace: [[0; TRACE_WORDS]; TRACE_CAPACITY],
+            trace,
             trace_count: 0,
             trace_enabled: false,
         }
@@ -269,8 +345,11 @@ impl UsbStressDriver {
     }
 
     fn alternate_count(&self) -> u8 {
-        2 + EndpointProfile::pair_count(self.physical_endpoints()) as u8 * 4
-            + (self.physical_endpoints() / 2) as u8 * 4
+        if self.physical_endpoints() >= 2 {
+            EndpointProfile::iso_alternate(self.physical_endpoints()) + 1
+        } else {
+            2
+        }
     }
 
     fn configuration_descriptor(&mut self, kind: u8) -> usize {
@@ -323,17 +402,25 @@ impl UsbStressDriver {
                 7,
                 5,
                 profile.out,
-                if profile.out_interrupt { 3 } else { 2 },
+                profile.out_type as u8,
                 lo,
                 hi,
-                if profile.out_interrupt { 4 } else { 0 },
+                if profile.out_type != TransferType::Bulk {
+                    4
+                } else {
+                    0
+                },
                 7,
                 5,
                 profile.input | 0x80,
-                if profile.in_interrupt { 3 } else { 2 },
+                profile.in_type as u8,
                 lo,
                 hi,
-                if profile.in_interrupt { 4 } else { 0 },
+                if profile.in_type != TransferType::Bulk {
+                    4
+                } else {
+                    0
+                },
             ]);
         }
         length
@@ -387,15 +474,15 @@ impl UsbStressDriver {
     }
 
     fn endpoint_type_bits(&self, input: bool) -> u32 {
-        let interrupt = if input {
-            self.profile.in_interrupt
+        let kind = if input {
+            self.profile.in_type
         } else {
-            self.profile.out_interrupt
+            self.profile.out_type
         };
-        if interrupt {
-            INTERRUPT_TYPE
-        } else {
-            0
+        match kind {
+            TransferType::Bulk => 0,
+            TransferType::Interrupt => INTERRUPT_TYPE,
+            TransferType::Isochronous => ENDPOINT_TYPE,
         }
     }
 
@@ -429,7 +516,7 @@ impl UsbStressDriver {
     }
 
     fn start_toggle_reset(&mut self, input: bool) -> Result<(), UsbError> {
-        if self.endpoint_type_bits(input) == 0 {
+        if self.endpoint_type_bits(input) != INTERRUPT_TYPE {
             return Ok(());
         }
         self.cancel_bulk_endpoint(input)?;
@@ -651,6 +738,11 @@ impl UsbStressDriver {
                 self.profile = EndpointProfile::for_alternate(alternate, self.physical_endpoints())
                     .ok_or(UsbError::UnsupportedRequest)?;
                 self.alternate = alternate;
+                if self.profile == EndpointProfile::ISO_LOOPBACK {
+                    self.mode = 1;
+                    self.counters = [0; 4];
+                    self.sink_length = 0;
+                }
                 if alternate != 0 {
                     self.start_toggle_reset(false)?;
                     self.start_toggle_reset(true)?;
@@ -674,7 +766,7 @@ impl UsbStressDriver {
                         }
                         self.loopback_pending = false;
                     }
-                } else if self.endpoint_type_bits(input) != 0 {
+                } else if self.endpoint_type_bits(input) == INTERRUPT_TYPE {
                     self.start_toggle_reset(input)?;
                 } else if self.halted[direction] {
                     self.driver
@@ -779,6 +871,7 @@ impl UsbStressDriver {
             (2, operation @ (1 | 3))
                 if configured
                     && self.alternate != 0
+                    && self.profile != EndpointProfile::ISO_LOOPBACK
                     && value == 0
                     && (index == u16::from(self.endpoint(false))
                         || index == u16::from(self.endpoint(true)))
@@ -815,7 +908,7 @@ impl UsbStressDriver {
                     (packet >> 8) as u8,
                     0,
                     4,
-                    0x1f,
+                    0x3f,
                     0,
                     0,
                     0,
@@ -843,11 +936,25 @@ impl UsbStressDriver {
                     (count / 2) as u8,
                     self.profile.out,
                     self.profile.input,
-                    if self.profile.out_interrupt { 3 } else { 2 },
-                    if self.profile.in_interrupt { 3 } else { 2 },
+                    self.profile.out_type as u8,
+                    self.profile.in_type as u8,
                     self.alternate,
                 ]);
                 return Ok(Response::Read(8));
+            }
+            (0xc0, 0x68) if configured && value == 0 && index == 0 => {
+                let active = self.profile == EndpointProfile::ISO_LOOPBACK;
+                let packet = self.packet_size() as u16;
+                self.data[..16].fill(0);
+                self.data[0] = 1;
+                self.data[1] = EndpointProfile::iso_alternate(self.physical_endpoints());
+                self.data[2..4].copy_from_slice(&packet.to_le_bytes());
+                self.data[4..6].copy_from_slice(&(self.sink_length as u16).to_le_bytes());
+                self.data[6] = u8::from(active && self.loopback_pending && self.armed[1]);
+                self.data[7] = u8::from(active);
+                self.data[8..12].copy_from_slice(&self.counters[2].to_le_bytes());
+                self.data[12..16].copy_from_slice(&self.counters[3].to_le_bytes());
+                return Ok(Response::Read(16));
             }
             (0x40, 0x64) if configured && value <= 1 && index == 0 && length == 0 => {
                 return Ok(Response::Status(ControlAction::Trace(value == 0)));

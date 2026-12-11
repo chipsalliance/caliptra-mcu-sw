@@ -551,13 +551,23 @@ fn test_fpga_usb_stress_dev0_endpoint_sweep() -> Result<()> {
     let expected_profiles = 4 * (different_pairs + in_max);
     let configuration = fixture.configuration_descriptor(2)?;
     ensure!(
-        configuration.len() == 18 + (expected_profiles + 1) * 23,
+        configuration.len() == 18 + (expected_profiles + 2) * 23,
         "configuration does not advertise all supported sweep profiles"
     );
     let mut profiles = Vec::new();
     let mut combinations = [0usize; 4];
     let mut same_number = 0;
-    for (index, block) in configuration[41..].chunks_exact(23).enumerate() {
+    let iso = &configuration[configuration.len() - 23..];
+    ensure!(
+        iso[3] == u8::try_from(expected_profiles + 2)?
+            && iso[11..13] == [1, 1]
+            && iso[18..20] == [0x81, 1],
+        "missing separate ISO profile"
+    );
+    for (index, block) in configuration[41..configuration.len() - 23]
+        .chunks_exact(23)
+        .enumerate()
+    {
         let alternate = u8::try_from(index + 2)?;
         ensure!(
             block[..9] == [9, 4, 0, alternate, 2, 255, 0, 0, 1],
@@ -726,7 +736,7 @@ fn test_fpga_usb_stress_dev0_chapter9() -> Result<()> {
     let out_max = usize::from(profile[1]);
     let in_max = usize::from(profile[2]);
     let different_pairs = out_max.div_ceil(2).min(in_max / 2);
-    let alternate_count = 2 + 4 * (different_pairs + in_max);
+    let alternate_count = 3 + 4 * (different_pairs + in_max);
     ensure!(
         tree.len() == 18 + (alternate_count - 1) * 23,
         "incomplete sweep configuration"
@@ -755,9 +765,10 @@ fn test_fpga_usb_stress_dev0_chapter9() -> Result<()> {
                     && (endpoint[2] & 0x80 != 0) == input
                     && endpoint[2] & 0x70 == 0
                     && (1..=maximum).contains(&usize::from(endpoint[2] & 0x0f))
-                    && matches!(endpoint[3], 2 | 3)
+                    && (matches!(endpoint[3], 2 | 3)
+                        || (alternate == alternate_count - 1 && endpoint[3] == 1))
                     && u16::from_le_bytes([endpoint[4], endpoint[5]]) == 512
-                    && endpoint[6] == if endpoint[3] == 3 { 4 } else { 0 },
+                    && endpoint[6] == if endpoint[3] != 2 { 4 } else { 0 },
                 "invalid data endpoint descriptor in alternate {alternate}: {endpoint:02x?}"
             );
         }

@@ -6,7 +6,7 @@ compile_error!("USB kernel stress tests require latest hardware");
 use caliptra_mcu_registers_generated::{mci, usb_combo};
 use caliptra_mcu_romtime::StaticRef;
 use caliptra_mcu_tock_veer::timers::InternalTimers;
-use caliptra_mcu_usb_common::{UsbParams, UsbPoll, UsbStressDriver};
+use caliptra_mcu_usb_common::{UsbParams, UsbPoll, UsbStressBuffers, UsbStressDriver};
 use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
 use core::cell::{Cell, RefCell};
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
@@ -139,6 +139,7 @@ pub(crate) unsafe fn start(
     mux: &'static MuxAlarm<'static, InternalTimers<'static>>,
     peripherals: &'static crate::interrupts::FpgaPeripherals<'static>,
 ) {
+    static mut BUFFERS: UsbStressBuffers = UsbStressBuffers::new();
     let alarm = kernel::static_init!(TestAlarm, TestAlarm::new(mux));
     alarm.setup();
     let params = UsbParams {
@@ -157,10 +158,12 @@ pub(crate) unsafe fn start(
         poll_limit: 1_000_000,
     };
     let registers = params.registers;
+    // start() is called once; the buffers are zero-initialized in BSS, not on this stack.
+    let buffers = unsafe { &mut *core::ptr::addr_of_mut!(BUFFERS) };
     let service = kernel::static_init!(
         StressService,
         StressService {
-            driver: RefCell::new(UsbStressDriver::new(params)),
+            driver: RefCell::new(UsbStressDriver::new(params, buffers)),
             alarm,
             mci: unsafe { StaticRef::new(crate::MCU_MEMORY_MAP.mci_offset as *const _) },
             started: Cell::new(false),

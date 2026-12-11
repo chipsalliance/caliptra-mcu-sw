@@ -40,9 +40,9 @@ mod lpcip;
 #[cfg(hw_rev = "latest")]
 pub use lpcip::{LpcipUsbDriver, UsbError, UsbParams, UsbPoll};
 
-/// Test-only CST1 control echo and EP1 source/sink/loopback personality.
+/// Test-only CST1 stress personality and caller-owned software storage.
 #[cfg(all(hw_rev = "latest", feature = "test-stress"))]
-pub use lpcip::UsbStressDriver;
+pub use lpcip::{UsbStressBuffers, UsbStressDriver};
 
 /// Enumeration-only ROM test entry point, not production recovery boot policy.
 #[cfg(all(hw_rev = "latest", feature = "test-enumeration"))]
