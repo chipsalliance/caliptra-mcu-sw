@@ -206,6 +206,8 @@ pub struct UsbStressDriver {
     halted: [bool; 2],
     armed: [bool; 2],
     toggle_reset_pending: [bool; 2],
+    nak_reset_events: u32,
+    interrupt_test: [u32; 7],
     in_length: usize,
     loopback_pending: bool,
     counters: [u32; 4],
@@ -237,6 +239,8 @@ impl UsbStressDriver {
             halted: [false; 2],
             armed: [false; 2],
             toggle_reset_pending: [false; 2],
+            nak_reset_events: 0,
+            interrupt_test: [0; 7],
             in_length: 0,
             loopback_pending: false,
             counters: [0; 4],
@@ -434,6 +438,8 @@ impl UsbStressDriver {
         self.halted = [false; 2];
         self.armed = [false; 2];
         self.toggle_reset_pending = [false; 2];
+        self.nak_reset_events = 0;
+        self.interrupt_test = [0; 7];
         self.driver.nak_interrupts = 0;
         self.loopback_pending = false;
         self.counters = [0; 4];
@@ -555,6 +561,7 @@ impl UsbStressDriver {
                     (address as u32 >> 6) | self.endpoint_type_bits(input),
                 )?;
                 self.driver.params.registers.dev0_csr_intstat.set(bit);
+                self.nak_reset_events = self.nak_reset_events.wrapping_add(1);
                 self.toggle_reset_pending[direction] = false;
                 self.update_nak_interrupts();
             }
@@ -908,7 +915,7 @@ impl UsbStressDriver {
                     (packet >> 8) as u8,
                     0,
                     4,
-                    0x3f,
+                    0x7f,
                     0,
                     0,
                     0,
@@ -955,6 +962,55 @@ impl UsbStressDriver {
                 self.data[8..12].copy_from_slice(&self.counters[2].to_le_bytes());
                 self.data[12..16].copy_from_slice(&self.counters[3].to_le_bytes());
                 return Ok(Response::Read(16));
+            }
+            (0xc0, 0x69) if configured && value == 0 && index == 0 && length == 32 => {
+                // Capability bit 6: at alt0 test each data-endpoint set/read/W1C bit
+                // with delivery masked; refuse existing pending events. Other alts
+                // read the cached snapshot plus live NAK/DATA0 reset count.
+                // LE u32s: version, mask, pending, set_seen, clear_seen, saved/restored
+                // enables, NAK resets. Synthetic EP0/frame/device events are excluded.
+                if self.alternate == 0 {
+                    let regs = self.driver.params.registers;
+                    let mask = ((1u32 << self.physical_endpoints()) - 1) << 2;
+                    let enabled = regs.dev0_csr_inten.get();
+                    regs.dev0_csr_inten.set(0);
+                    let pending = regs.dev0_csr_intstat.get() & mask;
+                    let mut set_seen = 0;
+                    let mut clear_seen = 0;
+                    if pending == 0 {
+                        // Do not synthesize EP0, frame or device events during EP0 service.
+                        for bit in (0..30)
+                            .map(|index| 1u32 << index)
+                            .filter(|bit| bit & mask != 0)
+                        {
+                            regs.dev0_csr_intsetstat.set(bit);
+                            if regs.dev0_csr_intstat.get() & mask == bit {
+                                set_seen |= bit;
+                            }
+                            regs.dev0_csr_intstat.set(bit);
+                            if regs.dev0_csr_intstat.get() & mask == 0 {
+                                clear_seen |= bit;
+                            }
+                            // Also clean up unexpected synthetic bits on a failing controller.
+                            regs.dev0_csr_intstat.set(mask);
+                        }
+                    }
+                    regs.dev0_csr_inten.set(enabled);
+                    self.interrupt_test = [
+                        1,
+                        mask,
+                        pending,
+                        set_seen,
+                        clear_seen,
+                        enabled,
+                        regs.dev0_csr_inten.get(),
+                    ];
+                }
+                for (bytes, word) in self.data[..28].chunks_exact_mut(4).zip(self.interrupt_test) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+                self.data[28..32].copy_from_slice(&self.nak_reset_events.to_le_bytes());
+                return Ok(Response::Read(32));
             }
             (0x40, 0x64) if configured && value <= 1 && index == 0 && length == 0 => {
                 return Ok(Response::Status(ControlAction::Trace(value == 0)));

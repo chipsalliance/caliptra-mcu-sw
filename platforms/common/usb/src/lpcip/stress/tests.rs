@@ -105,6 +105,57 @@ fn interrupt_reset_waits_for_nak_and_data0_then_primes_each_direction_once() {
     driver.driver.params.registers.dev0_csr_intstat.set(8);
     driver.poll_bulk().unwrap();
     assert_eq!(driver.driver.read_word(BULK_OUT).unwrap() & TOGGLE_RESET, 0);
+    assert_eq!(driver.nak_reset_events, 2);
+}
+
+#[test]
+fn interrupt_self_test_preserves_enable_mask_and_does_not_fake_mmio_semantics() {
+    let mut driver = driver();
+    driver
+        .driver
+        .params
+        .registers
+        .dev0_csr_inten
+        .set(0x8000_0003);
+    driver
+        .request(&setup([0xc0, 0x69, 0, 0, 0, 0, 32, 0]))
+        .unwrap();
+    assert_eq!(
+        driver.interrupt_test,
+        [1, 0xfffc, 0, 0, 0, 0x8000_0003, 0x8000_0003]
+    );
+    driver.alternate = 1;
+    driver.nak_reset_events = 17;
+    driver
+        .request(&setup([0xc0, 0x69, 0, 0, 0, 0, 32, 0]))
+        .unwrap();
+    assert_eq!(&driver.data[28..32], &17u32.to_le_bytes());
+    driver.reset_session();
+    assert_eq!(driver.interrupt_test, [0; 7]);
+    assert_eq!(driver.nak_reset_events, 0);
+}
+
+#[test]
+fn interrupt_self_test_refuses_pending_events_and_invalid_requests() {
+    let mut driver = driver();
+    let regs = driver.driver.params.registers;
+    regs.dev0_csr_intstat.set(4);
+    regs.dev0_csr_intsetstat.set(0x55);
+    driver
+        .request(&setup([0xc0, 0x69, 0, 0, 0, 0, 32, 0]))
+        .unwrap();
+    assert_eq!(driver.interrupt_test[2..5], [4, 0, 0]);
+    assert_eq!(regs.dev0_csr_intsetstat.get(), 0x55);
+    assert_eq!(regs.dev0_csr_intstat.get(), 4);
+    for raw in [
+        [0xc0, 0x69, 1, 0, 0, 0, 32, 0],
+        [0xc0, 0x69, 0, 0, 0, 0, 31, 0],
+    ] {
+        assert!(matches!(
+            driver.request(&setup(raw)),
+            Err(UsbError::UnsupportedRequest)
+        ));
+    }
 }
 
 #[test]
