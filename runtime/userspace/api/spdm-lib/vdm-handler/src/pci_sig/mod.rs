@@ -32,14 +32,14 @@ pub(crate) const VDM_VERSION_MISMATCH: McuErrorCode =
 pub const TDISP_PROTOCOL_ID: u8 = 0x01;
 
 /// PCI-SIG VDM backend that dispatches protocol-id `0x01` to TDISP.
-pub struct PciSigTdispVdm<D> {
+pub struct PciSigTdispVdm<D, S = [tdisp::TdispSlot; tdisp::MAX_TDISP_INTERFACES]> {
     vendor_id: u16,
-    tdisp: tdisp::TdispResponder<D>,
+    tdisp: tdisp::TdispResponder<D, S>,
 }
 
-impl<D> PciSigTdispVdm<D> {
+impl<D, S> PciSigTdispVdm<D, S> {
     /// Creates a PCI-SIG/TDISP VDM backend for `vendor_id`.
-    pub const fn new(vendor_id: u16, tdisp: tdisp::TdispResponder<D>) -> Self {
+    pub const fn new(vendor_id: u16, tdisp: tdisp::TdispResponder<D, S>) -> Self {
         Self { vendor_id, tdisp }
     }
 
@@ -49,9 +49,10 @@ impl<D> PciSigTdispVdm<D> {
     }
 }
 
-impl<D> SpdmVdmBackend for PciSigTdispVdm<D>
+impl<D, S> SpdmVdmBackend for PciSigTdispVdm<D, S>
 where
     D: tdisp::TdispDriver,
+    S: AsRef<[tdisp::TdispSlot]>,
 {
     fn match_id(&self, registry: &VdmRegistry<'_>) -> bool {
         self.matches_envelope(registry)
@@ -84,8 +85,8 @@ fn pci_sig_envelope_matches(registry: &VdmRegistry<'_>, vendor_id: u16) -> bool 
         && registry.secure_session
 }
 
-async fn handle_tdisp_protocol_payload<D, Alloc>(
-    tdisp: &tdisp::TdispResponder<D>,
+async fn handle_tdisp_protocol_payload<D, S, Alloc>(
+    tdisp: &tdisp::TdispResponder<D, S>,
     protocol_id: u8,
     payload: &[u8],
     inline: &mut [u8],
@@ -93,6 +94,7 @@ async fn handle_tdisp_protocol_payload<D, Alloc>(
 ) -> McuResult<VdmResponse>
 where
     D: tdisp::TdispDriver,
+    S: AsRef<[tdisp::TdispSlot]>,
     Alloc: SpdmPalAlloc,
 {
     let Some(tdisp_inline) = inline.get_mut(1..) else {
@@ -131,7 +133,7 @@ mod tests {
     use crate::pci_sig::tdisp::{
         FunctionId, TdiStatus, TdispCommand, TdispDriver, TdispDriverError, TdispDriverResult,
         TdispErrorCode, TdispLockInterfaceParam, TdispReqCapabilities, TdispRespCapabilities,
-        TdispResponder, TdispVersion, MAX_TDISP_INTERFACES, START_INTERFACE_NONCE_SIZE,
+        TdispResponder, TdispSlot, TdispVersion, MAX_TDISP_INTERFACES, START_INTERFACE_NONCE_SIZE,
         TDISP_ERROR_INVALID_INTERFACE, TDISP_ERROR_INVALID_INTERFACE_STATE,
         TDISP_ERROR_INVALID_REQUEST, TDISP_VERSION_1_0,
     };
@@ -463,11 +465,10 @@ mod tests {
         req
     }
 
-    fn dispatch(
-        backend: &PciSigTdispVdm<TestTdispDriver>,
-        req: &[u8],
-        inline_len: usize,
-    ) -> McuResult<(VdmResponse, Vec<u8>)> {
+    fn dispatch<B>(backend: &B, req: &[u8], inline_len: usize) -> McuResult<(VdmResponse, Vec<u8>)>
+    where
+        B: SpdmVdmBackend,
+    {
         let alloc = TestAlloc;
         let io = TestIo;
         let mut inline = vec![0; inline_len];
@@ -974,5 +975,150 @@ mod tests {
         let report = &out[21..41];
         assert_eq!(u32::from_le_bytes(report[12..16].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(report[16..20].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn with_storage_rejects_empty_slice_and_empty_versions() {
+        let empty: &mut [TdispSlot] = &mut [];
+        assert!(TdispResponder::with_storage(
+            SUPPORTED_TDISP_VERSIONS,
+            TestTdispDriver::new(),
+            empty
+        )
+        .is_none());
+        assert!(TdispResponder::with_storage(
+            SUPPORTED_TDISP_VERSIONS,
+            TestTdispDriver::new(),
+            TdispSlot::array::<0>(),
+        )
+        .is_none());
+
+        let mut slots = TdispSlot::array::<4>();
+        assert!(
+            TdispResponder::with_storage(&[], TestTdispDriver::new(), &mut slots[..]).is_none()
+        );
+    }
+
+    #[test]
+    fn with_storage_supports_more_than_default_64_interfaces() {
+        const CUSTOM_CAPACITY: usize = 128;
+        let mut slots = TdispSlot::array::<CUSTOM_CAPACITY>();
+        let responder = TdispResponder::with_storage(
+            SUPPORTED_TDISP_VERSIONS,
+            TestTdispDriver::new(),
+            &mut slots[..],
+        )
+        .expect("non-empty versions and storage");
+        assert_eq!(responder.capacity(), CUSTOM_CAPACITY);
+        assert!(
+            core::mem::size_of_val(&responder)
+                < core::mem::size_of::<TdispResponder<TestTdispDriver>>(),
+            "slice-backed responder must not retain inline 64-slot storage"
+        );
+
+        let backend = PciSigTdispVdm::new(TEST_VENDOR_ID, responder);
+        for function_id in 0..CUSTOM_CAPACITY as u32 {
+            let get_version = request_for(function_id, TdispCommand::GetTdispVersion as u8, &[]);
+            let (response, out) =
+                dispatch(&backend, &get_version, 64).expect("interface initialized");
+            assert_inline(response, 1 + TDISP_HEADER_LEN + 2);
+            assert_eq!(out[2], TdispCommand::TdispVersion as u8);
+        }
+
+        let overflow = request_for(
+            CUSTOM_CAPACITY as u32,
+            TdispCommand::GetTdispVersion as u8,
+            &[],
+        );
+        let (response, out) = dispatch(&backend, &overflow, 64).expect("TDISP error is framed");
+        assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
+        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE, 0);
+
+        let target_fn = (MAX_TDISP_INTERFACES + 10) as u32;
+        let lock = request_for(target_fn, TdispCommand::LockInterface as u8, &[0; 20]);
+        let (response, out) = dispatch(&backend, &lock, 64).expect("LOCK_INTERFACE succeeds");
+        assert_inline(response, 1 + TDISP_HEADER_LEN + START_INTERFACE_NONCE_SIZE);
+        let start = request_for(
+            target_fn,
+            TdispCommand::StartInterfaceRequest as u8,
+            &out[17..49],
+        );
+        let (response, out) = dispatch(&backend, &start, 64).expect("START_INTERFACE succeeds");
+        assert_inline(response, 1 + TDISP_HEADER_LEN);
+        assert_eq!(out[2], TdispCommand::StartInterfaceResponse as u8);
+    }
+
+    #[test]
+    fn small_external_storage_enforces_exact_capacity_and_reclaims_on_stop() {
+        let mut slots = [TdispSlot::default(), TdispSlot::default()];
+        {
+            let responder = TdispResponder::with_storage(
+                SUPPORTED_TDISP_VERSIONS,
+                TestTdispDriver::new(),
+                &mut slots[..],
+            )
+            .expect("2-slot storage is valid");
+            let backend = PciSigTdispVdm::new(TEST_VENDOR_ID, responder);
+
+            for function_id in [10u32, 20u32] {
+                let get_version =
+                    request_for(function_id, TdispCommand::GetTdispVersion as u8, &[]);
+                let (response, _) =
+                    dispatch(&backend, &get_version, 64).expect("interface initialized");
+                assert_inline(response, 1 + TDISP_HEADER_LEN + 2);
+            }
+
+            let third = request_for(30, TdispCommand::GetTdispVersion as u8, &[]);
+            let (response, out) = dispatch(&backend, &third, 64).expect("TDISP error is framed");
+            assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
+            assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE, 0);
+
+            let lock = request_for(10, TdispCommand::LockInterface as u8, &[0; 20]);
+            dispatch(&backend, &lock, 64).expect("LOCK_INTERFACE succeeds");
+            let stop = request_for(10, TdispCommand::StopInterfaceRequest as u8, &[]);
+            let (response, out) = dispatch(&backend, &stop, 64).expect("STOP_INTERFACE succeeds");
+            assert_inline(response, 1 + TDISP_HEADER_LEN);
+            assert_eq!(out[2], TdispCommand::StopInterfaceResponse as u8);
+
+            let (response, out) = dispatch(&backend, &third, 64).expect("reclaimed slot succeeds");
+            assert_inline(response, 1 + TDISP_HEADER_LEN + 2);
+            assert_eq!(out[2], TdispCommand::TdispVersion as u8);
+        }
+
+        // Recreating a responder over the same slice clears any previously tracked interfaces.
+        let responder = TdispResponder::with_storage(
+            SUPPORTED_TDISP_VERSIONS,
+            TestTdispDriver::new(),
+            &mut slots[..],
+        )
+        .expect("reused storage is valid");
+        let backend = PciSigTdispVdm::new(TEST_VENDOR_ID, responder);
+        let lock_stale = request_for(20, TdispCommand::LockInterface as u8, &[0; 20]);
+        let (response, out) = dispatch(&backend, &lock_stale, 64).expect("TDISP error is framed");
+        assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
+        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE, 0);
+    }
+
+    #[test]
+    fn pci_sig_tdisp_vdm_works_with_owned_custom_storage() {
+        let responder = TdispResponder::with_storage(
+            SUPPORTED_TDISP_VERSIONS,
+            TestTdispDriver::new(),
+            TdispSlot::array::<3>(),
+        )
+        .expect("owned 3-slot storage is valid");
+        assert_eq!(responder.capacity(), 3);
+        let backend = PciSigTdispVdm::new(TEST_VENDOR_ID, responder);
+        assert!(backend.match_id(&registry(true)));
+
+        for function_id in 0..3u32 {
+            let req = request_for(function_id, TdispCommand::GetTdispVersion as u8, &[]);
+            let (response, _) = dispatch(&backend, &req, 64).expect("GET_TDISP_VERSION succeeds");
+            assert_inline(response, 1 + TDISP_HEADER_LEN + 2);
+        }
+        let fourth = request_for(3, TdispCommand::GetTdispVersion as u8, &[]);
+        let (response, out) = dispatch(&backend, &fourth, 64).expect("TDISP error is framed");
+        assert_inline(response, 1 + TDISP_ERROR_RSP_LEN);
+        assert_tdisp_error(&out, TDISP_ERROR_INVALID_INTERFACE, 0);
     }
 }
