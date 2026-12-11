@@ -56,6 +56,8 @@ use core::marker::PhantomData;
 #[cfg(hw_capability = "recovery-interface-select")]
 use tock_registers::interfaces::ReadWriteable;
 use tock_registers::interfaces::{Readable, Writeable};
+#[cfg(feature = "ocp-lock")]
+use zeroize::{Zeroize, Zeroizing};
 
 // values when setting in Caliptra
 const MLDSA_CALIPTRA_VALUE: u8 = 1;
@@ -903,10 +905,13 @@ impl Soc {
             caliptra_mcu_romtime::ocp_lock::PermaBitStatus::Unset
         };
 
-        let mut seeds = [[0u8; 48]; 8];
+        let mut seeds = Zeroizing::new([[0u8; 48]; 8]);
         for (i, seed) in seeds.iter_mut().enumerate() {
-            otp.read_hek_seed(i, seed)
-                .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            if otp.read_hek_seed(i, seed).is_err() {
+                // Fatal errors do not unwind, so Drop would not wipe partial reads.
+                seeds.zeroize();
+                fatal_error(McuError::ROM_OTP_READ_ERROR);
+            }
         }
 
         let total_slots = seeds.len();
@@ -917,7 +922,10 @@ impl Soc {
             Err(caliptra_mcu_romtime::ocp_lock::Error::ROM_EXHAUSTED_HEK_SLOTS) => {
                 return Err(caliptra_mcu_romtime::ocp_lock::Error::ROM_EXHAUSTED_HEK_SLOTS)
             }
-            Err(_) => fatal_error(McuError::ROM_OTP_READ_ERROR),
+            Err(_) => {
+                seeds.zeroize();
+                fatal_error(McuError::ROM_OTP_READ_ERROR);
+            }
         };
 
         let platform = config
@@ -950,16 +958,13 @@ impl Soc {
                 }
             }
             caliptra_mcu_romtime::ocp_lock::HekSeedState::Programmed => {
-                for (reg, word) in
-                    self.registers.fuse_hek_seed.iter().zip(
-                        seed_buf.chunks_exact(core::mem::size_of::<u32>()).map(|w| {
-                            u32::from_le_bytes(w.try_into().unwrap_or_else(|_| {
-                                fatal_error(McuError::ROM_OTP_WRITE_WORD_ERROR)
-                            }))
-                        }),
-                    )
+                for (reg, word) in self
+                    .registers
+                    .fuse_hek_seed
+                    .iter()
+                    .zip(seed_buf.as_chunks::<4>().0)
                 {
-                    reg.set(word);
+                    reg.set(u32::from_le_bytes(*word));
                 }
             }
         };

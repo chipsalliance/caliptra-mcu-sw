@@ -138,7 +138,7 @@ fn panic_is_possible() {
 #[cfg(target_arch = "riscv32")]
 fn rom_panic(_: &core::panic::PanicInfo) -> ! {
     panic_is_possible();
-    fatal_error_raw(0);
+    fatal_error(caliptra_mcu_error::McuError::GENERIC_PANIC);
 }
 
 #[inline(never)]

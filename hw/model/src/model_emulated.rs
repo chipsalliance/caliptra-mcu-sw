@@ -65,7 +65,8 @@ use std::thread::JoinHandle;
 const DEFAULT_AXI_PAUSER: u32 = 0x1;
 const BOOT_CYCLES: u64 = 100_000_000;
 
-/// Emulated model
+/// Emulated model with private flash storage for each instance.
+/// Flash contents survive model resets, but not creation of a new instance.
 pub struct ModelEmulated {
     cpu: Cpu<BusLogger<AutoRootBus>>,
     caliptra_cpu: Cpu<CaliptraMainRootBus>,
@@ -113,6 +114,8 @@ pub struct ModelEmulated {
     /// this model exists so that worker threads that hold an Arc clone
     /// (via spawn_with_emulator_state) observe writes from step()/boot().
     state: Arc<EmulatorState>,
+    #[cfg(not(target_arch = "wasm32"))]
+    _flash_storage: tempfile::TempDir,
 }
 
 fn hash_slice(slice: &[u8]) -> u64 {
@@ -285,9 +288,10 @@ impl McuHwModel for ModelEmulated {
         let mut lc = lc;
         lc.set_otp_partitions(otp_partitions.clone());
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let flash_storage = tempfile::tempdir()?;
         let create_flash_controller =
             |default_path: &str, error_irq: u8, event_irq: u8, initial_content: Option<&[u8]>| {
-                // Use a temporary file for flash storage if we're running a test.
                 // wasm32 has no filesystem; DummyFlashCtrl keeps the contents
                 // in memory when no file is given.
                 #[cfg(target_arch = "wasm32")]
@@ -296,7 +300,7 @@ impl McuHwModel for ModelEmulated {
                     None
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                let flash_file = Some(PathBuf::from(default_path));
+                let flash_file = Some(flash_storage.path().join(default_path));
 
                 DummyFlashCtrl::new(
                     &clock.clone(),
@@ -651,6 +655,8 @@ impl McuHwModel for ModelEmulated {
             #[cfg(hw_rev = "latest")]
             lpcip_usb_hub_host_controller,
             state,
+            #[cfg(not(target_arch = "wasm32"))]
+            _flash_storage: flash_storage,
         };
         // Turn tracing on if the trace path was set
         m.tracing_hint(true);

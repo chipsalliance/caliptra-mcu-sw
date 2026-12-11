@@ -40,7 +40,6 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::exit;
-use std::vec;
 use zerocopy::{transmute, FromBytes};
 
 pub trait MctpTransportTest {
@@ -143,19 +142,18 @@ struct Packet {
 pub struct BufferedStream {
     stream: TcpStream,
     read_buffer: VecDeque<Packet>,
+    pending_read: Vec<u8>,
 }
 
 impl BufferedStream {
     pub fn new(stream: TcpStream) -> Self {
-        // Pin the socket to nonblocking mode for its lifetime. set_nonblocking()
-        // modifies the open file description, which is shared across every dup'd FD —
-        // toggling it from one clone parks any concurrent read on a sibling clone in the
-        // kernel until both the flag is restored AND data arrives. Keep the flag stable.
+        // Reads must remain nonblocking even when TCP splits a packet.
         stream.set_nonblocking(true).unwrap();
         let _ = stream.set_nodelay(true);
         Self {
             stream,
             read_buffer: VecDeque::new(),
+            pending_read: Vec::new(),
         }
     }
 
@@ -163,6 +161,7 @@ impl BufferedStream {
         self.stream.try_clone().map(|stream| Self {
             stream,
             read_buffer: VecDeque::new(),
+            pending_read: Vec::new(),
         })
     }
 
@@ -214,28 +213,30 @@ impl BufferedStream {
     }
 
     fn read_packet(&mut self) -> Option<Packet> {
-        let mut out_header_bytes: [u8; 6] = [0u8; 6];
-        match self.stream.read_exact(&mut out_header_bytes) {
-            Ok(()) => {
+        loop {
+            if self.pending_read.len() >= 6 {
+                let out_header_bytes: [u8; 6] = self.pending_read[..6].try_into().unwrap();
                 let header: OutgoingHeader = transmute!(out_header_bytes);
                 let desc = header.response_descriptor;
                 let data_len = desc.data_length() as usize;
-                let mut data = vec![0u8; data_len];
-                if data_len > 0 {
-                    self.stream.set_nonblocking(false).unwrap();
-                    self.stream
-                        .read_exact(&mut data)
-                        .expect("Failed to read message from socket");
-                    self.stream.set_nonblocking(true).unwrap();
+                let packet_len = 6 + data_len;
+                if self.pending_read.len() >= packet_len {
+                    let data = self.pending_read[6..packet_len].to_vec();
+                    self.pending_read.drain(..packet_len);
+                    return Some(Packet { header, data });
                 }
-                Some(Packet { header, data })
             }
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => None,
-            // A closed connection simply has no more packets to hand out. The
-            // callers surface this as a receive timeout, which lets a client
-            // that deliberately released the socket unwind without panicking.
-            Err(ref e) if Self::is_peer_gone(e) => None,
-            Err(e) => panic!("Error reading message from socket: {}", e),
+
+            let mut bytes = [0u8; 4096];
+            match self.stream.read(&mut bytes) {
+                Ok(0) => return None,
+                Ok(len) => self.pending_read.extend_from_slice(&bytes[..len]),
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => return None,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                // Callers surface a closed connection as a receive timeout.
+                Err(ref e) if Self::is_peer_gone(e) => return None,
+                Err(e) => panic!("Error reading message from socket: {}", e),
+            }
         }
     }
 
@@ -467,6 +468,55 @@ mod tests {
         assert_eq!(stream.receive_private_read_raw(addr), Some(vec![]));
         assert_eq!(stream.receive_private_read_raw(addr), Some(bad_pec));
         assert_eq!(stream.receive_private_read_raw(addr), None);
+    }
+
+    #[test]
+    fn fragmented_packets_preserve_headers_and_do_not_block_on_payloads() {
+        use std::time::{Duration, Instant};
+
+        for split in [1, 5, 6, 8] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let mut stream = BufferedStream::new(socket);
+            let addr = 0x10;
+            let data = [1, 2, 3, 4];
+            let mut response_descriptor = ResponseDescriptor(0);
+            response_descriptor.set_data_length(data.len() as u16);
+            let header: [u8; 6] = transmute!(OutgoingHeader {
+                ibi: 0,
+                from_addr: addr,
+                response_descriptor,
+            });
+            let frame = [&header[..], &data[..]].concat();
+
+            peer.write_all(&frame[..split]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut available = [0u8; 10];
+            loop {
+                match stream.stream.peek(&mut available) {
+                    Ok(len) if len >= split => break,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                    Err(err) => panic!("peek failed: {err}"),
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(stream.receive_private_read_raw(addr), None);
+            peer.write_all(&frame[split..]).unwrap();
+            loop {
+                if let Some(packet) = stream.receive_private_read_raw(addr) {
+                    assert_eq!(packet, data);
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     #[test]

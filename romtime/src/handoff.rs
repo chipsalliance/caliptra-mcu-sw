@@ -417,20 +417,57 @@ pub fn get_mcu_rom_capabilities() -> Option<McuRomCapabilities> {
     HandoffData::get()?.mcu_rom_capabilities()
 }
 
-/// Safe accessor for the entire OCP LOCK state in handoff table.
+/// Return OCP LOCK state when the handoff marker and major version are valid.
 /// Available to kernel capsules without requiring unsafe blocks.
 #[cfg(feature = "ocp-lock")]
 #[allow(clippy::result_unit_err)]
 pub fn get_ocp_lock_state() -> Result<&'static OcpLockState, ()> {
-    // SAFETY: HANDOFF is populated by ROM at boot and is read-only for Runtime.
-    // The linker will place the handoff struct in the correct location.
-    unsafe { Ok(&HANDOFF.rom.ocp_lock) }
+    let handoff = HandoffData::get().ok_or(())?;
+    Ok(&handoff.rom.ocp_lock)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::{offset_of, size_of};
+
+    #[test]
+    #[cfg(feature = "ocp-lock")]
+    fn ocp_lock_state_requires_valid_handoff_header() {
+        // This is the only unit test accessing HANDOFF; the others use local tables.
+        let saved = unsafe { core::ptr::read(core::ptr::addr_of!(HANDOFF)) };
+        for (marker, major, minor, valid) in [
+            (0, 0, 0, false),
+            (0, FHT_MAJOR_VERSION, FHT_MINOR_VERSION, false),
+            (FHT_MARKER ^ 1, FHT_MAJOR_VERSION, FHT_MINOR_VERSION, false),
+            (FHT_MARKER, FHT_MAJOR_VERSION - 1, FHT_MINOR_VERSION, false),
+            (FHT_MARKER, FHT_MAJOR_VERSION + 1, FHT_MINOR_VERSION, false),
+            (FHT_MARKER, FHT_MAJOR_VERSION, 0, true),
+            (FHT_MARKER, FHT_MAJOR_VERSION, FHT_MINOR_VERSION, true),
+            (FHT_MARKER, FHT_MAJOR_VERSION, u16::MAX, true),
+        ] {
+            let mut handoff = HandoffData::default();
+            handoff.rom.fht_marker = marker;
+            handoff.rom.fht_major_ver = major;
+            handoff.rom.fht_minor_ver = minor;
+            handoff.rom.ocp_lock.hek_state.active_slot = 2;
+            handoff.rom.ocp_lock.hek_state.total_slots = 8;
+            handoff.rom.ocp_lock.hek_state.active_state = crate::ocp_lock::HekSeedState::Programmed;
+            unsafe { core::ptr::write(core::ptr::addr_of_mut!(HANDOFF), handoff) };
+
+            let result = get_ocp_lock_state();
+            assert_eq!(result.is_ok(), valid, "header {marker:#x}, {major}.{minor}");
+            if let Ok(state) = result {
+                assert_eq!(state.hek_state.active_slot, 2);
+                assert_eq!(state.hek_state.total_slots, 8);
+                assert_eq!(
+                    state.hek_state.active_state,
+                    crate::ocp_lock::HekSeedState::Programmed
+                );
+            }
+        }
+        unsafe { core::ptr::write(core::ptr::addr_of_mut!(HANDOFF), saved) };
+    }
 
     #[test]
     fn handoff_layout_is_append_only() {

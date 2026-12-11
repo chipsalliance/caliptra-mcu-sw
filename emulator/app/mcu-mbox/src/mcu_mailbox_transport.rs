@@ -3,22 +3,29 @@
 use caliptra_mcu_emulator_consts::MCU_MAILBOX0_SRAM_SIZE;
 use caliptra_mcu_emulator_periph::McuMailbox0External;
 use caliptra_mcu_registers_generated::mci::bits::MboxExecute;
+use std::sync::{Arc, Mutex};
 use tock_registers::interfaces::Readable;
 
 #[derive(Clone)]
 pub struct McuMailboxTransport {
     mbox: McuMailbox0External,
+    step_lock: Arc<Mutex<()>>,
 }
 
 impl McuMailboxTransport {
-    pub fn new(mbox: McuMailbox0External) -> Self {
-        McuMailboxTransport { mbox }
+    /// Use the same lock that the emulator holds while stepping the CPU clocks.
+    pub fn new(mbox: McuMailbox0External, step_lock: Arc<Mutex<()>>) -> Self {
+        McuMailboxTransport { mbox, step_lock }
     }
 
     pub fn execute(&self, cmd: u32, payload: &[u8]) -> Result<(), McuMailboxError> {
         if payload.len() > MCU_MAILBOX0_SRAM_SIZE as usize {
             return Err(McuMailboxError::Overflow);
         }
+
+        // EXECUTE schedules a timer action; the CPU must not advance its clock
+        // between reading the current time and inserting that action.
+        let _step_guard = self.step_lock.lock().unwrap();
 
         // Sender attempts to lock mailbox by reading MBOX_LOCK register
         {
@@ -182,8 +189,10 @@ mod tests {
         internal.regs.lock().unwrap().reset();
 
         let soc_user = 0xcccc_cccc;
-        let transport =
-            McuMailboxTransport::new(internal.as_external(MciMailboxRequester::SocAgent(soc_user)));
+        let transport = McuMailboxTransport::new(
+            internal.as_external(MciMailboxRequester::SocAgent(soc_user)),
+            Arc::new(Mutex::new(())),
+        );
 
         transport.execute(0x4D44_5353, &[1, 2, 3, 4]).unwrap();
         {
@@ -203,5 +212,29 @@ mod tests {
                 u32::from(MciMailboxRequester::Mcu)
             );
         }
+    }
+
+    #[test]
+    fn execute_can_schedule_while_another_thread_advances_the_clock() {
+        let clock = Arc::new(Clock::new());
+        let step_lock = Arc::new(Mutex::new(()));
+        let internal = McuMailbox0Internal::new(&clock);
+        internal.regs.lock().unwrap().reset();
+        let transport = McuMailboxTransport::new(
+            internal.as_external(MciMailboxRequester::SocAgent(1)),
+            step_lock.clone(),
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..10_000 {
+                    let _guard = step_lock.lock().unwrap();
+                    clock.increment(100);
+                }
+            });
+            for _ in 0..10_000 {
+                transport.execute(1, &[1, 2, 3, 4]).unwrap();
+                transport.finalize();
+            }
+        });
     }
 }

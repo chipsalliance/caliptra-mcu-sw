@@ -778,11 +778,17 @@ pub extern "C" fn rom_entry() -> ! {
         }];
         let manager = ImageProviderManager::new(&mut entries);
 
+        let hooks = LoggingRomHooks;
         caliptra_mcu_rom_common::rom_start(RomParameters {
             image_provider_manager: Some(manager),
             dot_flash: Some(dot_flash),
             owner_pk_hash_policy: read_owner_pk_hash_policy(),
             stash_rom_digest: Some(cfg!(feature = "test-stash-rom-digest")),
+            hooks: if cfg!(feature = "test-rom-hooks") {
+                Some(&hooks)
+            } else {
+                None
+            },
             // Let the generic wire (bit 29 of mci_reg_generic_input_wires[1]) control flash boot
             // request_recovery_boot defaults to false - emulator sets the wire when flash boot is requested
             cptra_mbox_axi_users: mbox_axi_users,

@@ -6,6 +6,9 @@
 use crate::{RecoveryTransport, CONTROL_MAX_BYTES};
 use anyhow::{bail, ensure, Context, Result};
 use caliptra_mcu_ocp::protocol::RecoveryCommand;
+use caliptra_mcu_ocp::usb::descriptors::{
+    DescriptorType, OCP_FUNCTIONAL_DESCRIPTOR_LEN, OCP_RECOVERY_FUNCTIONAL_SUBTYPE,
+};
 use rusb::{DeviceHandle, GlobalContext, UsbContext};
 use std::time::Duration;
 
@@ -113,18 +116,21 @@ fn validate_functional_descriptor(mut bytes: &[u8]) -> Result<()> {
             length >= 2 && length <= bytes.len(),
             "malformed interface extra descriptor"
         );
-        if bytes[1] == 0x24 {
-            ensure!(
-                length == 10 && bytes[2] == 1 && bytes[3] == 0,
-                "unsupported OCP functional descriptor"
-            );
-            let input = u16::from_le_bytes([bytes[4], bytes[5]]);
-            let output = u16::from_le_bytes([bytes[6], bytes[7]]);
-            ensure!(
-                input >= 64 && output >= 64 && bytes[8..10] == [1, 1],
-                "unsupported OCP transfer limits/version"
-            );
-            return Ok(());
+        if bytes[1] == DescriptorType::CsInterface as u8 {
+            ensure!(length >= 3, "malformed class-specific interface descriptor");
+            if bytes[2] == OCP_RECOVERY_FUNCTIONAL_SUBTYPE {
+                ensure!(
+                    length == OCP_FUNCTIONAL_DESCRIPTOR_LEN && bytes[3] == 0,
+                    "unsupported OCP functional descriptor"
+                );
+                let input = u16::from_le_bytes([bytes[4], bytes[5]]);
+                let output = u16::from_le_bytes([bytes[6], bytes[7]]);
+                ensure!(
+                    input >= 64 && output >= 64 && bytes[8..10] == [1, 1],
+                    "unsupported OCP transfer limits/version"
+                );
+                return Ok(());
+            }
         }
         bytes = &bytes[length..];
     }
@@ -206,6 +212,40 @@ mod tests {
         }
         assert!(validate_functional_descriptor(&valid[..9]).is_err());
         assert!(validate_functional_descriptor(&[]).is_err());
+    }
+
+    #[test]
+    fn skips_unrelated_descriptors_before_ocp_functional_descriptor() {
+        let unrelated = [3, 0x24, 2, 4, 0x24, 0x7f, 0, 2, 0x25];
+        let valid = [10, 0x24, 1, 0, 64, 0, 64, 0, 1, 1];
+        let extra = [&unrelated[..], &valid[..]].concat();
+        validate_functional_descriptor(&extra).unwrap();
+        assert!(validate_functional_descriptor(&unrelated)
+            .unwrap_err()
+            .to_string()
+            .contains("missing OCP functional descriptor"));
+    }
+
+    #[test]
+    fn does_not_skip_malformed_descriptors_to_find_a_valid_ocp_descriptor() {
+        let valid = [10, 0x24, 1, 0, 64, 0, 64, 0, 1, 1];
+        for malformed in [
+            &[0, 0x24][..],
+            &[1, 0x24][..],
+            &[255, 0x24, 2][..],
+            &[2, 0x24][..],
+            &[3, 0x24, 1][..],
+            &[10, 0x24, 1, 1, 64, 0, 64, 0, 1, 1][..],
+            &[10, 0x24, 1, 0, 63, 0, 64, 0, 1, 1][..],
+            &[10, 0x24, 1, 0, 64, 0, 63, 0, 1, 1][..],
+            &[10, 0x24, 1, 0, 64, 0, 64, 0, 1, 2][..],
+        ] {
+            let extra = [malformed, &valid[..]].concat();
+            assert!(
+                validate_functional_descriptor(&extra).is_err(),
+                "{malformed:?}"
+            );
+        }
     }
 
     #[test]

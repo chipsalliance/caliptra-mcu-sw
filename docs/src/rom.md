@@ -10,6 +10,26 @@ The ROM's main responsibilities to the overall Caliptra subsystem are to:
 
 It can also handle any other custom SoC-specific initialization that needs to happen early.
 
+## Panic reporting and release validation
+
+A Rust panic reports `McuError::GENERIC_PANIC` (`0x000F0001`) through the
+registered `FatalErrorHandler`. If no handler is registered, ROM writes the
+same code to the MCI firmware fatal-error register and halts.
+
+Shipping ROMs must not contain reachable Rust panic paths. Before release,
+run `cargo xtask panic-check` for the standard variant matrix, and use
+`--variants` to check every shipping platform/feature combination not covered
+by that matrix. For example, to check a CFI-enabled FPGA OCP LOCK ROM:
+
+```sh
+CALIPTRA_HW_REV=latest cargo xtask panic-check --variants fpga:cfi+ocp-lock
+```
+
+The check builds each selected ROM and rejects its ELF if it contains
+`panic_is_possible`. Use the release's pinned Core checkout and hardware
+revision, and perform the check before stripping ELF symbols. A passing check
+applies only to the configurations actually built and checked.
+
 ## Caliptra Core 2.2 integration contract
 
 The following requirements apply when pairing the `CALIPTRA_HW_REV=latest`
