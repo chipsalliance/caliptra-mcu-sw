@@ -528,6 +528,74 @@ fn test_fpga_usb_stress_dev0_short_loopback() -> Result<()> {
 }
 
 #[test]
+fn test_fpga_usb_stress_dev0_interrupt_registers() -> Result<()> {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut fixture = Fixture::new()?;
+    let caps = fixture.read(0xc0, 0x5d, 0, 0, 16)?;
+    ensure!(
+        caps.len() == 16 && caps[12] & 0x40 != 0,
+        "missing interrupt self-test"
+    );
+    fixture.select_bulk(1)?;
+    fixture.write(1, 11, 0, 0, &[])?;
+    let result = fixture.read(0xc0, 0x69, 0, 0, 32)?;
+    ensure!(result.len() == 32, "malformed interrupt result");
+    let words: Vec<u32> = result
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    let status = fixture.read(0xc0, 0x63, 0, 0, 8)?;
+    ensure!(
+        status.len() == 8 && status[0] == 5,
+        "invalid endpoint limits"
+    );
+    let count = u32::from(status[1]) + u32::from(status[2]);
+    ensure!((2..=28).contains(&count), "invalid endpoint count");
+    let mask = ((1u32 << count) - 1) << 2;
+    ensure!(
+        words[0] == 1
+            && words[1] == mask
+            && words[2] == 0
+            && words[3] == mask
+            && words[4] == mask
+            && words[5] == words[6],
+        "interrupt register self-test failed: {words:x?}"
+    );
+    let profile = EndpointProfile {
+        alternate: 2
+            + 4 * usize::from(status[1].div_ceil(2).min(status[2] / 2)) as u8
+            + if status[2] >= 2 { 4 } else { 0 }
+            + 3,
+        out: 1,
+        input: 1,
+        out_interrupt: true,
+        in_interrupt: true,
+    };
+    let test: Result<()> = (|| {
+        fixture.select_profile(&profile)?;
+        let mut toggles = [false; 2];
+        fixture.profile_loopback(&profile, b"NAK one", &mut toggles)?;
+        for endpoint in [1, 0x81] {
+            fixture.write(2, 3, 0, endpoint, &[])?;
+            fixture.write(2, 1, 0, endpoint, &[])?;
+        }
+        toggles = [false; 2];
+        fixture.profile_loopback(&profile, b"NAK two", &mut toggles)?;
+        let after = fixture.read(0xc0, 0x69, 0, 0, 32)?;
+        ensure!(
+            after.len() == 32 && after[..28] == result[..28],
+            "self-test snapshot changed"
+        );
+        let events = u32::from_le_bytes(after[28..32].try_into()?).wrapping_sub(words[7]);
+        ensure!(events == 4, "expected four NAK reset events, got {events}");
+        Ok(())
+    })();
+    let restore = fixture.select_bulk(1);
+    test?;
+    restore
+}
+
+#[test]
 fn test_fpga_usb_stress_dev0_length_randomization() -> Result<()> {
     // Workload boundaries span HS512; actual packets are split at the host's 64-byte limit.
     let _lock = TEST_LOCK.lock().unwrap();
