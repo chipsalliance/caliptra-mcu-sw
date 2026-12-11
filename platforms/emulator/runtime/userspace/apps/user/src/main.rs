@@ -248,11 +248,8 @@ pub(crate) async fn async_main() {
 pub mod ocp_lock_config {
     pub struct AppRuntimeConfig;
 
-    impl mcu_caliptra_api::ocp_lock::RuntimeConfig for AppRuntimeConfig {
-        fn endorsement_cert_serial_number(&self) -> &[u8; 20] {
-            &[0x7F; 20]
-        }
-    }
+    // The default endorsement certificate serial number is derived from the HPKE public key.
+    impl mcu_caliptra_api::ocp_lock::RuntimeConfig for AppRuntimeConfig {}
 
     pub static APP_RUNTIME_CONFIG: AppRuntimeConfig = AppRuntimeConfig;
 }

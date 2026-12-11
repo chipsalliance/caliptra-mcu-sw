@@ -289,9 +289,17 @@ The integrator must implement the `RuntimeConfig` trait in their userspace appli
 
 ```rust
 pub trait RuntimeConfig: Send + Sync {
-    /// Returns the 20-byte serial number for generated X.509 endorsement certificates.
-    /// NOTE: Do not include leading zeros.
-    fn endorsement_cert_serial_number(&self) -> &[u8; 20];
+    /// Returns the serial number of the HPKE endorsement certificate. `hpke_pub_key_digest` is
+    /// the SHA-384 digest of the raw endorsed HPKE public key and `algorithm` is the algorithm
+    /// that signs the certificate. The default derives a serial number that is unique per key
+    /// and algorithm (see the certificate structure below).
+    fn endorsement_cert_serial_number(
+        &self,
+        hpke_pub_key_digest: &[u8; 48],
+        algorithm: EndorsementAlgorithm,
+    ) -> [u8; 20] {
+        // ...
+    }
 
     /// Indicates whether TCG EKP mode is active on this platform.
     fn ekp_mode_active(&self) -> bool {
@@ -300,15 +308,12 @@ pub trait RuntimeConfig: Send + Sync {
 }
 ```
 
-Example implementation in application code:
+Example implementation in application code (keeping the default serial number):
 
 ```rust
 pub struct AppRuntimeConfig;
 
-impl caliptra_mcu_romtime::ocp_lock::RuntimeConfig for AppRuntimeConfig {
-    fn endorsement_cert_serial_number(&self) -> &[u8; 20] {
-        &[0x7F; 20]
-    }
+impl mcu_caliptra_api::ocp_lock::RuntimeConfig for AppRuntimeConfig {
     fn ekp_mode_active(&self) -> bool {
         true
     }
@@ -362,7 +367,7 @@ let cert_len = ocp_lock
 
 - **Subject DN**: `CN = Caliptra MCU OCP LOCK Endorsement`
 - **Issuer DN**: `CN = DPE Leaf` (verifiable via `MC_DPE_SIGNER_CONTEXT_CERT`)
-- **Serial Number**: Supplied by `RuntimeConfig::endorsement_cert_serial_number()`
+- **Serial Number**: Supplied by `RuntimeConfig::endorsement_cert_serial_number()` from the SHA-384 digest of the raw endorsed HPKE public key (the contents of the subjectPublicKey BIT STRING) and the signing algorithm. The default takes the first 20 bytes of the digest for an ECDSA-signed certificate and the next 20 bytes for an ML-DSA-signed one, then clears the sign bit and forces the first octet non-zero. Every certificate of the `CN = DPE Leaf` issuer therefore gets its own serial number, as RFC 5280 section 4.1.2.2 requires, and the serial number is device unique, as TCG MEK-MPA requires. It identifies the key and the signing algorithm, not the device: it changes whenever the HPKE key changes, for example on `ROTATE_HPKE_KEY`.
 - **Supported Asymmetric Key Algorithms (SPKI OIDs)**:
   - **ECDH P-384**: `1.2.840.10045.2.1` (`id-ecPublicKey`) `
     - **Curve Param**: 1.3.132.0.34` (P384)
@@ -489,7 +494,7 @@ To integrate OCP LOCK into a custom platform:
 2. **Configure `RomConfig`**: Set `key_release_addr` to your encryption engine's physical register address and `mek_size` (typically 64) in your ROM board setup.
 3. **Configure Kernel `KernelConfig`**: Implement `KernelConfig` or use the common `RuntimeOcpLockPlatform` in your board configuration.
 4. **Instantiate OTP Capsule**: In `platforms/<board>/runtime/src/board.rs`, read `handoff.rom.ocp_lock.hek_state`, instantiate `OcpLockContext`, and pass it to `OtpComponent`.
-5. **Implement `RuntimeConfig`**: In userspace `main.rs`, define your `RuntimeConfig` providing a 20-byte serial number without leading zeros and enabling `ekp_mode_active` if desired.
+5. **Implement `RuntimeConfig`**: In userspace `main.rs`, implement `RuntimeConfig`. Keep the default `endorsement_cert_serial_number` (derived from the HPKE public key) unless the platform needs another policy that is still unique for every certificate, and enable `ekp_mode_active` if desired.
 6. **Register Mailbox Handlers**: In `caliptra_cmd_handler`, delegate the OCP LOCK commands to `OcpLock` methods with `CaliptraDpeSigner`.
 7. **Verify with Integration Tests**: Run `cargo test -p caliptra-mcu-tests-integration runtime::test_ocp_lock` to validate end-to-end rotation, endorsement certificates, and attestation reports.
 
