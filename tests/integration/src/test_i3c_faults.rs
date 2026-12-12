@@ -8,6 +8,9 @@ mod test {
     use crate::test::{start_runtime_hw_model, TestParams, TEST_LOCK};
     use caliptra_mcu_emulator_periph::{I3cIbiOutcome, I3cIbiStatus, I3cTarget};
     use caliptra_mcu_hw_model::McuHwModel;
+    use caliptra_mcu_testing_common::i3c::{
+        I3cTcriCommand, I3cTcriCommandXfer, ReguDataTransferCommand,
+    };
     use caliptra_mcu_testing_common::i3c_socket::BufferedStream;
     use caliptra_mcu_testing_common::mctp_util::base_protocol::{
         MCTPHdr, MctpMsgType, LOCAL_TEST_ENDPOINT_EID, MCTP_HDR_SIZE,
@@ -53,6 +56,13 @@ mod test {
         assert!(stream.receive_private_read_raw(addr).is_none());
     }
 
+    fn pec(addr_byte: u8, data: &[u8]) -> u8 {
+        data.iter()
+            .fold(caliptra_mcu_romtime::crc8(0, addr_byte), |crc, &byte| {
+                caliptra_mcu_romtime::crc8(crc, byte)
+            })
+    }
+
     fn linux_read_packet(stream: &mut BufferedStream, addr: u8, mrl: u16) -> Option<Vec<u8>> {
         let (mdb, payload) = wait_for(|| stream.receive_ibi_packet(addr));
         if 1 + payload.len() > LINUX_MAX_IBI_PAYLOAD || mdb != 0xae {
@@ -62,11 +72,7 @@ mod test {
         let packet = wait_for(|| stream.receive_private_read_raw(addr));
         assert!((5..=usize::from(mrl)).contains(&packet.len()));
         let (&received_pec, data) = packet.split_last().unwrap();
-        let pec = data.iter().fold(
-            caliptra_mcu_romtime::crc8(0, (addr << 1) | 1),
-            |crc, byte| caliptra_mcu_romtime::crc8(crc, *byte),
-        );
-        assert_eq!(received_pec, pec);
+        assert_eq!(received_pec, pec((addr << 1) | 1, data));
         Some(data.to_vec())
     }
 
@@ -112,6 +118,10 @@ mod test {
 
     fn echo(stream: &mut BufferedStream, addr: u8, payload: Vec<u8>) {
         assert!(stream.send_private_write(addr, payload.clone()));
+        receive_echo(stream, addr, payload);
+    }
+
+    fn receive_echo(stream: &mut BufferedStream, addr: u8, payload: Vec<u8>) {
         let (mdb, ibi) = wait_for(|| stream.receive_ibi_packet(addr));
         assert_eq!(mdb, 0xae);
         assert_eq!(ibi, ((payload.len() + 1) as u16).to_be_bytes());
@@ -128,9 +138,25 @@ mod test {
         run_i3c_test("test-i3c-echo", "I3C echo ready", scenario);
     }
 
+    fn run_echo_test_with_setup(
+        setup: impl FnOnce(u8, I3cTarget),
+        scenario: impl FnOnce(&mut BufferedStream, u8, I3cTarget) + Send + 'static,
+    ) {
+        run_i3c_test_with_setup("test-i3c-echo", "I3C echo ready", setup, scenario);
+    }
+
     fn run_i3c_test(
         feature: &str,
         ready: &str,
+        scenario: impl FnOnce(&mut BufferedStream, u8, I3cTarget) + Send + 'static,
+    ) {
+        run_i3c_test_with_setup(feature, ready, |_, _| {}, scenario);
+    }
+
+    fn run_i3c_test_with_setup(
+        feature: &str,
+        ready: &str,
+        setup: impl FnOnce(u8, I3cTarget),
         scenario: impl FnOnce(&mut BufferedStream, u8, I3cTarget) + Send + 'static,
     ) {
         let lock = TEST_LOCK.lock().unwrap();
@@ -149,6 +175,7 @@ mod test {
         let addr = hw.i3c_address().unwrap();
         let port = hw.i3c_port().unwrap();
         let target = hw.i3c_target();
+        setup(addr, target.clone());
         let worker = spawn_with_emulator_state(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let stream = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
@@ -307,6 +334,33 @@ mod test {
             assert_silent(stream, addr);
             assert!(target.has_pending_response());
         });
+    }
+
+    #[test]
+    fn test_i3c_echo_zero_length_then_valid_queued_write() {
+        const PAYLOAD: [u8; 4] = [1, 2, 3, 4];
+        run_echo_test_with_setup(
+            |addr, mut target| {
+                // Queue both writes before CPU stepping resumes. The peripheral
+                // polls them on consecutive ticks, before the RX handler runs.
+                let mut valid = PAYLOAD.to_vec();
+                valid.push(pec(addr << 1, &PAYLOAD));
+                for data in [vec![], valid] {
+                    let mut cmd = ReguDataTransferCommand(0);
+                    cmd.set_data_length(data.len() as u16);
+                    target.send_command(I3cTcriCommandXfer {
+                        cmd: I3cTcriCommand::Regular(cmd),
+                        data,
+                    });
+                }
+            },
+            |stream, addr, target| {
+                // No further write may wake up the valid packet after the
+                // zero-length descriptor clears RX_DESC_STAT.
+                receive_echo(stream, addr, PAYLOAD.to_vec());
+                assert_eq!(target.ibi_attempts(), 1);
+            },
+        );
     }
 
     #[test]
