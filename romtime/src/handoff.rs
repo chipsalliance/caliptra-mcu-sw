@@ -57,7 +57,7 @@ bitflags::bitflags! {
         const DOT_BOOT = 1 << 7;
         /// MCU ROM has a configured DOT locked-state recovery path.
         const DOT_LOCKED_RECOVERY = 1 << 8;
-        /// MCU ROM supports DOT recovery over I3C.
+        /// MCU ROM supports the legacy 2.1 I3C DOT command service.
         const I3C_DOT_RECOVERY = 1 << 9;
         /// MCU ROM forwards software-handled USB images into the I3C AXI-bypass FIFO.
         const AXI_STREAMING_USB_BOOT = 1 << 10;

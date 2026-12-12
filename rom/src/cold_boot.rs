@@ -19,8 +19,10 @@ use crate::mailbox;
 use crate::{
     configure_mcu_mbox_axi_users, device_ownership_transfer, fatal_error,
     verify_mcu_mbox_axi_users, verify_prod_debug_unlock_pk_hash, AxiUsers, BootFlow, DotBlob,
-    FuseParams, I3cMailboxHandler, I3cServicesModes, RomEnv, RomParameters, MCU_MEMORY_MAP,
+    FuseParams, RomEnv, RomParameters, MCU_MEMORY_MAP,
 };
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
+use crate::{DotContext, I3cMailboxHandler, I3cServicesModes};
 use caliptra_api::mailbox::{
     ActivateFirmwareFlags, ActivateFirmwareReq, ActivateFirmwareResp, CmImportReq, CmImportResp,
     CmKeyUsage, CmStableKeyType, Cmk, CommandId, MailboxReqHeader, MailboxRespHeader,
@@ -39,6 +41,7 @@ use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::fuses;
 use caliptra_mcu_registers_generated::i3c::bits::RecIntfCfg;
 use caliptra_mcu_registers_generated::mci::bits::SecurityState::DeviceLifecycle as MciDeviceLifecycle;
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 use caliptra_mcu_registers_generated::mci::bits::{MboxExecute, MboxLock};
 #[cfg(feature = "stable-owner-key")]
 use caliptra_mcu_romtime::handoff::{HandoffData, STABLE_OWNER_KEY_CMK_SIZE};
@@ -50,7 +53,9 @@ use caliptra_mcu_romtime::{
 };
 use core::ops::Deref;
 
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
+use tock_registers::interfaces::Writeable;
+use tock_registers::interfaces::{ReadWriteable, Readable};
 use zerocopy::{transmute, FromBytes, Immutable, IntoBytes, KnownLayout};
 #[cfg(feature = "stable-owner-key")]
 use zeroize::Zeroize;
@@ -226,18 +231,21 @@ fn mcu_rom_capabilities(
     {
         capabilities |= McuRomCapabilities::DOT_LOCKED_RECOVERY;
     }
-    let forced_i3c_dot_recovery = params.dot_flash.is_some()
-        && params.force_i3c_services
-        && params
-            .i3c_services
-            .is_some_and(|services| services.contains(I3cServicesModes::DOT_RECOVERY));
-    let locked_i3c_dot_recovery = dot_boot_enabled
-        && params
-            .dot_locked_recovery_handlers
-            .iter()
-            .any(|entry| entry.handler.supports_i3c_dot_recovery());
-    if forced_i3c_dot_recovery || locked_i3c_dot_recovery {
-        capabilities |= McuRomCapabilities::I3C_DOT_RECOVERY;
+    #[cfg(hw_capability = "rom-i3c-dot-recovery")]
+    {
+        let forced_i3c_dot_recovery = params.dot_flash.is_some()
+            && params.force_i3c_services
+            && params
+                .i3c_services
+                .is_some_and(|services| services.contains(I3cServicesModes::DOT_RECOVERY));
+        let locked_i3c_dot_recovery = dot_boot_enabled
+            && params
+                .dot_locked_recovery_handlers
+                .iter()
+                .any(|entry| entry.handler.supports_i3c_dot_recovery());
+        if forced_i3c_dot_recovery || locked_i3c_dot_recovery {
+            capabilities |= McuRomCapabilities::I3C_DOT_RECOVERY;
+        }
     }
     capabilities
 }
@@ -282,8 +290,10 @@ mod capability_tests {
         }
     }
 
+    #[cfg(hw_capability = "rom-i3c-dot-recovery")]
     struct TestI3cRecoveryHandler;
 
+    #[cfg(hw_capability = "rom-i3c-dot-recovery")]
     impl DotLockedRecoveryHandler for TestI3cRecoveryHandler {
         fn supports_i3c_dot_recovery(&self) -> bool {
             true
@@ -352,6 +362,7 @@ mod capability_tests {
         let mut params = RomParameters {
             dot_flash: Some(&flash),
             dot_locked_recovery_handlers: &handlers,
+            #[cfg(hw_capability = "rom-i3c-dot-recovery")]
             i3c_services: Some(I3cServicesModes::DOT_RECOVERY),
             ..Default::default()
         };
@@ -362,15 +373,26 @@ mod capability_tests {
 
         params.dot_locked_recovery_handlers = &[];
         params.dot_recovery_reset_flow = true;
-        assert!(mcu_rom_capabilities(&params).contains(McuRomCapabilities::DOT_LOCKED_RECOVERY));
+        let capabilities = mcu_rom_capabilities(&params);
+        assert!(capabilities.contains(
+            McuRomCapabilities::DOT_BOOT
+                | McuRomCapabilities::DOT_LOCKED_RECOVERY
+                | McuRomCapabilities::STREAMING_BOOT_I3C
+        ));
+        assert!(!capabilities.contains(McuRomCapabilities::I3C_DOT_RECOVERY));
 
+        #[cfg(hw_capability = "rom-i3c-dot-recovery")]
         let i3c_handler = TestI3cRecoveryHandler;
+        #[cfg(hw_capability = "rom-i3c-dot-recovery")]
         let i3c_handlers = [DotLockedRecoveryEntry {
             handler: &i3c_handler,
             policy: DotLockedRecoveryErrorPolicy::Continue,
         }];
-        params.dot_locked_recovery_handlers = &i3c_handlers;
-        assert!(mcu_rom_capabilities(&params).contains(McuRomCapabilities::I3C_DOT_RECOVERY));
+        #[cfg(hw_capability = "rom-i3c-dot-recovery")]
+        {
+            params.dot_locked_recovery_handlers = &i3c_handlers;
+            assert!(mcu_rom_capabilities(&params).contains(McuRomCapabilities::I3C_DOT_RECOVERY));
+        }
 
         params.owner_pk_hash_policy = OwnerPkHashPolicy::ForceFuse;
         let capabilities = mcu_rom_capabilities(&params);
@@ -378,8 +400,11 @@ mod capability_tests {
         assert!(!capabilities.contains(McuRomCapabilities::DOT_LOCKED_RECOVERY));
         assert!(!capabilities.contains(McuRomCapabilities::I3C_DOT_RECOVERY));
 
-        params.force_i3c_services = true;
-        assert!(mcu_rom_capabilities(&params).contains(McuRomCapabilities::I3C_DOT_RECOVERY));
+        #[cfg(hw_capability = "rom-i3c-dot-recovery")]
+        {
+            params.force_i3c_services = true;
+            assert!(mcu_rom_capabilities(&params).contains(McuRomCapabilities::I3C_DOT_RECOVERY));
+        }
     }
 
     #[test]
@@ -1098,12 +1123,14 @@ fn attempt_dot_locked_recovery(
 /// The handler runs the interactive I3C command loop (DOT_RECOVERY,
 /// DOT_OVERRIDE, etc.) and returns success if the loop completes
 /// without error.
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 pub struct I3cDotLockedRecoveryHandler {
     pub i3c_base: caliptra_mcu_romtime::StaticRef<caliptra_mcu_registers_generated::i3c::regs::I3c>,
     pub services: crate::I3cServicesModes,
     pub i3c_target_addr: u8,
 }
 
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 impl crate::device_ownership_transfer::DotLockedRecoveryHandler for I3cDotLockedRecoveryHandler {
     fn supports_i3c_dot_recovery(&self) -> bool {
         self.services.contains(I3cServicesModes::DOT_RECOVERY)
@@ -1114,7 +1141,7 @@ impl crate::device_ownership_transfer::DotLockedRecoveryHandler for I3cDotLocked
         env: &mut RomEnv,
         ctx: &crate::device_ownership_transfer::DotLockedRecoveryContext<'_>,
     ) -> caliptra_mcu_error::McuResult<()> {
-        let dot_ctx = crate::DotContext {
+        let dot_ctx = DotContext {
             soc_manager: &mut env.soc_manager,
             mci: &env.mci,
             otp: &env.otp,
@@ -1139,13 +1166,14 @@ impl crate::device_ownership_transfer::DotLockedRecoveryHandler for I3cDotLocked
 /// or timeout. Fails fatally before accessing mailbox SRAM if ownership cannot
 /// be acquired. Releases ownership after the handler returns, including on error.
 /// Sets boot status checkpoints on entry and successful exit.
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 #[inline(never)]
 fn enter_i3c_services(
     mci: &caliptra_mcu_romtime::Mci,
     i3c_base: caliptra_mcu_romtime::StaticRef<caliptra_mcu_registers_generated::i3c::regs::I3c>,
     services: I3cServicesModes,
     target_addr: u8,
-    dot_ctx: Option<crate::DotContext<'_>>,
+    dot_ctx: Option<DotContext<'_>>,
 ) {
     // Extend the watchdog timeout for I3C services since the loop may run
     // for an extended period waiting for commands from the BMC.
@@ -1225,7 +1253,7 @@ fn enter_i3c_services(
         .write(MboxExecute::Execute::CLEAR);
 }
 
-#[cfg(test)]
+#[cfg(all(test, hw_capability = "rom-i3c-dot-recovery"))]
 mod i3c_services_tests {
     extern crate std;
 
@@ -1349,6 +1377,7 @@ impl BootFlow for ColdBoot {
         } else {
             env.i3c_base
         };
+        #[cfg(hw_capability = "rom-i3c-dot-recovery")]
         let i3c_target_addr = if straps.active_i3c == 1 {
             straps.i3c1_static_addr
         } else {
@@ -1881,13 +1910,14 @@ impl BootFlow for ColdBoot {
         }
 
         // Enter I3C services unconditionally if force_i3c_services is set
+        #[cfg(hw_capability = "rom-i3c-dot-recovery")]
         if params.force_i3c_services {
             if let Some(services) = params.i3c_services {
                 let dot_ctx = params.dot_flash.map(|dot_flash| {
                     let key_type = params
                         .dot_stable_key_type
                         .unwrap_or(CmStableKeyType::IDevId);
-                    crate::DotContext {
+                    DotContext {
                         soc_manager: &mut env.soc_manager,
                         mci: &env.mci,
                         otp: &env.otp,

@@ -129,7 +129,7 @@ policy is compiled into `RomParameters::dot_locked_recovery_handlers`:
 |---|---|---|
 | Reset-flow backup recovery | `dot_recovery_reset_flow`, `DotRecoveryPolicy::BackupBlob`, and `dot_recovery_handler`. | Restores and re-verifies the active blob, then continues the same cold boot without changing DOT fuse state. |
 | Ordered backup recovery | A `BackupBlobRecoveryHandler` entry in `dot_locked_recovery_handlers`. | Restores the active blob; the handler manager then requests a warm reset. |
-| I3C DOT recovery services | `I3cServicesModes::DOT_RECOVERY` plus an external recovery agent over I3C. | Allows `DOT_STATUS`, `DOT_RECOVERY`, and `DOT_OVERRIDE` commands over ROM I3C services. |
+| I3C DOT recovery services (2.1 only) | `I3cServicesModes::DOT_RECOVERY` plus an external recovery agent over I3C. | Allows `DOT_STATUS`, `DOT_RECOVERY`, and `DOT_OVERRIDE` commands over ROM I3C services. |
 | DOT recovery reset coordination | `RomParameters::dot_recovery_reset_flow` plus BMC policy for the next boot. | On locked DOT failure, ROM publishes `DEVICE_STATUS_0 = 0x0094_000E` before fatal error. On the subsequent cold boot, BMC writes `DEVICE_RESET.RESET_CTRL = 0x10` to force the fused owner hash, or `0x11` to continue regular DOT verification. |
 
 Integrators may configure more than one locked-state recovery handler; ROM tries
@@ -138,8 +138,10 @@ ordered handler chain runs only when `dot_recovery_reset_flow` is disabled; the
 reset-coordination path instead attempts its singular backup handler and then
 reports failure to the BMC. The I3C service path is a ROM recovery protocol and
 is separate from Runtime's in-band MCI mailbox and out-of-band SPDM VDM command
-paths. DOT I3C service commands are available only when the platform enables
-the corresponding ROM service mode.
+paths. DOT I3C service commands are available only on 2.1 when the platform
+enables the corresponding ROM service mode. On 2.2, use the
+[BMC reset coordination](dot_i3c.md#system-error-recovery-flow) and
+[Runtime DOT repair](dot.md#recovery-mechanisms) workflow instead.
 
 ### Fuse storage cost summary
 
@@ -847,4 +849,3 @@ across hitless updates:
 3. In userspace, open `PersistentSramStore::new(driver_num)`.  Each
    capsule instance exposes only `0..slice.len()` of its own slice, so
    subsystems cannot read or overwrite one another's persistent storage.
-
