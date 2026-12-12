@@ -119,7 +119,14 @@ pub const ROM_ONLY_TEST_FEATURES: &[&str] = &[
 pub const LATEST_ROM_ONLY_TEST_FEATURES: &[&str] =
     &["test-lpcip-usb-enumeration", "test-lpcip-usb-ocp-recovery"];
 
-pub const LATEST_EMULATOR_ROM_ONLY_TEST_FEATURES: &[&str] = &["test-lpcip-usb-host"];
+// `test-rom-patch-demo` and `test-rom-exception` are listed so that precheckin builds,
+// size-checks, lints and panic-checks each variant. The integration tests do not use these
+// builds: they compile their own copy from source, because they need the matching `.elf`.
+pub const LATEST_EMULATOR_ROM_ONLY_TEST_FEATURES: &[&str] = &[
+    "test-lpcip-usb-host",
+    "test-rom-patch-demo",
+    "test-rom-exception",
+];
 
 pub const LATEST_FPGA_ROM_ONLY_TEST_FEATURES: &[&str] = &["htg940"];
 

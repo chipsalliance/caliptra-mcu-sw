@@ -60,3 +60,9 @@ svn-manifest = []
 # test to exercise `FwHitlessUpdate::run` without a real PLDM update flow.
 test-force-hitless-update = []
 stable-owner-key = []
+# Test-only: links a demo replacement for the ROM banner function into
+# `.patch_funcs`, for the ROM patching integration test.
+test-rom-patch-demo = []
+# Test-only: `rom_start` executes an illegal instruction right after the banner,
+# to check that a ROM exception still reaches `_exception_handler`.
+test-rom-exception = []

@@ -805,7 +805,7 @@ platform.  For the reference emulator builds the manifests are:
 | File | Profile | SRAM size |
 |------|---------|-----------|
 | `firmware-bundler/reference/emulator/user-app.toml` | release (shipping) | 512 KiB |
-| `firmware-bundler/reference/emulator/user-app-devel.toml` | devel / debug | 1 MiB |
+| `firmware-bundler/reference/emulator/user-app-devel.toml` | devel / debug | 0xF_6000 bytes (the top of the 1 MiB MCU SRAM holds the ROM patch blob) |
 | `firmware-bundler/reference/fpga/user-app.toml` | FPGA | platform-specific |
 
 Open the manifest for your target and adjust `storage_size`:

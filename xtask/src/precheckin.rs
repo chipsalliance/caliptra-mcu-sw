@@ -12,7 +12,7 @@ pub(crate) fn precheckin(rom_variants: &[RomVariant]) -> Result<()> {
     crate::docs::check_docs()?;
     crate::registers::autogen(true, &[], &[], None, None)?;
 
-    // Default `devel` profile: 1 MB SRAM, no `release` feature, all debug
+    // Default `devel` profile: larger SRAM (0xF_6000 bytes), no `release` feature, all debug
     // components present.  Catches code that the dev-time build would actually
     // exercise.  Artifacts land in `target/<tuple>/devel/`.
     caliptra_mcu_builder::runtime_build_with_apps(

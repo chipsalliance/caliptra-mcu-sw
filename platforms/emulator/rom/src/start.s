@@ -28,7 +28,9 @@ _start:
 
     # Interrupts are disabled within the ROM, so the only possible trap trigger is an exception.
     # As such, configure mtvec with the address of the exception handler in direct mode.
-    la t0, _exception_handler
+    # ROM_RESET_MTVEC is _exception_handler, or _nonpatchable_fault_handler when the ROM is built
+    # with ROM patching; the patching code then sets the handler for the rest of the pass.
+    la t0, ROM_RESET_MTVEC
     csrw mtvec, t0
 
     # Initialize MRAC (Region Access Control Register)
@@ -76,6 +78,7 @@ end_copy_data:
 
 .section .text.init
 .align 8
+.global _exception_handler
 _exception_handler:
     # Save the SP to mscratch
     csrw mscratch, sp

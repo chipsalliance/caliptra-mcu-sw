@@ -297,12 +297,14 @@ mod tests {
 
     const EMULATOR_SRAM_BASE: u32 = 0x4000_0000;
     const CPTRA_SRAM_AXI_BASE: u32 = 0xA8C0_0000;
-    const DEVEL_DMA_SRAM_SIZE: u32 = 0x0010_0000 - 0x1000;
+    // The devel runtime SRAM is 0xF_6000 bytes (the ROM patch blob is above it); the last
+    // 4 KiB are persistent storage.
+    const DEVEL_DMA_SRAM_SIZE: u32 = 0x000F_6000 - 0x1000;
     const RELEASE_DMA_SRAM_SIZE: u32 = 0x0008_0000 - 0x1000;
 
     #[test]
     fn translate_local_to_cptra_axi_excludes_reserved_storage() {
-        // Valid translation right up to _sstorage in devel (1 MiB - 4 KiB) and release (512 KiB - 4 KiB)
+        // Valid translation right up to _sstorage in devel (0xF_6000 - 4 KiB) and release (512 KiB - 4 KiB)
         assert_eq!(
             Dma::translate_local_to_cptra_axi(
                 EMULATOR_SRAM_BASE,
