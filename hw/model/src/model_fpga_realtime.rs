@@ -478,6 +478,8 @@ impl McuHwModel for ModelFpgaRealtime {
                     .lifecycle_controller_state
                     .map(|s| caliptra_hw_model::LifecycleControllerState::from(u8::from(s))),
                 use_strap_secrets: params.use_strap_secrets,
+                // The reset is released below, after the OTP memory is final.
+                hold_in_reset: true,
                 ..Default::default()
             },
         };
@@ -487,19 +489,17 @@ impl McuHwModel for ModelFpgaRealtime {
 
         // Overlay test-provided OTP fuse contents (e.g. DOT/recovery fuses) on
         // top of the standard fuses the base model already provisioned. The
-        // base `new_unbooted` powers the subsystem up at the end, latching the
-        // OTP image (buffered secret partitions latch at power-up); mutating
-        // the OTP backing while the controller is live corrupts its background
-        // integrity/consistency checks. Hold the subsystem in reset, OR in the
-        // requested fuses, then power back up so the OTP controller latches
-        // them cleanly. OTP is one-time programmable (bits only go 0->1), and
+        // OTP controller latches the OTP image when the subsystem powers up
+        // (buffered secret partitions latch at power-up); mutating the OTP
+        // backing while the controller is live corrupts its background
+        // integrity/consistency checks. The subsystem is in reset while the
+        // requested fuses are ORed in, so the OTP controller latches them
+        // cleanly. OTP is one-time programmable (bits only go 0->1), and
         // the DOT/vendor-secret partitions are zero in the base image, so the
         // standard fuses are preserved. The read-modify-write goes through a
         // heap Vec + `copy_from_slice` so LLVM emits a memcpy: byte-by-byte
         // writes to the FPGA block RAM fault with SIGBUS.
         if let Some(otp_memory) = params.otp_memory {
-            base.set_subsystem_reset(true);
-            std::thread::sleep(Duration::from_micros(1));
             let mut otp_data = base.otp_slice().to_vec();
             if otp_memory.len() > otp_data.len() {
                 bail!(
@@ -512,8 +512,11 @@ impl McuHwModel for ModelFpgaRealtime {
                 *dst |= *src;
             }
             base.otp_slice().copy_from_slice(&otp_data);
-            base.set_subsystem_reset(false);
         }
+        // The first boot starts here. Resetting the subsystem again once the MCU ROM runs
+        // can cut one of its bus transactions short, and its next bus access then hangs.
+        println!("Taking subsystem out of reset");
+        base.set_subsystem_reset(false);
 
         // In Manufacturing lifecycle, enable IDevID CSR generation by writing
         // the GENERATE_IDEVID_CSR flag to cptra_dbg_manuf_service_reg.
