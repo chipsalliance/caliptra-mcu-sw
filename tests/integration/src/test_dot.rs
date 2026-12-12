@@ -3302,11 +3302,13 @@ mod test {
             ..Default::default()
         });
 
+        // ROM-only FPGA boot returns before recovery completes.
+        let start = hw.cycle_count();
         hw.step_until(|m| {
             m.mci_boot_milestones()
                 .contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE)
                 || m.mci_fw_fatal_error().is_some()
-                || m.cycle_count() > 100_000_000
+                || m.cycle_count() - start > 800_000_000
         });
 
         let fatal_error = hw.mci_fw_fatal_error();
