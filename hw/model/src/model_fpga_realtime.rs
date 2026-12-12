@@ -567,6 +567,10 @@ impl McuHwModel for ModelFpgaRealtime {
                     .map(|s| caliptra_hw_model::LifecycleControllerState::from(u8::from(s))),
                 use_strap_secrets: params.use_strap_secrets,
                 target_provisioning_stage: params.target_provisioning_stage,
+                // The reset is released below, after the input wires and the OTP memory are
+                // final.
+                #[cfg(hw_rev = "latest")]
+                hold_in_reset: true,
                 ..Default::default()
             },
         };
@@ -585,19 +589,24 @@ impl McuHwModel for ModelFpgaRealtime {
 
         // Overlay test-provided OTP fuse contents (e.g. DOT/recovery fuses) on
         // top of the standard fuses the base model already provisioned. The
-        // base `new_unbooted` powers the subsystem up at the end, latching the
-        // OTP image (buffered secret partitions latch at power-up); mutating
-        // the OTP backing while the controller is live corrupts its background
-        // integrity/consistency checks. Hold the subsystem in reset, OR in the
-        // requested fuses, then power back up so the OTP controller latches
-        // them cleanly. OTP is one-time programmable (bits only go 0->1), and
+        // OTP controller latches the OTP image when the subsystem powers up
+        // (buffered secret partitions latch at power-up); mutating the OTP
+        // backing while the controller is live corrupts its background
+        // integrity/consistency checks. The subsystem is in reset while the
+        // requested fuses are ORed in, so the OTP controller latches them
+        // cleanly. OTP is one-time programmable (bits only go 0->1), and
         // the DOT/vendor-secret partitions are zero in the base image, so the
         // standard fuses are preserved. The read-modify-write goes through a
         // heap Vec + `copy_from_slice` so LLVM emits a memcpy: byte-by-byte
         // writes to the FPGA block RAM fault with SIGBUS.
         if let Some(otp_memory) = params.otp_memory {
-            base.set_subsystem_reset(true);
-            std::thread::sleep(Duration::from_micros(1));
+            // For hw 2.1 the base model has no `hold_in_reset` and has powered the subsystem
+            // up, so it is reset again around the write.
+            #[cfg(not(hw_rev = "latest"))]
+            {
+                base.set_subsystem_reset(true);
+                std::thread::sleep(Duration::from_micros(1));
+            }
             let mut otp_data = base.otp_slice().to_vec();
             if otp_memory.len() > otp_data.len() {
                 bail!(
@@ -623,7 +632,30 @@ impl McuHwModel for ModelFpgaRealtime {
                 params.vendor_pqc_type,
             );
             base.otp_slice().copy_from_slice(&otp_data);
+            #[cfg(not(hw_rev = "latest"))]
             base.set_subsystem_reset(false);
+        }
+        // The subsystem is still in reset, so the OTP controller has not read the seed that
+        // the base model wrote.
+        #[cfg(hw_rev = "latest")]
+        if params.blank_uds_seed {
+            use caliptra_mcu_registers_generated::fuses::{
+                SECRET_MANUF_PARTITION_BYTE_OFFSET, SECRET_MANUF_PARTITION_BYTE_SIZE,
+            };
+            let mut otp_data = base.otp_slice().to_vec();
+            otp_data[SECRET_MANUF_PARTITION_BYTE_OFFSET
+                ..SECRET_MANUF_PARTITION_BYTE_OFFSET + SECRET_MANUF_PARTITION_BYTE_SIZE]
+                .fill(0);
+            base.otp_slice().copy_from_slice(&otp_data);
+        }
+        // The first boot starts here. Resetting the subsystem again once the MCU ROM runs
+        // can cut one of its bus transactions short, and its next bus access then hangs.
+        #[cfg(hw_rev = "latest")]
+        {
+            println!("Taking subsystem out of reset");
+            base.set_subsystem_reset(false);
+            // The base model skips this check while it holds the subsystem in reset.
+            base.check_itrng1_mode().map_err(|e| anyhow::anyhow!(e))?;
         }
 
         // In Manufacturing lifecycle, enable IDevID CSR generation by writing

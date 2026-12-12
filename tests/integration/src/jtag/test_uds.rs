@@ -6,7 +6,7 @@ mod test {
     use std::thread;
     use std::time::Duration;
 
-    use crate::jtag::test::ss_setup;
+    use crate::jtag::test::ss_setup_with_uds;
 
     use caliptra_hw_model::jtag::CaliptraCoreReg;
     use caliptra_hw_model::openocd::openocd_jtag_tap::{JtagParams, JtagTap};
@@ -19,26 +19,16 @@ mod test {
 
     #[test]
     fn test_uds() {
-        let mut model = ss_setup(
+        // The setup for hardware revision latest writes a UDS seed. This manufacturing test
+        // needs the seed, its digest and its metadata blank at the first boot.
+        let mut model = ss_setup_with_uds(
             Some(LifecycleControllerState::Dev),
             /*rma_or_scrap_ppd=*/ false,
             /*debug_intent=*/ false,
             /*bootfsm_break=*/ true,
             /*enable_mcu_uart_log=*/ true,
+            /*blank_uds_seed=*/ true,
         );
-
-        #[cfg(hw_rev = "latest")]
-        {
-            // Normal 2.2 setup provisions UDS. This manufacturing test needs
-            // blank seed, digest and metadata before OTP initialization.
-            model.base.set_subsystem_reset(true);
-            let mut otp = model.read_otp_memory();
-            otp[SECRET_MANUF_PARTITION_BYTE_OFFSET
-                ..SECRET_MANUF_PARTITION_BYTE_OFFSET + SECRET_MANUF_PARTITION_BYTE_SIZE]
-                .fill(0);
-            model.base.otp_slice().copy_from_slice(&otp);
-            model.base.set_subsystem_reset(false);
-        }
 
         // check UDS is blank
         let before_uds = &model.read_otp_memory()[SECRET_MANUF_PARTITION_BYTE_OFFSET
