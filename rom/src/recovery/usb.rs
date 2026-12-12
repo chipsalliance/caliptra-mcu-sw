@@ -22,7 +22,6 @@ pub(crate) fn validate(params: &RomParameters, mci: &Mci) -> McuResult<()> {
             && (provider_boot
                 || params.image_provider_manager.is_some()
                 || params.request_network_boot
-                || params.force_i3c_services
                 || params.dot_recovery_reset_flow))
     {
         return Err(McuError::ROM_COLD_BOOT_RECOVERY_NOT_CONFIGURED_ERROR);
@@ -321,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_provider_bypass_network_and_forced_services() {
+    fn rejects_provider_bypass_and_network_boot() {
         let mci = mci();
         let mut params = params();
         params.request_recovery_boot = true;
@@ -330,9 +329,6 @@ mod tests {
         params.request_network_boot = true;
         assert!(validate(&params, &mci).is_err());
         params.request_network_boot = false;
-        params.force_i3c_services = true;
-        assert!(validate(&params, &mci).is_err());
-        params.force_i3c_services = false;
         assert!(validate(&params, &mci_with_wire(1 << 29)).is_err());
     }
 

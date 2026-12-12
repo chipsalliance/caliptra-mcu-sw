@@ -1626,6 +1626,7 @@ pub enum DotLockedRecoveryErrorPolicy {
 /// the caller will then trigger a warm reset.
 pub trait DotLockedRecoveryHandler {
     /// Return whether this handler provides DOT recovery over I3C.
+    #[cfg(hw_capability = "rom-i3c-dot-recovery")]
     fn supports_i3c_dot_recovery(&self) -> bool {
         false
     }

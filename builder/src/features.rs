@@ -1,5 +1,7 @@
 // Licensed under the Apache-2.0 license
 
+use caliptra_mcu_hw_revision::{Capability, HardwareRevision};
+
 pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "active-i3c1",
     "test-i3c-simple",
@@ -98,8 +100,7 @@ pub const RELEASE_RUNTIME_TEST_FEATURES: &[&str] =
     &["test-flash-based-boot", "test-defmt-logging-release"];
 
 /// ROM-only test features that need a prebuilt ROM but no custom runtime.
-/// These features exist in both the emulator and FPGA ROM crates; the
-/// standard runtime is used unmodified.
+/// Filter these by hardware revision before building their fixtures.
 pub const ROM_ONLY_TEST_FEATURES: &[&str] = &[
     "ocp-lock",
     "stable-owner-key",
@@ -121,6 +122,13 @@ pub const LATEST_ROM_ONLY_TEST_FEATURES: &[&str] =
 pub const LATEST_EMULATOR_ROM_ONLY_TEST_FEATURES: &[&str] = &["test-lpcip-usb-host"];
 
 pub const LATEST_FPGA_ROM_ONLY_TEST_FEATURES: &[&str] = &["htg940"];
+
+pub(crate) fn rom_test_features_supported(revision: HardwareRevision, features: &str) -> bool {
+    revision.supports(Capability::RomI3cDotRecovery)
+        || !features
+            .split(',')
+            .any(|feature| feature == "test-i3c-services")
+}
 
 pub fn latest_rom_only_test_features(
     revision: caliptra_mcu_hw_revision::HardwareRevision,
@@ -171,7 +179,7 @@ impl RomVariant {
     }
 }
 
-/// Revision-independent ROM variants exercised by per-variant checks.
+/// ROM variants exercised by per-variant checks when supported by the revision.
 ///
 /// Mirrors what `cargo xtask all-build` builds for CI, so any size
 /// regression or panic introduction in a feature ROM is caught by
@@ -200,11 +208,19 @@ pub const ROM_VARIANTS: &[RomVariant] = &[
     RomVariant::new(Some("fpga"), Some("hw-2-1,test-stash-rom-digest")),
 ];
 
-/// Include latest-only ROMs in size, lint and panic checks, but never on 2.1.
+/// Select ROMs for size, lint, and panic checks for the chosen revision.
 pub fn default_rom_variants(
     revision: caliptra_mcu_hw_revision::HardwareRevision,
 ) -> Vec<RomVariant> {
-    let mut variants = ROM_VARIANTS.to_vec();
+    let mut variants: Vec<_> = ROM_VARIANTS
+        .iter()
+        .copied()
+        .filter(|variant| {
+            variant
+                .features
+                .is_none_or(|features| rom_test_features_supported(revision, features))
+        })
+        .collect();
     for platform in [None, Some("fpga")] {
         for feature in latest_rom_only_test_features(revision, platform.unwrap_or("emulator")) {
             variants.push(RomVariant::new(platform, Some(feature)));
@@ -262,7 +278,21 @@ pub fn parse_variants(s: &str) -> Result<Vec<RomVariant>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caliptra_mcu_hw_revision::HardwareRevision;
+
+    #[test]
+    fn legacy_i3c_service_fixture_is_only_built_on_2_1() {
+        let variant = RomVariant::new(None, Some("test-i3c-services"));
+        assert!(default_rom_variants(HardwareRevision::V2_1).contains(&variant));
+        assert!(!default_rom_variants(HardwareRevision::Latest).contains(&variant));
+        assert!(rom_test_features_supported(
+            HardwareRevision::V2_1,
+            "hw-2-1,test-i3c-services"
+        ));
+        assert!(!rom_test_features_supported(
+            HardwareRevision::Latest,
+            "test-rom-hooks,test-i3c-services"
+        ));
+    }
 
     #[test]
     fn latest_usb_roms_are_checked_only_on_latest_hardware() {

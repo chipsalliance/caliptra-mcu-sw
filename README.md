@@ -68,6 +68,7 @@ selected hardware revision and its pinned Core:
 | `mbox-status-completion` (mailbox completion uses non-BUSY status) | No | Yes |
 | `dedicated-itrng-config` (dedicated CONFIG_2 and independent ES1 configuration) | No | Yes |
 | `rom-patching` (reserves PMP entries 56..63 for MCU ROM patching) | No | Yes |
+| `rom-i3c-dot-recovery` (legacy ROM I3C DOT command service) | Yes | No |
 
 Add capabilities and their revision mapping in `hw/revision/src/lib.rs`; each
 consuming crate's build script must call `emit_build_configuration()`. Ordinary
