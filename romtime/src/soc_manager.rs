@@ -298,6 +298,15 @@ impl CaliptraSoC {
             None => return Ok(None),
         };
 
+        if dlen_bytes < resp_min_size || dlen_bytes > resp_size {
+            self.abort_request();
+            return Err(CaliptraApiError::MailboxUnexpectedResponseLen {
+                expected_min: resp_min_size as u32,
+                expected_max: resp_size as u32,
+                actual: dlen_bytes as u32,
+            });
+        }
+
         let expected_checksum = self.soc_mbox().dataout().read();
 
         Ok(Some(CaliptraMailboxResponse {
@@ -608,5 +617,67 @@ impl Drop for CaliptraMailboxResponse<'_> {
     fn drop(&mut self) {
         // Release the lock
         self.soc_mbox.execute().write(|w| w.execute(false));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use std::boxed::Box;
+
+    #[test]
+    fn response_length_bounds_release_rejected_transactions() {
+        let mut registers = Box::new([0u32; 64]);
+        let mut soc = CaliptraSoC {
+            _private: (),
+            soc_ifc_addr: core::ptr::null_mut(),
+            soc_ifc_trng_addr: core::ptr::null_mut(),
+            soc_mbox_addr: registers.as_mut_ptr(),
+        };
+        let min = mem::size_of::<MailboxRespHeader>();
+        let max = min + 8;
+
+        fn prepare_response(soc: &mut CaliptraSoC, len: usize) {
+            // Model a Core response using ordinary backing registers, not host mailbox access.
+            soc.soc_mbox().dlen().write(|_| len as u32);
+            soc.soc_mbox()
+                .status()
+                .write(|w| w.status(|s| s.data_ready()));
+            soc.soc_mbox().execute().write(|w| w.execute(true));
+        }
+
+        for len in [0, min - 1, min, min + 1, max - 1, max, max + 1] {
+            prepare_response(&mut soc, len);
+            match soc.finish_mailbox_resp(min, max) {
+                Err(CaliptraApiError::MailboxUnexpectedResponseLen {
+                    expected_min,
+                    expected_max,
+                    actual,
+                }) => {
+                    assert!(len < min || len > max);
+                    assert_eq!(expected_min as usize, min);
+                    assert_eq!(expected_max as usize, max);
+                    assert_eq!(actual as usize, len);
+                }
+                Ok(Some(mut response)) => {
+                    assert!((min..=max).contains(&len));
+                    assert_eq!(response.len(), len);
+                    assert_eq!(response.by_ref().count(), len.div_ceil(4));
+                    response.verify_checksum().unwrap();
+                }
+                _ => panic!("unexpected response result for length {len}"),
+            }
+            assert!(!soc.soc_mbox().execute().read().execute());
+
+            prepare_response(&mut soc, min);
+            {
+                let mut response = soc.finish_mailbox_resp(min, max).unwrap().unwrap();
+                assert_eq!(response.by_ref().count(), min.div_ceil(4));
+                response.verify_checksum().unwrap();
+            }
+            assert!(!soc.soc_mbox().execute().read().execute());
+        }
     }
 }
