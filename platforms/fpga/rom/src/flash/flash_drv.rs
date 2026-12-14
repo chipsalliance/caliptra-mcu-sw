@@ -318,8 +318,11 @@ impl FpgaFlashCtrl {
 
     fn poll_for_completion(&self) -> Result<(), FlashDrvError> {
         while self.registers.op_status.read(OpStatus::Done) == 0 {}
-        self.registers.op_status.modify(OpStatus::Done::CLEAR);
-        if self.registers.op_status.read(OpStatus::Err) != 0 {
+        let status = self.registers.op_status.extract();
+        self.registers
+            .op_status
+            .modify(OpStatus::Done::CLEAR + OpStatus::Err::CLEAR);
+        if status.read(OpStatus::Err) != 0 {
             Err(FlashDrvError::FAIL)
         } else {
             Ok(())
@@ -356,6 +359,28 @@ mod tests {
                 unsafe { core::ptr::read_volatile((ctrl.page_buffer_addr as *const u8).add(i)) };
         }
         bytes
+    }
+
+    #[test]
+    fn failed_completion_is_acknowledged_before_next_success() {
+        for error in 1..=7 {
+            let ctrl = controller(0);
+            ctrl.registers
+                .op_status
+                .write(OpStatus::Done::SET + OpStatus::Err.val(error));
+
+            assert!(matches!(
+                ctrl.poll_for_completion(),
+                Err(FlashDrvError::FAIL)
+            ));
+            assert_eq!(ctrl.registers.op_status.read(OpStatus::Done), 0);
+            assert_eq!(ctrl.registers.op_status.read(OpStatus::Err), 0);
+
+            complete_next_operation(&ctrl);
+            assert!(ctrl.poll_for_completion().is_ok());
+            assert_eq!(ctrl.registers.op_status.read(OpStatus::Done), 0);
+            assert_eq!(ctrl.registers.op_status.read(OpStatus::Err), 0);
+        }
     }
 
     #[test]
