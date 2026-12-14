@@ -710,7 +710,7 @@ impl ColdBoot {
         }
 
         let mut resp_buf = [0u8; core::mem::size_of::<StashMeasurementResp>()];
-        if let Err(err) = soc_manager.finish_mailbox_resp_bytes(&mut resp_buf) {
+        if let Err(err) = soc_manager.finish_mailbox_resp_bytes_exact(&mut resp_buf) {
             caliptra_mcu_romtime::println!(
                 "[mcu-rom] STASH_MEASUREMENT finish error: {}",
                 HexWord(Self::err_code(&err))
@@ -764,7 +764,7 @@ impl ColdBoot {
 
         let mut resp_buf = [0u8; core::mem::size_of::<CmImportResp>()];
         if soc_manager
-            .finish_mailbox_resp_bytes(&mut resp_buf)
+            .finish_mailbox_resp_bytes_exact(&mut resp_buf)
             .is_err()
         {
             fatal_error(McuError::ROM_COLD_BOOT_ENCRYPTED_FW_DECRYPT_KEY_IMPORT_FINISH_FAILED);
@@ -818,7 +818,7 @@ impl ColdBoot {
 
         let mut resp_buf = [0u8; core::mem::size_of::<CmAesGcmDecryptDmaResp>()];
         if soc_manager
-            .finish_mailbox_resp_bytes(&mut resp_buf)
+            .finish_mailbox_resp_bytes_exact(&mut resp_buf)
             .is_err()
         {
             fatal_error(McuError::ROM_COLD_BOOT_ENCRYPTED_FW_DECRYPT_DMA_FINISH_FAILED);
@@ -873,7 +873,7 @@ impl ColdBoot {
 
         let mut resp_buf = [0u8; core::mem::size_of::<ActivateFirmwareResp>()];
         if soc_manager
-            .finish_mailbox_resp_bytes(&mut resp_buf)
+            .finish_mailbox_resp_bytes_exact(&mut resp_buf)
             .is_err()
         {
             fatal_error(McuError::ROM_COLD_BOOT_ENCRYPTED_FW_ACTIVATE_FINISH_FAILED);
@@ -901,7 +901,7 @@ impl ColdBoot {
 
         let mut resp_buf = [0u8; core::mem::size_of::<GetMcuFwSizeResp>()];
         if soc_manager
-            .finish_mailbox_resp_bytes(&mut resp_buf)
+            .finish_mailbox_resp_bytes_exact(&mut resp_buf)
             .is_err()
         {
             fatal_error(McuError::ROM_COLD_BOOT_GET_FW_SIZE_FINISH_FAILED);
@@ -985,7 +985,7 @@ impl ColdBoot {
         {
             let mut resp_buf =
                 [0u8; core::mem::size_of::<caliptra_api::mailbox::ZeroizeUdsFeResp>()];
-            if let Err(err) = soc_manager.finish_mailbox_resp_bytes(&mut resp_buf) {
+            if let Err(err) = soc_manager.finish_mailbox_resp_bytes_exact(&mut resp_buf) {
                 caliptra_mcu_romtime::println!(
                     "[mcu-rom] FIPS zeroization: ZEROIZE_UDS_FE finish failed: {}",
                     HexWord(Self::err_code(&err))
@@ -1065,7 +1065,7 @@ impl ColdBoot {
         }
 
         let mut resp_buf = [0u8; core::mem::size_of::<OcpLockReportHekMetadataResp>()];
-        if let Err(err) = soc_manager.finish_mailbox_resp_bytes(&mut resp_buf) {
+        if let Err(err) = soc_manager.finish_mailbox_resp_bytes_exact(&mut resp_buf) {
             caliptra_mcu_romtime::println!(
                 "[mcu-rom] REPORT_HEK_METADATA finish error: {}",
                 HexWord(Self::err_code(&err))
