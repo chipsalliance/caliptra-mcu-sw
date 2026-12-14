@@ -1,0 +1,16 @@
+# Licensed under the Apache-2.0 license
+
+[package]
+name = "caliptra-mcu1-test-loader"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "caliptra-mcu1-test-loader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+caliptra-mcu-config-fpga.workspace = true

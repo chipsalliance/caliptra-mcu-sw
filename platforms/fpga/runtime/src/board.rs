@@ -1380,7 +1380,7 @@ pub unsafe fn main() {
 
     mci_wdt.set_flow_milestone(McuBootMilestones::FIRMWARE_OS_INITIALIZED.into());
     #[cfg(feature = "test-usb-stress-dev0")]
-    crate::tests::usb_stress_test::start(mux_alarm, fpga_peripherals);
+    crate::tests::usb_stress_test::start(mux_alarm, &fpga_peripherals.usb_stress);
     board_kernel.kernel_loop(veer, chip, None::<&kernel::ipc::IPC<0>>, &main_loop_cap);
 }
 
