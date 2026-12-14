@@ -162,8 +162,8 @@ mod test {
         /// Cargo profile to use for a from-source runtime build.
         pub profile: Option<&'a str>,
         /// `(address, bytes)` pairs written over the model's bus after the model
-        /// is created and before it boots, e.g. a ROM patch blob in MCU SRAM or
-        /// a preloaded MCI ROM Patch SRAM. Each length must be a multiple of 4.
+        /// is created and before it boots, e.g. a ROM patch blob in staging SRAM
+        /// or a preloaded MCI ROM Patch SRAM. Each length must be a multiple of 4.
         pub sram_preload: Vec<(u32, Vec<u8>)>,
         /// Override the Caliptra firmware SVN. Forces a from-source
         /// Caliptra FW + SoC manifest build (ignoring any prebuilt
@@ -364,7 +364,7 @@ mod test {
         let name = format!("runtime{}-{}.bin", feature_name, platform);
 
         // `MCU_TEST_PROFILE` opt-in: lets a developer switch the
-        // test firmware build between `devel` (default; 0xF_6000-byte SRAM,
+        // test firmware build between `devel` (default; 1 MB SRAM,
         // debug components present) and `release` (512 KB SRAM,
         // debug stripped) without code churn. Mirrors xtask's
         // semantics: when the caller asks for `release`, also enable
@@ -1000,7 +1000,8 @@ mod test {
         hw
     }
 
-    /// Writes `bytes` as 32-bit words at bus address `addr` (MCU SRAM, MCI ROM Patch SRAM, ...).
+    /// Writes `bytes` as 32-bit words at bus address `addr` (staging SRAM, MCI ROM Patch SRAM,
+    /// ...).
     pub(crate) fn write_words(hw: &mut DefaultHwModel, addr: u32, bytes: &[u8]) {
         assert!(
             bytes.len().is_multiple_of(4),

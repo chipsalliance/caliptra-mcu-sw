@@ -12,11 +12,30 @@ Abstract:
     the patch SRAM (after populating it, or when an earlier pass left a patch),
     arms the PMP redirects (entries 56..63) and installs the redirect handler.
 
-    `populate_probe_and_arm` runs on every ROM pass, from `main`, before
-    `rom_entry`. Everything in this file is non-patchable: it runs before the
-    redirects are armed (populate, probe, arm) or while they are armed (the
-    redirect handler), so a redirect on it would never fire or would recurse.
-    Rules for editing it:
+    Platform contract. A platform ROM built with the `rom-patching` hardware
+    capability must:
+
+    - call `populate_probe_and_arm(blob)` from its `main`, before any other
+      ROM code runs. `main` itself must be in `.text.nonpatchable`
+      (`#[link_section = ".text.nonpatchable"]`), and `blob` is the platform's
+      patch blob area (it stands in for the OTP read on silicon);
+    - in its `start.s`, export `_exception_handler` (`.global`) and set `mtvec`
+      at reset to `_nonpatchable_fault_handler` instead of
+      `_exception_handler`. This module then sets `mtvec` for the rest of the
+      pass: to the redirect handler, or back to `_exception_handler`;
+    - define the `rom_patch_funcs` window (patch SRAM base + 0x48, and its
+      capacity) in its firmware-bundler manifest, which gives the linker
+      symbols `PATCH_FUNCS_START` and `PATCH_FUNCS_LENGTH`;
+    - build its ROM with the 4-byte function alignment flag (see
+      `builder/src/rom.rs`), so that one NA4 PMP entry covers the first
+      instruction word of a redirected function;
+    - define `MCU_MEMORY_MAP` (see `rom.rs`). Its `mci_offset` and
+      `rom_offset` are read at run time, also by the assembly below.
+
+    Everything in this file is non-patchable: it runs before the redirects
+    are armed (populate, probe, arm) or while they are armed (the redirect
+    handler), so a redirect on it would never fire or would recurse. Rules for
+    editing it:
 
     - Functions are `#[link_section = ".text.nonpatchable"]` and
       `#[inline(never)]`; only tiny helpers are `#[inline(always)]`.
@@ -26,7 +45,8 @@ Abstract:
 
 --*/
 
-use caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP;
+use crate::MCU_MEMORY_MAP;
+use caliptra_mcu_config::McuMemoryMap;
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::mci;
 use caliptra_mcu_rom_patch::{
@@ -37,15 +57,13 @@ use caliptra_mcu_rom_patch::{
 use core::mem::offset_of;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 
-const MCI_BASE: usize = EMULATOR_MEMORY_MAP.mci_offset as usize;
+/// Byte offset of `mci_offset` in `McuMemoryMap`, for the assembly below.
+const MEMORY_MAP_MCI_OFFSET: usize = offset_of!(McuMemoryMap, mci_offset);
 const HW_FLOW_STATUS_OFFSET: usize = offset_of!(mci::regs::Mci, mci_reg_hw_flow_status);
 const FW_ERROR_FATAL_OFFSET: usize = offset_of!(mci::regs::Mci, mci_reg_fw_error_fatal);
 const FW_EXTENDED_ERROR_INFO_OFFSET: usize =
     offset_of!(mci::regs::Mci, mci_reg_fw_extended_error_info);
 const MCU_NMI_VECTOR_OFFSET: usize = offset_of!(mci::regs::Mci, mci_reg_mcu_nmi_vector);
-const HW_FLOW_STATUS: usize = MCI_BASE + HW_FLOW_STATUS_OFFSET;
-const FW_ERROR_FATAL: usize = MCI_BASE + FW_ERROR_FATAL_OFFSET;
-const MCU_NMI_VECTOR: usize = MCI_BASE + MCU_NMI_VECTOR_OFFSET;
 /// `HW_FLOW_STATUS.mcu_rom_patch_active`: set by the first patch SRAM write,
 /// cleared only by a cold reset.
 const ROM_PATCH_ACTIVE: u32 = mci::bits::HwFlowStatus::McuRomPatchActive.mask
@@ -55,14 +73,6 @@ const ROM_PATCH_ACTIVE: u32 = mci::bits::HwFlowStatus::McuRomPatchActive.mask
 const fn fw_extended_error_info_offset(i: usize) -> usize {
     FW_EXTENDED_ERROR_INFO_OFFSET + i * WORD_BYTES
 }
-/// Writing an exit code here stops the emulator (see `io::exit_emulator`).
-const EMULATOR_EXIT: usize = 0x1000_2000;
-
-/// Patch blob in MCU SRAM. It stands in for the OTP read on silicon.
-const BLOB_ADDR: usize = 0x400F_6000;
-/// Size of the patch blob area. The whole area is passed to `apply`, which
-/// reads only the size the Start Header declares.
-const BLOB_SIZE: usize = 1024;
 
 /// First PMP entry used for ROM patch redirects. Entries `PMP_FIRST_ENTRY..`
 /// `PMP_FIRST_ENTRY + PMP_ENTRY_COUNT` must match `ROM_PATCH_ENTRY_RANGE` in
@@ -77,7 +87,9 @@ const PMPADDR_FIRST: usize = 0x3B0 + PMP_FIRST_ENTRY;
 /// instruction fetch of the target word faults; data reads still work.
 const PMP_CFG_NA4_LOCKED_R: u32 = 0x91;
 
-const _: () = assert!(MCI_BASE == 0x2100_0000);
+// The assembly uses these offsets as 12-bit load and store immediates.
+const _: () = assert!(MEMORY_MAP_MCI_OFFSET.is_multiple_of(4) && MEMORY_MAP_MCI_OFFSET < 2048);
+const _: () = assert!(fw_extended_error_info_offset(3) < 2048);
 const _: () = assert!(HW_FLOW_STATUS_OFFSET == 0x34);
 const _: () = assert!(FW_ERROR_FATAL_OFFSET == 0x60);
 const _: () = assert!(FW_EXTENDED_ERROR_INFO_OFFSET == 0x70);
@@ -100,11 +112,19 @@ extern "C" {
     static PATCHABLE_TEXT_START: u8;
     static PATCHABLE_TEXT_END: u8;
 
-    // Assembly below and in start.s.
+    // Assembly below and in the platform's start.s.
     fn rom_patch_redirect_handler();
     fn rom_patch_probe(last_word: usize);
     fn _nonpatchable_fault_handler();
     fn _exception_handler();
+}
+
+/// Address of the MCI register at byte offset `offset`, from the platform
+/// memory map.
+#[inline(always)]
+fn mci_reg(offset: usize) -> usize {
+    // SAFETY: `MCU_MEMORY_MAP` is a constant the platform defines.
+    (unsafe { MCU_MEMORY_MAP.mci_offset } as usize).wrapping_add(offset)
 }
 
 /// Patch SRAM base address, from the linker's `.patch_funcs` window.
@@ -146,20 +166,23 @@ fn fence_i() {
     unsafe { core::arch::asm!("fence.i", options(nostack)) };
 }
 
-/// Runs on every ROM pass, before `rom_entry`.
+/// Runs on every ROM pass, from the platform's `main`, before any other ROM
+/// code. `blob` is the platform's patch blob area; only the size its Start
+/// Header declares is read.
 ///
 /// - `mcu_rom_patch_active` clear, blob starts with a Start Header: populate the
 ///   patch SRAM, probe it, then arm.
 /// - `mcu_rom_patch_active` set: an earlier pass populated the patch SRAM;
-///   probe it, then arm.
+///   probe it, then arm. The blob is not read.
 /// - Otherwise there is no patch: restore `mtvec` to `_exception_handler`.
 ///
-/// Every failure is fatal and reported in `FW_ERROR_FATAL`.
+/// Every failure is fatal: it is reported in `FW_ERROR_FATAL` and the ROM halts.
 #[link_section = ".text.nonpatchable"]
 #[inline(never)]
-pub fn populate_probe_and_arm() {
-    // SAFETY: MCI register address from the emulator memory map.
-    let active = unsafe { read_volatile(HW_FLOW_STATUS as *const u32) } & ROM_PATCH_ACTIVE != 0;
+pub fn populate_probe_and_arm(blob: &[u8]) {
+    // SAFETY: MCI register address from the platform memory map.
+    let hw_flow_status = unsafe { read_volatile(mci_reg(HW_FLOW_STATUS_OFFSET) as *const u32) };
+    let active = hw_flow_status & ROM_PATCH_ACTIVE != 0;
     // Every pass with the flag clear and a Start Header in the blob populates. The
     // blob stands in for OTP, which is constant, so a bad blob fails the same way
     // on every pass. On a pass after the cold pass with the flag still 0 and a
@@ -168,8 +191,11 @@ pub fn populate_probe_and_arm() {
     // unpatched. The emulator does not model that write gate. With the flag set
     // the blob is not read at all.
     if !active {
-        // SAFETY: MCU SRAM address from the emulator memory map.
-        let blob_has_patch = unsafe { read_volatile(BLOB_ADDR as *const u8) } == OP_START;
+        let blob_has_patch = match blob.first() {
+            // SAFETY: `first` is a reference into the blob area the platform passed.
+            Some(first) => (unsafe { read_volatile(first) }) == OP_START,
+            None => false,
+        };
         if !blob_has_patch {
             write_mtvec(_exception_handler as *const () as usize);
             return;
@@ -183,19 +209,20 @@ pub fn populate_probe_and_arm() {
     // vector only while populate, probe and arm run. Known limitation: an NMI
     // raised later by the redirect handler's table read goes to whatever vector
     // the ROM or runtime set by then, as without patching.
-    // SAFETY: MCI register address from the emulator memory map.
-    let saved_nmi_vector = unsafe { read_volatile(MCU_NMI_VECTOR as *const u32) };
+    let nmi_vector = mci_reg(MCU_NMI_VECTOR_OFFSET);
+    // SAFETY: MCI register address from the platform memory map.
+    let saved_nmi_vector = unsafe { read_volatile(nmi_vector as *const u32) };
     // SAFETY: as above.
     unsafe {
         write_volatile(
-            MCU_NMI_VECTOR as *mut u32,
+            nmi_vector as *mut u32,
             _nonpatchable_fault_handler as *const () as usize as u32,
         )
     };
 
     let base = patch_sram_base();
     if !active {
-        populate(base);
+        populate(base, blob);
     }
     // After populate as well as on later passes. On silicon populate's stores
     // are posted, and a rejected write (for example a patch SRAM smaller than
@@ -206,19 +233,17 @@ pub fn populate_probe_and_arm() {
     probe(base);
     arm(base);
     // SAFETY: as above.
-    unsafe { write_volatile(MCU_NMI_VECTOR as *mut u32, saved_nmi_vector) };
+    unsafe { write_volatile(nmi_vector as *mut u32, saved_nmi_vector) };
 }
 
 /// Writes the patch in the blob to the patch SRAM. Fatal if the blob is
 /// rejected or holds no patch.
 #[link_section = ".text.nonpatchable"]
 #[inline(never)]
-fn populate(base: usize) {
-    // SAFETY: the blob area is `BLOB_SIZE` bytes of MCU SRAM, readable and not
-    // written while `apply` runs.
-    let blob = unsafe { core::slice::from_raw_parts(BLOB_ADDR as *const u8, BLOB_SIZE) };
+fn populate(base: usize, blob: &[u8]) {
     let regions = Regions {
-        rom_base: EMULATOR_MEMORY_MAP.rom_offset,
+        // SAFETY: `MCU_MEMORY_MAP` is a constant the platform defines.
+        rom_base: unsafe { MCU_MEMORY_MAP.rom_offset },
         patchable_start: addr_of!(PATCHABLE_TEXT_START) as u32,
         patchable_end: addr_of!(PATCHABLE_TEXT_END) as u32,
         patch_sram_base: base as u32,
@@ -314,16 +339,13 @@ fn arm(base: usize) {
     }
 }
 
-/// Reports `code` in MCI `FW_ERROR_FATAL` and halts. No UART and no
+/// Reports `code` in MCI `FW_ERROR_FATAL` and halts in a loop. No UART and no
 /// `fatal_error()`: both are patchable code.
 #[link_section = ".text.nonpatchable"]
 #[inline(never)]
 fn fatal(code: u32) -> ! {
-    // SAFETY: MCI register and emulator exit register addresses.
-    unsafe {
-        write_volatile(FW_ERROR_FATAL as *mut u32, code);
-        write_volatile(EMULATOR_EXIT as *mut u32, code);
-    }
+    // SAFETY: MCI register address from the platform memory map.
+    unsafe { write_volatile(mci_reg(FW_ERROR_FATAL_OFFSET) as *mut u32, code) };
     loop {
         core::hint::spin_loop();
     }
@@ -340,16 +362,16 @@ static mut ROM_PATCH_HANDLER_SCRATCH: [u32; 3] = [0; 3];
 // On an instruction access fault (mcause 1) whose mepc is a redirect target,
 // it sets mepc to the replacement and returns, with every register as it was
 // at trap entry. A fault inside the handler itself goes to
-// `_nonpatchable_fault_handler`; any other trap goes to start.s
+// `_nonpatchable_fault_handler`; any other trap goes to the platform's
 // `_exception_handler` with every register restored.
 //
 // `_nonpatchable_fault_handler` is mtvec from reset until this module sets it
 // to the redirect handler or back to `_exception_handler`, and the NMI vector
 // while populate, probe and arm run (the previous NMI vector is restored before
-// `rom_entry`). It uses no stack, makes no calls and prints nothing. It records
-// mcause, mepc and mtval in FW_EXTENDED_ERROR_INFO[1..=3], reports
-// ROM_PATCH_INCOMPLETE if mepc is in the probe window and ROM_PATCH_EXCEPTION
-// otherwise, and halts.
+// returning). It uses no stack, makes no calls and prints nothing. It reads the
+// MCI base from `MCU_MEMORY_MAP`, records mcause, mepc and mtval in
+// FW_EXTENDED_ERROR_INFO[1..=3], reports ROM_PATCH_INCOMPLETE if mepc is in the
+// probe window and ROM_PATCH_EXCEPTION otherwise, and halts in a loop.
 //
 // `rom_patch_probe(a0)` loads the word at a0, the last word written to the
 // patch SRAM. A read at or above the hardware write pointer is a bus error,
@@ -419,7 +441,9 @@ core::arch::global_asm!(
     ".balign 4",
     ".global _nonpatchable_fault_handler",
     "_nonpatchable_fault_handler:",
-    "    li   t0, {mci}",
+    // t0 = MCI base, from the platform memory map in ROM.
+    "    la   t0, MCU_MEMORY_MAP",
+    "    lw   t0, {map_mci_off}(t0)",
     "    csrr t1, mcause",
     "    sw   t1, {ext_info_1}(t0)",
     "    csrr t1, mepc",
@@ -434,8 +458,6 @@ core::arch::global_asm!(
     "    li   t2, {incomplete}",
     "1:",
     "    sw   t2, {fatal_off}(t0)",
-    "    li   t0, {exit}",
-    "    sw   t2, 0(t0)",
     "2:",
     "    j    2b",
     "",
@@ -457,12 +479,11 @@ core::arch::global_asm!(
     max = const MAX_REDIRECTS,
     table_off = const REDIRECT_TABLE_OFFSET,
     entry_size = const REDIRECT_ENTRY_SIZE,
-    mci = const MCI_BASE,
+    map_mci_off = const MEMORY_MAP_MCI_OFFSET,
     ext_info_1 = const fw_extended_error_info_offset(1),
     ext_info_2 = const fw_extended_error_info_offset(2),
     ext_info_3 = const fw_extended_error_info_offset(3),
     fatal_off = const FW_ERROR_FATAL_OFFSET,
     exception = const McuError::ROM_PATCH_EXCEPTION.0.get(),
     incomplete = const McuError::ROM_PATCH_INCOMPLETE.0.get(),
-    exit = const EMULATOR_EXIT,
 );

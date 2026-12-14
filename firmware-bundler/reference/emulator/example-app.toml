@@ -3,8 +3,8 @@
 # Default (`release` profile) bundler manifest for the emulator example-app
 # build.  Uses the constrained 512 KB SRAM layout that mirrors the real device,
 # paired with the `release` cargo feature (auto-enabled by `xtask runtime-build
-# --profile release`).  See `example-app-devel.toml` for the larger
-# (0xF_6000 bytes) devel-time layout.
+# --profile release`).  See `example-app-devel.toml` for the larger 1 MB
+# devel-time layout.
 
 [platform]
 name = "emulator-example-app"

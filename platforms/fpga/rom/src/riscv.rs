@@ -15,8 +15,22 @@ Abstract:
 use crate::flash::flash_drv::{FpgaFlashCtrl, PRIMARY_FLASH_CTRL_BASE, SECONDARY_FLASH_CTRL_BASE};
 use crate::io::{print_to_console, EXITER, FATAL_ERROR_HANDLER, FPGA_WRITER};
 
-#[cfg(target_arch = "riscv32")]
-core::arch::global_asm!(include_str!("start.s"));
+// `ROM_RESET_MTVEC` is the mtvec value at reset, used by start.s. It is defined
+// in the same `global_asm!` as start.s, so it does not depend on codegen unit
+// ordering. With ROM patching it is the non-patchable fault handler, so that a
+// fault before `caliptra_mcu_rom_common::rom_patch` sets mtvec does not run the
+// patchable `exception_handler`.
+#[cfg(all(target_arch = "riscv32", not(hw_capability = "rom-patching")))]
+core::arch::global_asm!(
+    include_str!("start.s"),
+    ".set ROM_RESET_MTVEC, _exception_handler"
+);
+
+#[cfg(all(target_arch = "riscv32", hw_capability = "rom-patching"))]
+core::arch::global_asm!(
+    include_str!("start.s"),
+    ".set ROM_RESET_MTVEC, _nonpatchable_fault_handler"
+);
 
 use caliptra_mcu_config::{McuMemoryMap, McuStraps};
 use caliptra_mcu_rom_common::flash::flash_partition::FlashPartition;

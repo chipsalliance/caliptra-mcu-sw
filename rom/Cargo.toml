@@ -37,6 +37,7 @@ zeroize.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
+caliptra-mcu-rom-patch = { workspace = true, features = ["rom"] }
 riscv-csr.workspace = true
 rv32i.workspace = true
 

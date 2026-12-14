@@ -22,6 +22,12 @@ size = 0x3C00
 offset = 0x50003C00
 size = 1024
 
+# The `.patch_funcs` window in the MCI ROM Patch SRAM (MCI base 0xa800_0000 +
+# patch SRAM offset 0x20_0000 + 0x48) used for ROM replacement functions.
+[platform.rom_patch_funcs]
+offset = 0xa820_0048
+size = 0x400
+
 # This section is optional.
 [rom]
 name = "caliptra-mcu-rom-fpga"

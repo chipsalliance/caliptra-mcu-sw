@@ -17,8 +17,7 @@ pub const EMULATOR_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     dccm_properties: MemoryRegionType::MEMORY,
 
     sram_offset: 0x4000_0000,
-    // 1 MiB SRAM declared.  Default `devel` builds use the lower 0xF_6000 bytes (the
-    // top holds the ROM patch blob stand-in at 0x400F_6000); `release`
+    // 1 MB SRAM declared.  Default `devel` builds use the full region; `release`
     // builds (selected by `xtask runtime-build --profile release`) use a linker
     // layout that fits in the lower 512 KB to mirror the real device.  Setting
     // the const to the larger value covers both cases at runtime — the release
@@ -62,7 +61,10 @@ pub const EMULATOR_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     handoff_size: 1024,
 
     staging_sram_offset: 0xb00c_0000,
-    staging_sram_size: 1024 * 1024,
+    // The emulator's staging SRAM is 1 MiB. The window stops 4 KiB short: the last 4 KiB
+    // (`staging_sram_offset + staging_sram_size`..) hold the ROM patch blob, which the ROM reads
+    // on every pass, so nothing else may use them.
+    staging_sram_size: 1024 * 1024 - 4 * 1024,
 };
 
 const ACTIVE_I3C: u8 = if cfg!(feature = "active-i3c1") { 1 } else { 0 };

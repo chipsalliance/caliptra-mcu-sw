@@ -2,10 +2,11 @@
 
 //! Integration tests for MCU ROM patching on the emulator.
 //!
-//! On every pass with `mcu_rom_patch_active` clear, the ROM reads a patch blob from MCU SRAM and
-//! writes it to the MCI ROM Patch SRAM; on every pass it redirects the patched ROM functions with
-//! PMP entries. The tests preload the blob (or a broken one) through the model's bus before the
-//! ROM starts.
+//! On every pass with `mcu_rom_patch_active` clear, the ROM reads a patch blob from the reserved
+//! last 4 KiB of the staging SRAM and writes it to the MCI ROM Patch SRAM; on every pass it
+//! redirects the patched ROM functions with PMP entries. The tests preload the blob (or a broken
+//! one) through the model's bus before the ROM starts. A patch error halts the ROM with the error
+//! in `FW_ERROR_FATAL`; it does not exit the emulator.
 
 use crate::test::{compile_rom, start_runtime_hw_model, write_words, TestParams, TEST_LOCK};
 use caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP;
@@ -20,10 +21,12 @@ use elf::{abi, endian::LittleEndian, ElfBytes};
 use std::sync::MutexGuard;
 use zerocopy::IntoBytes;
 
-/// Where the ROM looks for the patch blob (it stands in for the OTP read on silicon).
-const BLOB_ADDR: u32 = 0x400F_6000;
+/// Where the ROM looks for the patch blob (it stands in for the OTP read on silicon): the 4 KiB
+/// right after the configured staging SRAM window, which the emulator ROM reserves for it.
+const BLOB_ADDR: u32 =
+    EMULATOR_MEMORY_MAP.staging_sram_offset + EMULATOR_MEMORY_MAP.staging_sram_size;
 /// Size of the blob area.
-const BLOB_SIZE: usize = 1024;
+const BLOB_SIZE: usize = 4096;
 /// MCI base address, and the offsets of the registers the tests read.
 const MCI_BASE: u32 = 0x2100_0000;
 const HW_FLOW_STATUS: u32 = MCI_BASE + 0x34;
@@ -244,7 +247,9 @@ fn run(
 
 /// Creates and boots the model with `rom` and the given preloaded memory. With `rom_only` the
 /// model does not wait for the runtime, so the CPU is not stepped: the tests drive the passes
-/// themselves and read the UART output as they go.
+/// themselves and read the UART output as they go. The emulator exit is captured: the
+/// platform's fatal error handler exits the emulator (the `GENERIC_EXCEPTION` tests), and
+/// `run_until_fatal` checks that a patch error does not.
 fn start(rom: Option<Vec<u8>>, sram_preload: Vec<(u32, Vec<u8>)>) -> DefaultHwModel {
     start_runtime_hw_model(TestParams {
         custom_mcu_rom: rom,
@@ -267,15 +272,15 @@ fn run_to_fatal(hw: &mut DefaultHwModel, expected: McuError) -> String {
     out
 }
 
-/// Runs the ROM, which halts on a fatal error, and checks it reported `expected`, exited the
-/// emulator with that code, and printed nothing (the error is reported before `rom_entry`).
+/// Runs the ROM, which halts on a patch error, and checks it reported `expected`, did not exit
+/// the emulator (it halts in a loop), and printed nothing (the error is reported before
+/// `rom_entry`).
 fn run_until_fatal(hw: &mut DefaultHwModel, expected: McuError) -> String {
     let out = run_to_fatal(hw, expected);
-    let code = u32::from(expected);
     assert_eq!(
         hw.mcu_exit_status(),
-        Some(i32::try_from(code).expect("error code")),
-        "emulator exit status"
+        None,
+        "the ROM exited the emulator after a patch error:\n{out}"
     );
 
     // The fatal error is reported before `rom_entry`, so the ROM printed nothing.
