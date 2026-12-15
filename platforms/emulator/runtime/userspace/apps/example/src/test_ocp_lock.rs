@@ -14,7 +14,9 @@ use caliptra_mcu_romtime::println;
 use caliptra_mcu_scratch_alloc::{BitmapAllocator, StaticBitmapAllocatorCell, BITMAP_SLOT_SIZE};
 use core::mem::size_of;
 use core::ptr::NonNull;
-use mcu_caliptra_api::ocp_lock::{OcpLock, OcpLockEnumerateHpkeHandlesResp};
+use mcu_caliptra_api::ocp_lock::{
+    EndorsementIssuer, HpkeHandle, OcpLock, OcpLockEnumerateHpkeHandlesResp, OcpLockSigner,
+};
 use mcu_caliptra_api::raw::raw_mailbox_execute;
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -137,12 +139,91 @@ pub(crate) async fn test_get_algorithms() {
 
     println!("Test passed");
 }
+
+/// A buffer for an endorsement certificate. It is also the buffer that receives DPE's response
+/// when the signer derives the exported CDI again, which DPE stages in place, so it has to be
+/// 4-byte aligned and at least `DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN +
+/// DPE_MAX_LEAF_CERT_SIZE` (10,332) bytes long.
+#[repr(C, align(4))]
+struct CertBuf([u8; OcpLock::MAX_ENDORSEMENT_CERT_SIZE]);
+
+fn fail(message: &str) -> ! {
+    println!("{}", message);
+    System::exit(1);
+    unreachable!()
+}
+
+/// Builds the endorsement certificate of `handle` with `signer` and reports its size.
+async fn endorse(
+    ocp_lock: &OcpLock<'_>,
+    handle: &HpkeHandle,
+    cert_buf: &mut CertBuf,
+    signer: &impl OcpLockSigner,
+    what: &str,
+) {
+    match ocp_lock
+        .get_hpke_public_key_x509(handle, &mut cert_buf.0, signer)
+        .await
+    {
+        Ok(cert_len) => println!(
+            "OCP LOCK get HPKE public key x509 success ({}), size {}",
+            what, cert_len
+        ),
+        Err(err) => {
+            println!(
+                "OCP_LOCK_GET_HPKE_PUBLIC_KEY_X509 ({}) failed with err {:x?}",
+                what, err
+            );
+            fail("endorsement certificate failed")
+        }
+    }
+}
+
+/// What a certificate signed with the exported CDI has to name as its issuer, read from the
+/// certificate DPE returns when the exported CDI is derived now. Deriving revokes the exported CDI
+/// that was stored and replaces it.
+async fn identity_of_a_new_derivation(
+    scratch: &'static BitmapAllocator,
+    profile: DpeProfile,
+    cert_buf: &mut CertBuf,
+) -> EndorsementIssuer {
+    let cert_len =
+        caliptra_mcu_measurement_api::export_cdi_and_stash(scratch, None, profile, &mut cert_buf.0)
+            .await
+            .unwrap_or_else(|_| fail("export_cdi_and_stash failed"));
+    EndorsementIssuer::from_cert(&cert_buf.0[..cert_len]).unwrap_or_else(|| {
+        fail("the DPE certificate has no readable Subject Name and Subject Key Identifier")
+    })
+}
+
+/// An example of the OCP LOCK endorsement certificate when the exported CDI that signs it has to
+/// be derived again.
+///
+/// The Issuer of the certificate is the Subject Name of the certificate DPE emitted for the
+/// exported CDI, and its Authority Key Identifier is that certificate's Subject Key Identifier.
+/// They are only in the response to the derivation, so `CaliptraDpeSigner::issuer()` derives the
+/// exported CDI again when it has not seen that response. Nothing has to be derived beforehand,
+/// and this test does not derive anything itself before it asks for the first certificate.
+///
+/// Points to watch, which this test follows:
+/// - The buffer that gets the certificate also receives the DPE response while the signer derives
+///   again, so it has to be 4-byte aligned and large enough (see `CertBuf`), and its contents are
+///   overwritten. `get_hpke_public_key_x509` zeroes what it does not use afterwards.
+/// - There is one exported CDI per target. Deriving it again, for either algorithm, revokes the one
+///   that was stored, so anything that kept its handle has to read the new one from DPE handle
+///   storage. A signer for the other algorithm derives it again for that algorithm.
+/// - The identity has to come from the certificate of the derivation that made the key that
+///   signs, never from a constant. The same CDI gives the same keys and names, so deriving again
+///   gives the same identity, as long as the measurements it comes from do not change.
+/// - The signer's scratch allocator has to hold a `DeriveContext` request next to what signing
+///   needs; DPE's response itself goes into the certificate buffer.
 pub(crate) async fn test_get_hpke_public_key_x509() {
     println!("Starting OCP LOCK get HPKE public key x509 test");
 
     let mailbox = Mailbox::new();
     let signer_scratch = init_ocp_lock_signer_allocator();
-    let mut cert_buf = [0u8; OcpLock::MAX_ENDORSEMENT_CERT_SIZE];
+    let mut cert_buf = CertBuf([0u8; OcpLock::MAX_ENDORSEMENT_CERT_SIZE]);
+    let cert_buf = &mut cert_buf;
 
     caliptra_mcu_measurement_api::init(
         &EXAMPLE_ATTESTATION_MANIFEST_BYTES,
@@ -150,14 +231,6 @@ pub(crate) async fn test_get_hpke_public_key_x509() {
         BootKind::ColdBoot,
         EvidenceReadinessPolicy::ReadyAfterBootInit,
         signer_scratch,
-    )
-    .await
-    .unwrap();
-    caliptra_mcu_measurement_api::export_cdi_and_stash(
-        signer_scratch,
-        None,
-        DpeProfile::P384Sha384,
-        &mut cert_buf,
     )
     .await
     .unwrap();
@@ -181,23 +254,51 @@ pub(crate) async fn test_get_hpke_public_key_x509() {
         .find(|handle| handle.hpke_algorithm == HpkeAlgorithms::ECDH_P384_HKDF_SHA384_AES_256_GCM)
         .unwrap();
 
-    match ocp_lock
-        .get_hpke_public_key_x509(handle, &mut cert_buf, &signer)
+    // 1. Nothing was derived: the signer derives the exported CDI itself, reads the identity from
+    //    DPE's response, and keeps it for the next certificate.
+    println!("Step 1: nothing derived yet");
+    endorse(
+        &ocp_lock,
+        handle,
+        cert_buf,
+        &signer,
+        "derived by the signer",
+    )
+    .await;
+    let identity = signer
+        .issuer(&mut cert_buf.0)
         .await
+        .unwrap_or_else(|_| fail("the signer has no issuer"));
+
+    // 2. Deriving again, here by hand, replaces the exported CDI and gives the same identity.
+    println!("Step 2: derive the exported CDI again by hand");
+    if identity_of_a_new_derivation(signer_scratch, DpeProfile::P384Sha384, cert_buf).await
+        != identity
     {
-        Ok(cert_len) => {
-            println!(
-                "OCP LOCK get HPKE public key x509 success, size {}",
-                cert_len
-            );
-        }
-        Err(err) => {
-            println!(
-                "OCP_LOCK_GET_HPKE_PUBLIC_KEY_X509 failed with err {:x?}",
-                err
-            );
-            System::exit(1);
-        }
+        fail("deriving the exported CDI again changed its certificate's name");
+    }
+
+    // 3. The exported CDI is revoked, as it is when a component in its lineage is updated. The
+    //    identity the Measurement API kept belongs to a CDI that is gone, so the signer does not
+    //    use it: it derives again, and the certificate names the same certificate as in step 1.
+    println!("Step 3: the exported CDI is revoked");
+    caliptra_mcu_measurement_api::revoke_exported_cdi(signer_scratch, None)
+        .await
+        .unwrap_or_else(|_| fail("revoke_exported_cdi failed"));
+    endorse(
+        &ocp_lock,
+        handle,
+        cert_buf,
+        &signer,
+        "derived again after a revocation",
+    )
+    .await;
+    let identity_again = signer
+        .issuer(&mut cert_buf.0)
+        .await
+        .unwrap_or_else(|_| fail("the signer has no issuer"));
+    if identity_again != identity {
+        fail("the certificate was named differently after the exported CDI was derived again");
     }
 
     println!("Test passed");
