@@ -20,7 +20,6 @@ const IN_OFFSET: usize = 0x180;
 const ACTIVE: u32 = 1 << 31;
 const DISABLED: u32 = 1 << 30;
 const STALL: u32 = 1 << 29;
-const DATA1: u32 = (1 << 28) | (1 << 27);
 const KEEP_CLOCK: u32 = DevcmdstatT::ForceNeedclk::SET.value;
 
 /// All caller-supplied USB configuration. No release identity or mapping default.
@@ -400,10 +399,9 @@ impl LpcipUsbDriver {
         } else {
             (0, OUT_OFFSET)
         };
-        self.write_word(
-            descriptor,
-            self.descriptor(offset, length)? | ACTIVE | DATA1,
-        )
+        // SETUP initializes both EP0 toggles to DATA1. With usb2#199, TR
+        // would force DATA0 instead; bit 27 is reserved for EP0.
+        self.write_word(descriptor, self.descriptor(offset, length)? | ACTIVE)
     }
 
     fn cancel(&self) -> Result<(), UsbError> {

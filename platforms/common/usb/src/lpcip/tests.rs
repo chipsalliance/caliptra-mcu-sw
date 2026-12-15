@@ -231,6 +231,17 @@ fn packet_offsets_and_length_encoding_are_bounded_and_aligned() {
 }
 
 #[test]
+fn ep0_arming_leaves_setup_initialized_toggles_under_hardware_control() {
+    let driver = LpcipUsbDriver::new(params());
+    for input in [false, true] {
+        driver.arm(input, 18).unwrap();
+        let word = driver.read_word(if input { 2 } else { 0 }).unwrap();
+        assert_ne!(word & ACTIVE, 0);
+        assert_eq!(word & ((1 << 27) | (1 << 28)), 0);
+    }
+}
+
+#[test]
 fn zlp_only_terminates_short_full_packet_transfers() {
     assert!(needs_zlp(0, 64));
     assert!(needs_zlp(64, 65));

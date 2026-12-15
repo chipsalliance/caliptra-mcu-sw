@@ -1,5 +1,18 @@
 # HTG940 MCU1 USB interrupt stress loader
 
+This branch now requires RTL containing chipsalliance/usb2#199 at
+`937d3307992dbb9515f9a48e8d6a5b22f4d74ae1` or an equivalent/superseding fix.
+Interrupt reset stages an inactive periodic descriptor with T=1, RF=0, TR=1.
+The new hardware must decode it as interrupt, return NAK, and reset DATA0.
+Firmware waits for the endpoint event and EPTOGGLE=0 before normal rearming
+with T=RF=1/TR=0. This intentionally tests the new decode path; it is not
+compatible with older bitstreams, which interpret T=1/RF=0 as ISO.
+
+EP0 must also leave TR and reserved bit 27 clear when arming control transfers:
+SETUP initializes both directions to DATA1 in hardware. The old explicit
+TR=TV=1 DATA1 override instead forces DATA0 on PR199 and prevents enumeration.
+Control continuations likewise leave toggle progression to hardware.
+
 This is a **development-only, unauthenticated** MCU1 boot path for the HTG940
 dual-MCU integration. It is not a production ROM or a second Caliptra recovery
 flow. MCU0 continues to boot through its normal ROM and authenticated recovery.
