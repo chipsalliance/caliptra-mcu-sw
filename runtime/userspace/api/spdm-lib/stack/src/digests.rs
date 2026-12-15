@@ -49,6 +49,9 @@ pub(crate) async fn handle_get_digests<'a, Pal: SpdmPal>(
     let num_slots = provisioned.count_ones() as usize;
     let digests_len = num_slots * digest_size;
     let multi_key = multi_key_conn_rsp(state)?;
+    if num_slots == 0 {
+        return Err(SPDM_UNSPECIFIED);
+    }
     let multi_key_len = if multi_key { num_slots * 4 } else { 0 };
 
     // Compute digests directly into a pool-allocated response-tail buffer.

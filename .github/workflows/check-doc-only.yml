@@ -1,0 +1,144 @@
+# Licensed under the Apache-2.0 license
+
+name: Check documentation-only changes
+
+on:
+  workflow_call:
+    outputs:
+      docs-only:
+        description: "'true' only for a verified documentation-only pull request"
+        value: ${{ jobs.changes.outputs.docs-only }}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs-only: ${{ steps.classify.outputs.result }}
+    steps:
+      - name: Classify pull request changes
+        id: classify
+        uses: actions/github-script@v9
+        with:
+          result-encoding: string
+          script: |
+            const notDocs = (reason) => {
+              core.info(`${reason}; documentation-only is false.`);
+              return false;
+            };
+            if (context.eventName !== 'pull_request') {
+              return notDocs('Not a pull_request event');
+            }
+
+            const isDocumentation = (path) => {
+              if (typeof path !== 'string' || path.includes('\\') ||
+                  path.split('/').some(part => ['', '.', '..'].includes(part))) {
+                return false;
+              }
+              return ['README.md', 'CHANGELOG.md', 'SECURITY.md'].includes(path) ||
+                (path.startsWith('docs/src/') && path.endsWith('.md'));
+            };
+            const expected = context.payload.pull_request;
+            const params = {
+              ...context.repo,
+              pull_number: context.payload.number,
+            };
+            const matchesEvent = (pr) =>
+              ['base', 'head'].every(side => pr[side].sha === expected[side].sha);
+            const { data: before } = await github.rest.pulls.get(params);
+            if (!matchesEvent(before)) {
+              return notDocs('PR commits changed since this event');
+            }
+
+            const count = before.changed_files;
+            // The PR-files endpoint returns at most 3,000 files.
+            if (!Number.isInteger(count) || count <= 0 || count >= 3000) {
+              return notDocs('Empty or potentially truncated file list');
+            }
+            const files = [];
+            for (let page = 1; page <= Math.ceil(count / 100); page++) {
+              const { data } = await github.rest.pulls.listFiles({
+                ...params, per_page: 100, page,
+              });
+              if (!Array.isArray(data)) {
+                throw new Error('Expected a list of pull request files');
+              }
+              files.push(...data);
+            }
+            if (files.length !== count ||
+                new Set(files.map(file => file.filename)).size !== count) {
+              return notDocs('Incomplete or duplicate file list');
+            }
+            for (const file of files) {
+              if (!['added', 'modified', 'removed', 'renamed'].includes(file.status)) {
+                return notDocs('Unexpected file status');
+              }
+              if (!isDocumentation(file.filename)) {
+                return notDocs('A non-documentation path changed');
+              }
+              if (file.status === 'renamed' && !isDocumentation(file.previous_filename)) {
+                return notDocs('A rename originated outside documentation');
+              }
+            }
+
+            const commits = new Map();
+            const trees = new Map();
+            const regularFileAt = async (commit, path) => {
+              if (!commits.has(commit)) {
+                const { data } = await github.rest.git.getCommit({
+                  ...context.repo, commit_sha: commit,
+                });
+                commits.set(commit, data.tree.sha);
+              }
+              let treeSha = commits.get(commit);
+              const parts = path.split('/');
+              for (let index = 0; index < parts.length; index++) {
+                if (!trees.has(treeSha)) {
+                  const { data } = await github.rest.git.getTree({
+                    ...context.repo, tree_sha: treeSha,
+                  });
+                  if (data.truncated !== false) {
+                    return false;
+                  }
+                  trees.set(treeSha, new Map(data.tree.map(entry => [entry.path, entry])));
+                }
+                const entry = trees.get(treeSha).get(parts[index]);
+                if (!entry) {
+                  return false;
+                }
+                if (index === parts.length - 1) {
+                  return entry.type === 'blob' && entry.mode === '100644';
+                }
+                if (entry.type !== 'tree' || entry.mode !== '040000') {
+                  return false;
+                }
+                treeSha = entry.sha;
+              }
+              return false;
+            };
+
+            // File lists omit modes. Verify both sides to reject symlinks,
+            // executable files, and submodules even when their names end in .md.
+            for (const file of files) {
+              if (file.status !== 'removed' &&
+                  !await regularFileAt(expected.head.sha, file.filename)) {
+                return notDocs('Head path is not a verified regular documentation file');
+              }
+              if (file.status !== 'added' &&
+                  !await regularFileAt(expected.base.sha,
+                    file.status === 'renamed' ? file.previous_filename : file.filename)) {
+                return notDocs('Base path is not a verified regular documentation file');
+              }
+            }
+
+            const { data: after } = await github.rest.pulls.get(params);
+            if (!matchesEvent(after) || after.changed_files !== count) {
+              return notDocs('PR changed during classification');
+            }
+            core.info('All changed paths qualify as documentation.');
+            return true;

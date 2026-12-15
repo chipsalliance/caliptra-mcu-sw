@@ -2,7 +2,7 @@
 
 //! GET_DEVICE_INTERFACE_STATE command handler.
 
-use caliptra_mcu_spdm_codec::errors::SPDM_UNSPECIFIED;
+use crate::pci_sig::VDM_BUFFER_TOO_SMALL;
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
 use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder};
@@ -11,8 +11,8 @@ use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     TDISP_ERROR_UNSPECIFIED, TDISP_HEADER_LEN,
 };
 
-pub(crate) async fn handle<D, Alloc>(
-    tdisp: &TdispResponder<D>,
+pub(crate) async fn handle<D, S, Alloc>(
+    tdisp: &TdispResponder<D, S>,
     req_hdr: TdispMessageHeader,
     scratch: &Alloc,
     out: &mut [u8],
@@ -28,7 +28,7 @@ where
         .await
     {
         Ok(0) if tdi_status != TdiStatus::Reserved => {
-            *out.get_mut(TDISP_HEADER_LEN).ok_or(SPDM_UNSPECIFIED)? = tdi_status as u8;
+            *out.get_mut(TDISP_HEADER_LEN).ok_or(VDM_BUFFER_TOO_SMALL)? = tdi_status as u8;
             Ok(TdispHandlerResult::Response(1))
         }
         Ok(0) => Ok(TdispHandlerResult::Error(

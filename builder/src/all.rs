@@ -837,7 +837,14 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                 if is_release {
                     crate::features::RELEASE_RUNTIME_TEST_FEATURES.to_vec()
                 } else if platform == "fpga" {
-                    crate::features::FPGA_RUNTIME_TEST_FEATURES.to_vec()
+                    let mut features = crate::features::FPGA_RUNTIME_TEST_FEATURES.to_vec();
+                    if crate::hardware_revision()?
+                        == caliptra_mcu_hw_revision::HardwareRevision::Latest
+                    {
+                        features
+                            .extend_from_slice(crate::features::LATEST_FPGA_RUNTIME_TEST_FEATURES);
+                    }
+                    features
                 } else {
                     crate::features::EMULATOR_RUNTIME_TEST_FEATURES.to_vec()
                 }
@@ -1070,10 +1077,14 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     std::fs::copy(&mcu_rom, mcu_rom_preserved.path())?;
     let mcu_rom = mcu_rom_preserved.path().to_path_buf();
 
+    let revision = crate::hardware_revision()?;
+    let latest_rom_features = crate::features::latest_rom_only_test_features(revision, platform);
     let rom_features_to_build: Vec<&str> = separate_features
         .iter()
         .copied()
         .chain(crate::features::ROM_ONLY_TEST_FEATURES.iter().copied())
+        .chain(latest_rom_features.iter().copied())
+        .filter(|feature| crate::features::rom_test_features_supported(revision, feature))
         .collect();
     let feature_roms: Result<Vec<(PathBuf, String)>> = maybe_par_iter(&rom_features_to_build)
         .filter_map(|feature| {
@@ -1093,6 +1104,7 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                     println!("Built feature ROM: {rom_path:?} -> {}", rom_name);
                     Some(Ok((rom_path, rom_name)))
                 }
+                Err(e) if latest_rom_features.contains(feature) => Some(Err(e)),
                 Err(e) => {
                     println!(
                         "Skipping feature ROM for {}: {} (will use generic ROM)",

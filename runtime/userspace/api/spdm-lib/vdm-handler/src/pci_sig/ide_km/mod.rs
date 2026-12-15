@@ -7,15 +7,14 @@ use caliptra_mcu_spdm_codec::{
     IDE_KM_PROTOCOL_ID,
 };
 
-use caliptra_mcu_spdm_codec::errors::{
-    SPDM_INVALID_REQUEST, SPDM_UNSPECIFIED, SPDM_UNSUPPORTED_REQUEST,
-};
-use caliptra_mcu_spdm_errors::VDM_NO_RESPONSE;
 use caliptra_mcu_spdm_traits::{
     McuResult, SpdmPalAlloc, SpdmPalIo, SpdmVdmBackend, VdmRegistry, VdmResponse, VdmResponseBuffer,
 };
 
-use super::{handle_tdisp_protocol_payload, pci_sig_envelope_matches, tdisp, TDISP_PROTOCOL_ID};
+use super::{
+    handle_tdisp_protocol_payload, pci_sig_envelope_matches, tdisp, TDISP_PROTOCOL_ID,
+    VDM_BUFFER_TOO_SMALL, VDM_INVALID_REQUEST, VDM_NO_RESPONSE, VDM_UNSUPPORTED_REQUEST,
+};
 
 mod commands;
 mod driver;
@@ -52,15 +51,13 @@ impl<D: IdeDriver> IdeKmResponder<D> {
         Alloc: SpdmPalAlloc,
     {
         let mut reader = WireReader::new(req);
-        let hdr = *reader
-            .read::<IdeKmHdr>()
-            .map_err(|_| SPDM_INVALID_REQUEST)?;
-        let command = IdeKmCommand::from_u8(hdr.object_id).ok_or(SPDM_INVALID_REQUEST)?;
+        let hdr = *reader.read::<IdeKmHdr>().map_err(|_| VDM_INVALID_REQUEST)?;
+        let command = IdeKmCommand::from_u8(hdr.object_id).ok_or(VDM_INVALID_REQUEST)?;
 
         // Decode object ID, check the command payload length, then reject
         // response-only object IDs.
         if reader.remaining() != command.payload_len() {
-            return Err(SPDM_INVALID_REQUEST);
+            return Err(VDM_INVALID_REQUEST);
         }
 
         let mut writer = WireWriter::new(rsp);
@@ -77,7 +74,7 @@ impl<D: IdeDriver> IdeKmResponder<D> {
             IdeKmCommand::KeySetStop => {
                 commands::handle_key_set_stop(&self.driver, scratch, &mut reader, &mut writer).await
             }
-            _ => Err(SPDM_INVALID_REQUEST),
+            _ => Err(VDM_INVALID_REQUEST),
         }
     }
 }
@@ -120,7 +117,7 @@ impl<D: IdeDriver> PciSigIdeKmVdm<D> {
         Alloc: SpdmPalAlloc,
     {
         let Some((protocol_out, ide_out)) = out.split_first_mut() else {
-            return Err(SPDM_UNSPECIFIED);
+            return Err(VDM_BUFFER_TOO_SMALL);
         };
         *protocol_out = protocol_id;
         let ide_len = self.ide_km.handle_request(req, ide_out, scratch).await?;
@@ -168,15 +165,19 @@ impl<D: IdeDriver> SpdmVdmBackend for PciSigIdeKmVdm<D> {
 }
 
 /// PCI-SIG VDM backend with IDE-KM and TDISP enabled for the same vendor ID.
-pub struct PciSigIdeKmTdispVdm<Ide, Tdisp> {
+pub struct PciSigIdeKmTdispVdm<Ide, Tdisp, S = [tdisp::TdispSlot; tdisp::MAX_TDISP_INTERFACES]> {
     vendor_id: u16,
     ide_km: PciSigIdeKmVdm<Ide>,
-    tdisp: tdisp::TdispResponder<Tdisp>,
+    tdisp: tdisp::TdispResponder<Tdisp, S>,
 }
 
-impl<Ide, Tdisp> PciSigIdeKmTdispVdm<Ide, Tdisp> {
+impl<Ide, Tdisp, S> PciSigIdeKmTdispVdm<Ide, Tdisp, S> {
     /// Creates a PCI-SIG VDM backend that routes by PCI-SIG protocol id.
-    pub const fn new(vendor_id: u16, ide_driver: Ide, tdisp: tdisp::TdispResponder<Tdisp>) -> Self {
+    pub const fn new(
+        vendor_id: u16,
+        ide_driver: Ide,
+        tdisp: tdisp::TdispResponder<Tdisp, S>,
+    ) -> Self {
         Self {
             vendor_id,
             ide_km: PciSigIdeKmVdm::new(vendor_id, ide_driver),
@@ -190,10 +191,11 @@ impl<Ide, Tdisp> PciSigIdeKmTdispVdm<Ide, Tdisp> {
     }
 }
 
-impl<Ide, Tdisp> SpdmVdmBackend for PciSigIdeKmTdispVdm<Ide, Tdisp>
+impl<Ide, Tdisp, S> SpdmVdmBackend for PciSigIdeKmTdispVdm<Ide, Tdisp, S>
 where
     Ide: IdeDriver,
     Tdisp: tdisp::TdispDriver,
+    S: AsRef<[tdisp::TdispSlot]>,
 {
     fn match_id(&self, registry: &VdmRegistry<'_>) -> bool {
         pci_sig_envelope_matches(registry, self.vendor_id)
@@ -209,7 +211,7 @@ where
         Io: SpdmPalIo,
     {
         let Some((&protocol_id, payload)) = req.split_first() else {
-            return Err(SPDM_INVALID_REQUEST);
+            return Err(VDM_INVALID_REQUEST);
         };
         match protocol_id {
             IDE_KM_PROTOCOL_ID => self.ide_km.handle_request(req, rsp).await,
@@ -218,7 +220,7 @@ where
                 handle_tdisp_protocol_payload(&self.tdisp, protocol_id, payload, inline, alloc)
                     .await
             }
-            _ => Err(SPDM_UNSUPPORTED_REQUEST),
+            _ => Err(VDM_UNSUPPORTED_REQUEST),
         }
     }
 }
@@ -1093,7 +1095,7 @@ mod tests {
 
         assert_eq!(
             block_on(responder.handle_request(&[0xff], &mut rsp, scratch())).unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
         assert_eq!(
             block_on(responder.handle_request(
@@ -1102,7 +1104,7 @@ mod tests {
                 scratch()
             ))
             .unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
     }
 
@@ -1136,7 +1138,7 @@ mod tests {
                 scratch()
             ))
             .unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
         assert_eq!(
             block_on(responder.handle_request(
@@ -1145,7 +1147,7 @@ mod tests {
                 scratch()
             ))
             .unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
         );
     }
 
@@ -1157,7 +1159,133 @@ mod tests {
 
         assert_eq!(
             block_on(responder.handle_request(&req, &mut rsp, scratch())).unwrap_err(),
-            SPDM_INVALID_REQUEST
+            VDM_INVALID_REQUEST
+        );
+    }
+
+    #[test]
+    fn pci_sig_ide_km_tdisp_vdm_works_with_custom_storage() {
+        use crate::pci_sig::tdisp::{
+            FunctionId, TdiStatus, TdispCommand, TdispDriver, TdispDriverResult,
+            TdispLockInterfaceParam, TdispReqCapabilities, TdispRespCapabilities, TdispResponder,
+            TdispSlot, TdispVersion, START_INTERFACE_NONCE_SIZE, TDISP_ERROR_INVALID_INTERFACE,
+            TDISP_VERSION_1_0,
+        };
+
+        struct DummyTdispDriver;
+
+        impl TdispDriver for DummyTdispDriver {
+            async fn generate_start_interface_nonce<Alloc: SpdmPalAlloc>(
+                &self,
+                _scratch: &Alloc,
+                out: &mut [u8; START_INTERFACE_NONCE_SIZE],
+            ) -> TdispDriverResult<()> {
+                out.fill(0x5a);
+                Ok(())
+            }
+
+            async fn get_capabilities<Alloc: SpdmPalAlloc>(
+                &self,
+                _req_caps: TdispReqCapabilities,
+                _scratch: &Alloc,
+                _resp_caps: &mut TdispRespCapabilities,
+            ) -> TdispDriverResult<u32> {
+                Ok(0)
+            }
+
+            async fn lock_interface<Alloc: SpdmPalAlloc>(
+                &self,
+                _function_id: FunctionId,
+                _param: TdispLockInterfaceParam,
+                _scratch: &Alloc,
+            ) -> TdispDriverResult<u32> {
+                Ok(0)
+            }
+
+            async fn get_device_interface_report_len<Alloc: SpdmPalAlloc>(
+                &self,
+                _function_id: FunctionId,
+                _scratch: &Alloc,
+                intf_report_len: &mut u16,
+            ) -> TdispDriverResult<u32> {
+                *intf_report_len = 0;
+                Ok(0)
+            }
+
+            async fn get_device_interface_report<Alloc: SpdmPalAlloc>(
+                &self,
+                _function_id: FunctionId,
+                _offset: u16,
+                _scratch: &Alloc,
+                _report: &mut [u8],
+                copied: &mut usize,
+            ) -> TdispDriverResult<u32> {
+                *copied = 0;
+                Ok(0)
+            }
+
+            async fn get_device_interface_state<Alloc: SpdmPalAlloc>(
+                &self,
+                _function_id: FunctionId,
+                _scratch: &Alloc,
+                tdi_state: &mut TdiStatus,
+            ) -> TdispDriverResult<u32> {
+                *tdi_state = TdiStatus::ConfigUnlocked;
+                Ok(0)
+            }
+
+            async fn start_interface<Alloc: SpdmPalAlloc>(
+                &self,
+                _function_id: FunctionId,
+                _scratch: &Alloc,
+            ) -> TdispDriverResult<u32> {
+                Ok(0)
+            }
+
+            async fn stop_interface<Alloc: SpdmPalAlloc>(
+                &self,
+                _function_id: FunctionId,
+                _scratch: &Alloc,
+            ) -> TdispDriverResult<u32> {
+                Ok(0)
+            }
+        }
+
+        const VERSIONS: &[TdispVersion] = &[TdispVersion::V10];
+        let mut slots = TdispSlot::array::<1>();
+        let tdisp = TdispResponder::with_storage(VERSIONS, DummyTdispDriver, &mut slots[..])
+            .expect("1-slot storage is valid");
+        let backend = PciSigIdeKmTdispVdm::new(0x1234, TestIdeDriver::default(), tdisp);
+
+        // IDE-KM QUERY still routes cleanly.
+        let ide_req = [IDE_KM_PROTOCOL_ID, IdeKmCommand::Query as u8, 0, 0];
+        let mut rsp = [0u8; 64];
+        let res =
+            block_on(backend.handle_request(&ide_req, response_buffer(&mut rsp, &mut []))).unwrap();
+        assert!(matches!(res, VdmResponse::Inline(len) if len > 2));
+        assert_eq!(rsp[0], IDE_KM_PROTOCOL_ID);
+        assert_eq!(rsp[1], IdeKmCommand::QueryResp as u8);
+
+        // TDISP GET_TDISP_VERSION uses the 1-slot custom storage.
+        let mut tdisp_req = [0u8; 17];
+        tdisp_req[0] = TDISP_PROTOCOL_ID;
+        tdisp_req[1] = TDISP_VERSION_1_0;
+        tdisp_req[2] = TdispCommand::GetTdispVersion as u8;
+        tdisp_req[5..9].copy_from_slice(&1u32.to_le_bytes());
+        let res = block_on(backend.handle_request(&tdisp_req, response_buffer(&mut rsp, &mut [])))
+            .unwrap();
+        assert!(matches!(res, VdmResponse::Inline(19)));
+        assert_eq!(rsp[2], TdispCommand::TdispVersion as u8);
+
+        // Second distinct interface exceeds the 1-slot capacity.
+        tdisp_req[5..9].copy_from_slice(&2u32.to_le_bytes());
+        let res = block_on(backend.handle_request(&tdisp_req, response_buffer(&mut rsp, &mut [])))
+            .unwrap();
+        assert!(matches!(res, VdmResponse::Inline(25)));
+        assert_eq!(rsp[2], TdispCommand::ErrorResponse as u8);
+        assert_eq!(
+            u32::from_le_bytes(rsp[17..21].try_into().unwrap()),
+            TDISP_ERROR_INVALID_INTERFACE
         );
     }
 }

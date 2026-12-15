@@ -43,8 +43,8 @@ pub trait SpdmPalCertStore: crate::SpdmPalIoTransport {
     fn supported_slots(&self) -> u8;
 
     /// Bitmask of slots provisioned with a cert chain for `algo`, bits
-    /// 0..=7. Drives DIGESTS's `ProvisionedSlotMask` and gates every
-    /// slot-addressed read path.
+    /// 0..=7. Drives `DIGESTS`'s `ProvisionedSlotMask` and gates
+    /// slot-addressed chain reads and signing.
     ///
     /// A connection negotiates exactly one asymmetric algorithm, so a
     /// slot holding no chain for `algo` reports as unprovisioned: the

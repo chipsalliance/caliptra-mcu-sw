@@ -230,6 +230,9 @@ pub mod test {
         // --- Start hw_model with keys provisioned in fuses ---
         let mut hw = start_command_authorized_runtime(TestParams {
             feature: Some(TEST_FEATURE),
+            initial_mcu_generic_input_wires: crate::runtime::vendor_pk_hash_provisioning_test_wires(
+                fuse_suite.as_deref(),
+            ),
             rom_feature: fuse_suite.is_none().then_some("ocp-lock"),
             ocp_lock_en: fuse_suite.is_none(),
             custom_caliptra_fw: (fuse_suite.as_deref() == Some("increase-min-svn"))

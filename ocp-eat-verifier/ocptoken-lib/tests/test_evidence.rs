@@ -11,12 +11,12 @@ use openssl::{
     ecdsa::EcdsaSig,
     hash::MessageDigest,
     nid::Nid,
-    pkey::PKey,
+    pkey::{KeyType, PKey, Private},
     sign::Signer,
     x509::{X509NameBuilder, X509},
 };
 
-use ocptoken::cose_verify::{CoseSign1Verifier, OpenSslBackend};
+use ocptoken::cose_verify::{CoseSign1Error, CoseSign1Verifier, DecodedCoseSign1, OpenSslBackend};
 use ocptoken::error::OcpEatError;
 use ocptoken::ta_store::{TrustAnchorError, TrustAnchorStore};
 use ocptoken::token::claims::{
@@ -120,11 +120,18 @@ fn build_cwt_payload_without(omit_key: i64) -> Vec<u8> {
 
 /// Generate an ECC P-384 key pair and self-signed X.509 certificate.
 /// Returns (PKey, DER-encoded cert).
-fn generate_key_and_cert(cn: &str) -> (PKey<openssl::pkey::Private>, Vec<u8>) {
-    let group = EcGroup::from_curve_name(Nid::SECP384R1).unwrap();
-    let ec_key = EcKey::generate(&group).unwrap();
-    let pkey = PKey::from_ec_key(ec_key).unwrap();
+fn generate_key_and_cert(cn: &str) -> (PKey<Private>, Vec<u8>) {
+    let pkey = generate_ec_key(Nid::SECP384R1);
+    let cert = self_signed_cert(cn, &pkey, MessageDigest::sha384());
+    (pkey, cert)
+}
 
+fn generate_ec_key(curve: Nid) -> PKey<Private> {
+    let group = EcGroup::from_curve_name(curve).unwrap();
+    PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+}
+
+fn self_signed_cert(cn: &str, pkey: &PKey<Private>, digest: MessageDigest) -> Vec<u8> {
     let mut name = X509NameBuilder::new().unwrap();
     name.append_entry_by_text("CN", cn).unwrap();
     let name = name.build();
@@ -146,29 +153,39 @@ fn generate_key_and_cert(cn: &str) -> (PKey<openssl::pkey::Private>, Vec<u8>) {
     builder
         .set_not_after(&Asn1Time::days_from_now(365).unwrap())
         .unwrap();
-    builder.set_pubkey(&pkey).unwrap();
-    builder.sign(&pkey, MessageDigest::sha384()).unwrap();
+    builder.set_pubkey(pkey).unwrap();
+    builder.sign(pkey, digest).unwrap();
 
-    let cert_der = builder.build().to_der().unwrap();
-    (pkey, cert_der)
+    builder.build().to_der().unwrap()
 }
 
 /// Build a COSE_Sign1 (CBOR bytes) with the given payload, signed with `pkey`,
 /// and the cert in the x5chain unprotected header.
-fn build_signed_cose(
+fn build_signed_cose(payload: &[u8], pkey: &PKey<Private>, cert_der: &[u8]) -> Vec<u8> {
+    build_profile_cose(payload, pkey, cert_der, Algorithm::ESP384)
+}
+
+fn build_profile_cose(
     payload: &[u8],
-    pkey: &PKey<openssl::pkey::Private>,
+    pkey: &PKey<Private>,
     cert_der: &[u8],
+    algorithm: Algorithm,
 ) -> Vec<u8> {
     let cose = CoseSign1Builder::new()
         .payload(payload.to_vec())
-        .protected(HeaderBuilder::new().algorithm(Algorithm::ESP384).build())
+        .protected(HeaderBuilder::new().algorithm(algorithm).build())
         .unprotected(
             HeaderBuilder::new()
                 .value(33, Value::Array(vec![Value::Bytes(cert_der.to_vec())]))
                 .build(),
         )
         .create_signature(&[], |msg| {
+            if algorithm == Algorithm::ML_DSA_87 {
+                return Signer::new_without_digest(pkey)
+                    .unwrap()
+                    .sign_oneshot_to_vec(msg)
+                    .unwrap();
+            }
             let mut signer = Signer::new(MessageDigest::sha384(), pkey).unwrap();
             signer.update(msg).unwrap();
             let der_sig = signer.sign_to_vec().unwrap();
@@ -357,9 +374,22 @@ mod cose_verify_tests {
     #[test]
     fn decode_and_verify_ecc_p384_cose_sign1() {
         let (pkey, cert_der) = generate_key_and_cert("test-cert");
-        let ta_store = TestTrustAnchorStore::new(vec![cert_der.clone()]);
+        for algorithm in [Algorithm::ES384, Algorithm::ESP384] {
+            assert_verifies_evidence(algorithm, &pkey, &cert_der);
+        }
+    }
+
+    #[test]
+    fn decode_and_verify_mldsa87_cose_sign1() {
+        let pkey = PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &[42; 32]).unwrap();
+        let cert_der = self_signed_cert("ML-DSA-87 signer", &pkey, MessageDigest::null());
+        assert_verifies_evidence(Algorithm::ML_DSA_87, &pkey, &cert_der);
+    }
+
+    fn assert_verifies_evidence(algorithm: Algorithm, pkey: &PKey<Private>, cert_der: &[u8]) {
+        let ta_store = TestTrustAnchorStore::new(vec![cert_der.to_vec()]);
         let payload = build_valid_cwt_payload();
-        let encoded = build_signed_cose(&payload, &pkey, &cert_der);
+        let encoded = build_profile_cose(&payload, pkey, cert_der, algorithm);
 
         let evidence =
             Evidence::decode(&encoded, &ta_store).expect("Evidence::decode should succeed");
@@ -368,6 +398,64 @@ mod cose_verify_tests {
         evidence
             .verify(&[], &verifier)
             .expect("COSE_Sign1 signature verification should succeed");
+    }
+
+    fn verify_empty_signature(algorithm: Algorithm, cert_der: &[u8]) -> CoseSign1Error {
+        let encoded = CoseSign1Builder::new()
+            .protected(HeaderBuilder::new().algorithm(algorithm).build())
+            .payload(build_valid_cwt_payload())
+            .build()
+            .to_vec()
+            .unwrap();
+        let decoded = DecodedCoseSign1::decode(&encoded, &[]).unwrap();
+        CoseSign1Verifier::new(OpenSslBackend)
+            .verify_ref(&decoded, cert_der)
+            .unwrap_err()
+    }
+
+    #[test]
+    fn reject_unsupported_signer_keys_with_policy_errors() {
+        for (curve, digest, name) in [
+            (Nid::X9_62_PRIME256V1, MessageDigest::sha256(), "prime256v1"),
+            (Nid::SECP521R1, MessageDigest::sha512(), "secp521r1"),
+        ] {
+            let cert = self_signed_cert(name, &generate_ec_key(curve), digest);
+            let err = verify_empty_signature(Algorithm::ES384, &cert);
+            assert!(
+                matches!(&err, CoseSign1Error::UnsupportedKey(reason) if reason.contains(name)),
+                "expected a curve policy error, got {err:?}"
+            );
+        }
+
+        let key = PKey::generate_ed25519().unwrap();
+        let cert = self_signed_cert("Ed25519 signer", &key, MessageDigest::null());
+        assert!(matches!(
+            verify_empty_signature(Algorithm::ML_DSA_87, &cert),
+            CoseSign1Error::UnsupportedKey(_)
+        ));
+    }
+
+    #[test]
+    fn reject_supported_signer_keys_for_the_wrong_protected_algorithm() {
+        let (_, p384_cert) = generate_key_and_cert("P-384 signer");
+        let mldsa_key =
+            PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &[42; 32]).unwrap();
+        let mldsa_cert = self_signed_cert("ML-DSA-87 signer", &mldsa_key, MessageDigest::null());
+
+        for (algorithm, cert) in [
+            (Algorithm::ML_DSA_87, p384_cert.as_slice()),
+            (Algorithm::ESP384, mldsa_cert.as_slice()),
+        ] {
+            let err = verify_empty_signature(algorithm, cert);
+            assert!(
+                matches!(&err, CoseSign1Error::UnsupportedKey(reason) if reason.contains("does not match")),
+                "expected an algorithm/key policy error, got {err:?}"
+            );
+        }
+        assert!(matches!(
+            verify_empty_signature(Algorithm::ESP384, &p384_cert),
+            CoseSign1Error::SignatureVerification
+        ));
     }
 
     #[test]
@@ -741,6 +829,14 @@ mod eat_claims_tests {
             .unwrap(),
             SigningAlgorithm::MLDSA87
         );
+        for algorithm in [Algorithm::ES256, Algorithm::ESP256] {
+            assert!(matches!(
+                SigningAlgorithm::from_cose_algorithm(&RegisteredLabelWithPrivate::Assigned(
+                    algorithm
+                )),
+                Err(CoseSign1Error::UnsupportedAlgorithm(_))
+            ));
+        }
         // Private use is rejected
         assert!(
             SigningAlgorithm::from_cose_algorithm(&RegisteredLabelWithPrivate::PrivateUse(-50))

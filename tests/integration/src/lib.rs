@@ -35,6 +35,8 @@ mod test_i3c_faults;
 mod test_i3c_simple;
 mod test_log_flash_usermode;
 mod test_mctp_capsule_loopback;
+#[cfg(not(feature = "fpga_realtime"))]
+mod test_mctp_i3c_pec;
 mod test_mctp_spdm_attestation;
 mod test_mctp_spdm_attestation_pcr_quote;
 mod test_mctp_spdm_responder_conformance;
@@ -44,6 +46,7 @@ mod test_mcu_mbox;
 mod test_ocp_dev_identity_provision_tool;
 mod test_owner_stable_key;
 mod test_pldm_fw_update;
+mod test_pmp_rom_patching;
 mod test_raw_lifecycle_boot;
 #[cfg(all(test, not(feature = "fpga_realtime")))]
 mod test_rom_runtime_compatibility;
@@ -52,6 +55,8 @@ mod test_svn_manifest;
 mod test_sw_pcr_store;
 mod test_timer_alarm;
 mod test_usb_ocp_recovery;
+#[cfg(all(test, hw_rev = "latest"))]
+mod usb;
 
 pub fn platform() -> &'static str {
     if cfg!(feature = "fpga_realtime") {
@@ -123,6 +128,8 @@ mod test {
         pub otp_memory: Option<Vec<u8>>,
         /// Enable FIPS zeroization PPD signal for cold boot testing.
         pub fips_zeroization: bool,
+        /// MCU generic input straps to set before boot.
+        pub initial_mcu_generic_input_wires: [u32; 2],
         pub ocp_lock_en: bool,
         /// If true, drive the MCI generic input wire strap that forces the ROM
         /// to use the `CPTRA_SS_OWNER_PK_HASH` fuse as the owner, bypassing DOT.
@@ -161,6 +168,9 @@ mod test {
         /// If true, leave external OTP partitions 0x01/0x02 erased (`0xFF`) at boot
         /// instead of pre-seeding `ECC_DEVID_CERT_DER` and `MLDSA_IDEVID_CERT`.
         pub unprovisioned_idevid_otp: bool,
+        /// If true, capture MCU emulator exit codes in `mcu_exit_status()` instead
+        /// of terminating the test process.
+        pub capture_mcu_exit: bool,
     }
 
     impl Default for TestParams<'_> {
@@ -182,6 +192,7 @@ mod test {
                 custom_caliptra_fw: None,
                 otp_memory: None,
                 fips_zeroization: false,
+                initial_mcu_generic_input_wires: [0; 2],
                 ocp_lock_en: false,
                 force_fuse_owner_pk_hash: false,
                 custom_mcu_rom: None,
@@ -200,6 +211,7 @@ mod test {
                 profile: None,
                 caliptra_svn: None,
                 unprovisioned_idevid_otp: false,
+                capture_mcu_exit: false,
             }
         }
     }
@@ -241,7 +253,9 @@ mod test {
                     format!("mcu_rom_prebuilt_{}.bin", safe_name)
                 };
                 let output = target_binary(&filename);
-                if !output.exists() {
+                // A file left by a run with another bundle or hardware revision is replaced.
+                let up_to_date = std::fs::read(&output).is_ok_and(|old| old == rom_data);
+                if !up_to_date {
                     if let Some(parent) = output.parent() {
                         std::fs::create_dir_all(parent).ok();
                     }
@@ -959,6 +973,7 @@ mod test {
             network_boot: params.network_boot,
             ocp_lock_en: params.ocp_lock_en,
             fips_zeroization: params.fips_zeroization,
+            initial_mcu_generic_input_wires: params.initial_mcu_generic_input_wires,
             force_fuse_owner_pk_hash: params.force_fuse_owner_pk_hash,
             debug_intent: params.debug_intent,
             prod_dbg_unlock_keypairs: params
@@ -968,6 +983,7 @@ mod test {
                 .collect(),
             active_i3c1: params.active_i3c1,
             use_strap_secrets: params.use_strap_secrets,
+            capture_mcu_exit: params.capture_mcu_exit,
             ..Default::default()
         })
         .unwrap()
@@ -1961,6 +1977,7 @@ mod test {
     run_test!(test_doe_transport_loopback, example_app);
     run_test!(test_doe_user_loopback, example_app);
     run_test!(test_doe_discovery, example_app);
+    run_test!(test_spdm_session_retention, nightly);
     run_test!(test_get_device_state, example_app);
     run_test!(test_flash_ctrl_init);
     run_test!(test_flash_ctrl_read_write_page);
