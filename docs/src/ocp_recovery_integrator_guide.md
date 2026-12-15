@@ -122,3 +122,18 @@ caliptra_mcu_rom_common::rom_start(RomParameters {
 `ImageProviderEntry` array can hold more than one provider (e.g. an I3C DOT provider ahead of the OCP one) —
 `ImageProviderManager` walks them in order, so OCP recovery can be a fallback alongside other transports
 rather than the only recovery path.
+
+### Provider exact-read contract
+
+Custom implementations of the ROM's
+[`ImageProvider`](../../rom/src/recovery.rs) retain the
+`next_bytes(&mut [u8]) -> Result<(), ()>` signature. Success means the entire
+requested slice was filled. Providers must coalesce underlying short reads
+and return an error on premature EOF; errors invoke the provider's error
+policy. The loader never requests more than the remaining image size.
+
+The provider-based I3C recovery loader supports partial 256-byte chunks and
+non-DWORD-aligned image lengths. It requests up to 256 image bytes, advertises
+`ceil(image_size / 4)` DWORDs, and zero-pads only the final DWORD. Padding is not
+counted as image data. This does not change the hardware-assisted USB recovery
+FIFO path.

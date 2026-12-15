@@ -2,18 +2,18 @@
 
 //! GET_DEVICE_INTERFACE_REPORT command handler.
 
-use caliptra_mcu_spdm_codec::errors::SPDM_UNSPECIFIED;
+use crate::pci_sig::VDM_BUFFER_TOO_SMALL;
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
-use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder};
+use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder, TdispSlot};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     tdisp_error_code, DeviceInterfaceReportReq, TdispMessageHeader,
     DEVICE_INTERFACE_REPORT_RSP_HDR_LEN, TDISP_ERROR_INVALID_INTERFACE,
     TDISP_ERROR_INVALID_REQUEST, TDISP_ERROR_UNSPECIFIED, TDISP_HEADER_LEN,
 };
 
-pub(crate) async fn handle<D, Alloc>(
-    tdisp: &TdispResponder<D>,
+pub(crate) async fn handle<D, S, Alloc>(
+    tdisp: &TdispResponder<D, S>,
     req_hdr: TdispMessageHeader,
     req_payload: &[u8],
     scratch: &Alloc,
@@ -21,6 +21,7 @@ pub(crate) async fn handle<D, Alloc>(
 ) -> McuResult<TdispHandlerResult>
 where
     D: TdispDriver,
+    S: AsRef<[TdispSlot]>,
     Alloc: SpdmPalAlloc,
 {
     if tdisp.state.interface_state(req_hdr.interface_id).is_none() {
@@ -42,24 +43,26 @@ where
         Err(_) => return Ok(TdispHandlerResult::Error(TDISP_ERROR_UNSPECIFIED, 0)),
     }
 
-    let payload = out.get_mut(TDISP_HEADER_LEN..).ok_or(SPDM_UNSPECIFIED)?;
+    let payload = out
+        .get_mut(TDISP_HEADER_LEN..)
+        .ok_or(VDM_BUFFER_TOO_SMALL)?;
     let max_report = payload
         .len()
         .checked_sub(DEVICE_INTERFACE_REPORT_RSP_HDR_LEN)
-        .ok_or(SPDM_UNSPECIFIED)?;
+        .ok_or(VDM_BUFFER_TOO_SMALL)?;
     let max_report = max_report.min(u16::MAX as usize) as u16;
     let remaining = report_len.saturating_sub(req.offset);
     let portion = remaining.min(req.length).min(max_report);
     let rsp_hdr = payload
         .get_mut(..DEVICE_INTERFACE_REPORT_RSP_HDR_LEN)
-        .ok_or(SPDM_UNSPECIFIED)?;
+        .ok_or(VDM_BUFFER_TOO_SMALL)?;
     rsp_hdr[0..2].copy_from_slice(&portion.to_le_bytes());
     rsp_hdr[2..4].copy_from_slice(&remaining.saturating_sub(portion).to_le_bytes());
 
     let portion = portion as usize;
     let report_portion = payload
         .get_mut(DEVICE_INTERFACE_REPORT_RSP_HDR_LEN..DEVICE_INTERFACE_REPORT_RSP_HDR_LEN + portion)
-        .ok_or(SPDM_UNSPECIFIED)?;
+        .ok_or(VDM_BUFFER_TOO_SMALL)?;
 
     let mut copied = 0usize;
     match tdisp

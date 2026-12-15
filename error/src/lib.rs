@@ -679,6 +679,76 @@ impl McuError {
             "CFI enabled but no early entropy source available"
         ),
         (
+            ROM_PATCH_INVALID_REGIONS,
+            0x8_0000,
+            "ROM patch regions from the caller overflow or are inverted"
+        ),
+        (
+            ROM_PATCH_INVALID_SIZE,
+            0x8_0001,
+            "ROM patch blob is too short, or its declared size is under 2 words or past the blob"
+        ),
+        (
+            ROM_PATCH_NO_REDIRECTS,
+            0x8_0002,
+            "ROM patch has no redirects"
+        ),
+        (
+            ROM_PATCH_TOO_MANY_REDIRECTS,
+            0x8_0003,
+            "ROM patch has more redirects than PMP entries"
+        ),
+        (
+            ROM_PATCH_MISSING_END_HEADER,
+            0x8_0004,
+            "ROM patch End Header missing at the declared size"
+        ),
+        (
+            ROM_PATCH_RESERVED_NOT_ZERO,
+            0x8_0005,
+            "ROM patch header has a non-zero reserved byte"
+        ),
+        (
+            ROM_PATCH_UNEXPECTED_OPCODE,
+            0x8_0006,
+            "ROM patch operation is unknown or out of order"
+        ),
+        (
+            ROM_PATCH_OP_OVERRUN,
+            0x8_0007,
+            "ROM patch operation runs into or past the End Header"
+        ),
+        (
+            ROM_PATCH_TARGET_OUT_OF_RANGE,
+            0x8_0008,
+            "ROM patch redirect target is outside the patchable ROM"
+        ),
+        (
+            ROM_PATCH_DUPLICATE_TARGET,
+            0x8_0009,
+            "ROM patch redirects the same target twice"
+        ),
+        (
+            ROM_PATCH_EMPTY_WRITE,
+            0x8_000A,
+            "ROM patch Write Patch Function operation is empty"
+        ),
+        (
+            ROM_PATCH_WRITE_NOT_CONTIGUOUS,
+            0x8_000B,
+            "ROM patch Write Patch Function offset is not contiguous"
+        ),
+        (
+            ROM_PATCH_PATCH_FUNCS_OVERFLOW,
+            0x8_000C,
+            "ROM patch functions exceed the .patch_funcs capacity"
+        ),
+        (
+            ROM_PATCH_REPLACEMENT_OUT_OF_RANGE,
+            0x8_000D,
+            "ROM patch replacement is past the written patch functions"
+        ),
+        (
             ROM_SOC_MCU_MBOX0_AXI_USER_LOCK_VERIFY_FAILED,
             0x5_0018,
             "MCU mailbox 0 AXI user lock verification failed after locking"
@@ -876,9 +946,29 @@ impl McuError {
         ),
         (ROM_COLD_BOOT_DOT_ERROR, 0x1_0046, "DOT cold boot error"),
         (
+            ROM_USB_RECOVERY_ERROR,
+            0x1_0048,
+            "USB recovery initialization or service failed"
+        ),
+        (
+            ROM_USB_RECOVERY_DMA_USER_ERROR,
+            0x1_0049,
+            "USB recovery DMA user does not match MCU SRAM configuration user"
+        ),
+        (
+            ROM_I3C_SERVICES_MBOX_LOCK_ERROR,
+            0x1_004A,
+            "I3C services failed to acquire MCU mailbox ownership"
+        ),
+        (
             GENERIC_EXCEPTION,
             0xF_0000,
             "Machine level exception was encountered during ROM execution"
+        ),
+        (
+            GENERIC_PANIC,
+            0xF_0001,
+            "Rust panic was encountered during ROM execution"
         ),
     ];
 }

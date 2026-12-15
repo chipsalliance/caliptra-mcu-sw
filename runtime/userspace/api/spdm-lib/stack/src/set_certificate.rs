@@ -11,7 +11,7 @@ use caliptra_mcu_spdm_codec::{
     AsymAlgos, CapFlags, HashAlgos, PqcAsymAlgos, ReqRespCode, SetCertificateReqBody,
     SetCertificateRsp, SpdmMsgHdrPdu, SpdmVersion,
 };
-use caliptra_mcu_spdm_errors::as_spdm_wire;
+use caliptra_mcu_spdm_errors::is_pal_error;
 use caliptra_mcu_spdm_traits::{
     PalBytes, SpdmPal, SpdmPalAlloc, SpdmPalIo, SpdmPalIoTransport, MAX_SLOTS,
 };
@@ -522,9 +522,11 @@ fn der_sequence_len(input: &[u8]) -> Option<usize> {
 }
 
 fn map_set_cert_validation_error(err: McuErrorCode) -> SpdmError {
-    as_spdm_wire(err)
-        .map(SpdmError::new)
-        .unwrap_or(SPDM_INVALID_REQUEST)
+    if is_pal_error(err) {
+        SpdmError::from(err)
+    } else {
+        SPDM_INVALID_REQUEST
+    }
 }
 
 #[cfg(test)]

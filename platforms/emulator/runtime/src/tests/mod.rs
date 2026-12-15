@@ -32,3 +32,5 @@ pub(crate) mod mcu_mbox_driver_loopback_test;
     feature = "test-mcu-mbox-soc-requester-loopback",
 ))]
 pub(crate) mod mcu_mbox_test;
+#[cfg(feature = "test-pmp-rom-patching")]
+pub(crate) mod pmp_rom_patching_test;

@@ -14,33 +14,44 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/check-doc-only.yml
+
   revision_2_1:
+    needs: changes
     uses: ./.github/workflows/build-test-revision.yml
     with:
       hw-revision: "2.1"
+      docs-only: ${{ needs.changes.outputs.docs-only == 'true' }}
     secrets: inherit
 
   revision_latest:
+    needs: changes
     uses: ./.github/workflows/build-test-revision.yml
     with:
       hw-revision: "latest"
+      docs-only: ${{ needs.changes.outputs.docs-only == 'true' }}
     secrets: inherit
 
   precheckin:
     if: always()
     runs-on: ubuntu-latest
-    needs: [revision_2_1, revision_latest]
+    needs: [changes, revision_2_1, revision_latest]
     steps:
       - name: Require both revision precheckins
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           RESULT_2_1: ${{ needs.revision_2_1.outputs.precheckin-result }}
           RESULT_LATEST: ${{ needs.revision_latest.outputs.precheckin-result }}
-        run: test "$RESULT_2_1" = success && test "$RESULT_LATEST" = success
+        run: test "$CHANGES_RESULT" = success && test "$RESULT_2_1" = success && test "$RESULT_LATEST" = success
 
   test_emulator:
-    if: always()
+    if: ${{ always() && (needs.changes.result != 'success' || needs.changes.outputs.docs-only != 'true') }}
     runs-on: ubuntu-latest
-    needs: [revision_2_1, revision_latest]
+    needs: [changes, revision_2_1, revision_latest]
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +59,7 @@ jobs:
     steps:
       - name: Require all revision and shard tests
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           RESULT_2_1: ${{ needs.revision_2_1.outputs.emulator-result }}
           RESULT_LATEST: ${{ needs.revision_latest.outputs.emulator-result }}
-        run: test "$RESULT_2_1" = success && test "$RESULT_LATEST" = success
+        run: test "$CHANGES_RESULT" = success && test "$RESULT_2_1" = success && test "$RESULT_LATEST" = success

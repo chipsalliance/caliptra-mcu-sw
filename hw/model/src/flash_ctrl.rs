@@ -20,16 +20,17 @@ enum FlashOp {
     Read,
     Write,
     Erase,
-    Unknown,
 }
 
-impl From<u32> for FlashOp {
-    fn from(cmd: u32) -> Self {
+impl FlashOp {
+    /// Returns the flash operation for a mailbox command code, or `None` if the code is not
+    /// one of the flash driver's.
+    fn from_cmd(cmd: u32) -> Option<Self> {
         match cmd {
-            1 => FlashOp::Read,
-            2 => FlashOp::Write,
-            3 => FlashOp::Erase,
-            _ => FlashOp::Unknown,
+            1 => Some(FlashOp::Read),
+            2 => Some(FlashOp::Write),
+            3 => Some(FlashOp::Erase),
+            _ => None,
         }
     }
 }
@@ -80,12 +81,17 @@ impl ImaginaryFlashController {
             return;
         }
 
+        // Mailbox 0 also carries the commands that a test sends to the firmware. Only the
+        // flash driver's command codes are flash requests; the firmware answers the others.
+        let cmd = self.mci.mcu_mbox0_csr_mbox_cmd.get();
+        let Some(op) = FlashOp::from_cmd(cmd) else {
+            return;
+        };
+
         self.busy.store(true, atomic::Ordering::SeqCst);
 
-        let cmd = self.mci.mcu_mbox0_csr_mbox_cmd.get();
         let page_num = self.mci.mcu_mbox0_csr_mbox_sram[0].get();
         let page_size = self.mci.mcu_mbox0_csr_mbox_sram[1].get();
-        let op = FlashOp::from(cmd);
         let status_val = match op {
             FlashOp::Read => {
                 if page_num < NUM_PAGES as u32 && page_size as usize == PAGE_SIZE {
@@ -157,7 +163,6 @@ impl ImaginaryFlashController {
                     MboxTargetStatus::Status::CmdFailure.value
                 }
             }
-            FlashOp::Unknown => MboxTargetStatus::Status::CmdFailure.value,
         };
 
         // Update the target status register

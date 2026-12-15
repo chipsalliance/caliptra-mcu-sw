@@ -129,7 +129,7 @@ policy is compiled into `RomParameters::dot_locked_recovery_handlers`:
 |---|---|---|
 | Reset-flow backup recovery | `dot_recovery_reset_flow`, `DotRecoveryPolicy::BackupBlob`, and `dot_recovery_handler`. | Restores and re-verifies the active blob, then continues the same cold boot without changing DOT fuse state. |
 | Ordered backup recovery | A `BackupBlobRecoveryHandler` entry in `dot_locked_recovery_handlers`. | Restores the active blob; the handler manager then requests a warm reset. |
-| I3C DOT recovery services | `I3cServicesModes::DOT_RECOVERY` plus an external recovery agent over I3C. | Allows `DOT_STATUS`, `DOT_RECOVERY`, and `DOT_OVERRIDE` commands over ROM I3C services. |
+| I3C DOT recovery services (2.1 only) | `I3cServicesModes::DOT_RECOVERY` plus an external recovery agent over I3C. | Allows `DOT_STATUS`, `DOT_RECOVERY`, and `DOT_OVERRIDE` commands over ROM I3C services. |
 | DOT recovery reset coordination | `RomParameters::dot_recovery_reset_flow` plus BMC policy for the next boot. | On locked DOT failure, ROM publishes `DEVICE_STATUS_0 = 0x0094_000E` before fatal error. On the subsequent cold boot, BMC writes `DEVICE_RESET.RESET_CTRL = 0x10` to force the fused owner hash, or `0x11` to continue regular DOT verification. |
 
 Integrators may configure more than one locked-state recovery handler; ROM tries
@@ -138,8 +138,10 @@ ordered handler chain runs only when `dot_recovery_reset_flow` is disabled; the
 reset-coordination path instead attempts its singular backup handler and then
 reports failure to the BMC. The I3C service path is a ROM recovery protocol and
 is separate from Runtime's in-band MCI mailbox and out-of-band SPDM VDM command
-paths. DOT I3C service commands are available only when the platform enables
-the corresponding ROM service mode.
+paths. DOT I3C service commands are available only on 2.1 when the platform
+enables the corresponding ROM service mode. On 2.2, use the
+[BMC reset coordination](dot_i3c.md#system-error-recovery-flow) and
+[Runtime DOT repair](dot.md#recovery-mechanisms) workflow instead.
 
 ### Fuse storage cost summary
 
@@ -760,8 +762,8 @@ expected order.
 
 The MCU's SRAM is divided into several regions by the firmware-bundler at
 build time.  One of those regions — at the **top** of SRAM — is the
-**persistent storage area**, reserved for attestation data that must
-survive across hitless firmware updates and warm resets.
+**persistent storage area**, reserved for attestation and SPDM session
+data that must survive across hitless firmware updates.
 
 ### Layout overview
 
@@ -781,15 +783,16 @@ the address space as follows:
 │                                                             │
 ├─────────────────────────────────────────────────────────────┤  ← _sstorage
 │  Persistent storage  (storage_size)                         │
-│  · DPE Handle Store  (first DPE_STORE_SIZE bytes)           │
-│  · Software PCR Store (remainder)                           │
+│  · DPE Handle Store          (DPE_STORE_SIZE bytes)         │
+│  · Software PCR Store        (PCR_STORE_SIZE bytes)         │
+│  · Persistent SRAM Store     (SPDM_STORE_SIZE bytes)        │
 └─────────────────────────────────────────────────────────────┘  ← _estorage
 ```
 
 The linker symbols `_sstorage` and `_estorage` mark the boundaries of
 the persistent storage region and are generated automatically by the
 firmware-bundler.  The kernel reads them at boot to initialise the DPE
-Handle Store and Software PCR Store capsules.
+Handle Store, Software PCR Store, and Persistent SRAM Store capsules.
 
 The ITCM / DTCM split point is calculated by the firmware-bundler
 (roughly half of total SRAM) and varies by build profile.
@@ -821,10 +824,28 @@ Open the manifest for your target and adjust `storage_size`:
 > `mcu_fw_sram_exec_region_size` parameter, which is programmed in
 > 4 KiB units.
 
-### PMP protection
+### PMP and DMA protection
 
 The persistent storage region is mapped as a kernel-only read/write PMP
-region, separate from the application RAM region.  Userspace processes
-cannot access it directly; they interact with the stored data only
-through the kernel capsule syscall interfaces
-(`DpeHandleStore` driver `0x8000_0020` and `PcrStore` driver `0x8000_0021`).
+region, separate from the application RAM region, and is excluded from
+the DMA-accessible SRAM aperture.  Userspace processes cannot access it
+directly; they interact with the stored data only through the kernel
+capsule syscall interfaces (`DpeHandleStore` driver `0x8000_0020`,
+`PcrStore` driver `0x8000_0021`, and `PersistentSramStore` driver
+`0x8000_0022`).
+
+### Adding a `PersistentSramStore` slice for another module
+
+`PersistentSramStore` is a generic byte-slice capsule rather than an
+SPDM-specific driver.  To persist runtime state for another subsystem
+across hitless updates:
+
+1. Carve a disjoint `&'static mut [u8]` slice from `_sstorage.._estorage`
+   during board initialization (adjusting `storage_size` in the bundler
+   manifest if needed).
+2. Assign a dedicated `driver_num` and instantiate a separate
+   `PersistentSramStoreComponent::new(board_kernel, driver_num, slice)`,
+   routing that `driver_num` in the platform `SyscallDriver` lookup.
+3. In userspace, open `PersistentSramStore::new(driver_num)`.  Each
+   capsule instance exposes only `0..slice.len()` of its own slice, so
+   subsystems cannot read or overwrite one another's persistent storage.

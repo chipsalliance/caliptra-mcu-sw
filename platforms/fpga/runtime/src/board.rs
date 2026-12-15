@@ -46,6 +46,7 @@ use caliptra_mcu_components::mctp_driver_component_static;
 use caliptra_mcu_components::mctp_mux_component_static;
 #[cfg(feature = "mcu-mbox-service")]
 use caliptra_mcu_components::mcu_mbox_component_static;
+use caliptra_mcu_components::persistent_sram_store_component_static;
 use caliptra_mcu_components::soft_pcr_store_component_static;
 #[cfg(any(feature = "flash-boot", feature = "firmware-update"))]
 use caliptra_mcu_components::{flash_partition_component_static, instantiate_flash_partitions};
@@ -77,7 +78,12 @@ use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
     feature = "firmware-update"
 ))]
 use capsules_core::virtualizers::virtual_flash;
-use core::ptr::{addr_of, addr_of_mut};
+use core::ptr::addr_of;
+#[cfg(not(any(
+    feature = "test-mctp-capsule-loopback",
+    feature = "test-usb-stress-dev0"
+)))]
+use core::ptr::addr_of_mut;
 use kernel::capabilities;
 use kernel::component::Component;
 use kernel::errorcode;
@@ -169,6 +175,10 @@ static mut PLATFORM: Option<&'static VeeR> = None;
 static mut MAIN_CAP: Option<&dyn kernel::capabilities::MainLoopCapability> = None;
 
 // How should the kernel respond when a process faults.
+#[cfg(not(any(
+    feature = "test-mctp-capsule-loopback",
+    feature = "test-usb-stress-dev0"
+)))]
 const FAULT_RESPONSE: capsules_system::process_policies::PanicFaultPolicy =
     capsules_system::process_policies::PanicFaultPolicy {};
 
@@ -234,6 +244,8 @@ struct VeeR {
     >; caliptra_mcu_config_fpga::flash::LOGGING_FLASH_INSTANCE_COUNT],
     dpe_handle_store: &'static caliptra_mcu_capsules_runtime::dpe_handle_store::DpeHandleStore,
     pcr_store: &'static caliptra_mcu_capsules_runtime::soft_pcr_store::SoftPcrStore,
+    spdm_state_store:
+        &'static caliptra_mcu_capsules_runtime::persistent_sram_store::PersistentSramStore,
 }
 
 /// Mapping of integer syscalls to objects that implement syscalls.
@@ -318,6 +330,9 @@ impl SyscallDriverLookup for VeeR {
                 f(Some(self.dpe_handle_store))
             }
             caliptra_mcu_capsules_runtime::soft_pcr_store::DRIVER_NUM => f(Some(self.pcr_store)),
+            caliptra_mcu_capsules_runtime::persistent_sram_store::DRIVER_NUM => {
+                f(Some(self.spdm_state_store))
+            }
             _ => f(None),
         }
     }
@@ -548,6 +563,18 @@ pub unsafe fn main() {
     });
 
     // Create PMP configuration
+    #[cfg(feature = "test-usb-stress-dev0")]
+    for (address, size) in [(0xa420_0000u32, 0x2000), (0xa430_0000u32, 0x40000)] {
+        platform_regions.push(PlatformRegion {
+            start_addr: address as *const u8,
+            size,
+            is_mmio: true,
+            user_accessible: false,
+            read: true,
+            write: true,
+            execute: false,
+        });
+    }
     let config = PlatformPMPConfig {
         regions: &platform_regions,
         memory_map: &MCU_MEMORY_MAP,
@@ -565,6 +592,10 @@ pub unsafe fn main() {
     caliptra_mcu_romtime::println!("[mcu-runtime] Set PMP done");
 
     // initialize capabilities
+    #[cfg(not(any(
+        feature = "test-mctp-capsule-loopback",
+        feature = "test-usb-stress-dev0"
+    )))]
     let process_mgmt_cap = create_capability!(capabilities::ProcessManagementCapability);
     let memory_allocation_cap = create_capability!(capabilities::MemoryAllocationCapability);
 
@@ -578,6 +609,9 @@ pub unsafe fn main() {
     caliptra_mcu_romtime::println!("[mcu-runtime] GPIOs assigned");
 
     let timers = &*addr_of!(TIMERS);
+    // Alarms run on the MCI machine timer: its interrupt stays pending while masked.
+    timers
+        .init_mtimer(unsafe { StaticRef::new(MCU_MEMORY_MAP.mci_offset as *const mci::regs::Mci) });
     caliptra_mcu_romtime::println!("[mcu-runtime] Timers created");
 
     // Create a shared virtualization mux layer on top of a single hardware
@@ -765,12 +799,19 @@ pub unsafe fn main() {
             "[mcu-runtime] Active I3C core for MCTP: {}",
             MCU_STRAPS.active_i3c
         );
-        #[cfg(feature = "i3c-mctp-mdb-only")]
-        active_i3c_core
-            .set_pending_read_ibi_mdb_only(true)
-            .expect("I3C must be idle during MCTP initialization");
+        // MDB-only IBI as DSP0233 defines (e.g. Linux `mctp-i3c`).
+        const PENDING_READ_IBI_LEN_BYTES_MDB_ONLY: usize = 0;
+        // MDB followed by the 2-byte big-endian private-read length, for
+        // controllers that need the length in advance (e.g. Xilinx CI).
+        const PENDING_READ_IBI_LEN_BYTES_BE16: usize = 2;
+        let pending_read_ibi_len_bytes = if cfg!(feature = "i3c-mctp-mdb-only") {
+            PENDING_READ_IBI_LEN_BYTES_MDB_ONLY
+        } else {
+            PENDING_READ_IBI_LEN_BYTES_BE16
+        };
         caliptra_mcu_components::mux_mctp::MCTPMuxComponent::new(active_i3c_core, mux_alarm)
             .with_uuid(mctp_endpoint_uuid)
+            .with_pending_read_ibi_len_bytes(pending_read_ibi_len_bytes)
             .finalize(mctp_mux_component_static!(InternalTimers, MCTPI3CBinding))
     };
     #[cfg(any(
@@ -921,12 +962,23 @@ pub unsafe fn main() {
         ));
 
     const CALIPTRA_SRAM_AXI_BASE: u32 = 0xA8C0_0000;
+    // Exclude the persistent storage reservation (_sstorage.._estorage) at the end
+    // of SRAM so DMA cannot read or write kernel-only storage.
+    // When built outside the firmware-bundler (e.g. cargo check), _sstorage ==
+    // _estorage == 0, so fall back to the full declared SRAM size.
+    let dma_sram_size = if addr_of!(_sstorage) as usize != addr_of!(_estorage) as usize {
+        (addr_of!(_sstorage) as u32)
+            .saturating_sub(MCU_MEMORY_MAP.sram_offset)
+            .min(MCU_MEMORY_MAP.sram_size)
+    } else {
+        MCU_MEMORY_MAP.sram_size
+    };
     let dma = caliptra_mcu_components::dma::DmaComponent::new(
         &fpga_peripherals.dma,
         board_kernel,
         caliptra_mcu_capsules_emulator::dma::DMA_CTRL_DRIVER_NUM,
         MCU_MEMORY_MAP.sram_offset,
-        MCU_MEMORY_MAP.sram_size,
+        dma_sram_size,
         CALIPTRA_SRAM_AXI_BASE,
     )
     .finalize(kernel::static_buf!(
@@ -997,23 +1049,28 @@ pub unsafe fn main() {
     )
     .finalize(external_otp_component_static!());
 
-    // DPE Handle Store + Software PCR Store: backed by the persistent storage
-    // SRAM reservation (_sstorage.._estorage).  The region is split as:
-    //   [_sstorage .. _sstorage + DPE_STORE_SIZE)  → DPE Handle Store
-    //   [_sstorage + DPE_STORE_SIZE .. _estorage)   → Software PCR Store
+    // DPE Handle Store + Software PCR Store + SPDM Retained SRAM Store: backed by
+    // the persistent storage SRAM reservation (_sstorage.._estorage). The region
+    // is split as:
+    //   [_sstorage .. _sstorage + DPE_STORE_SIZE)                    → DPE Handle Store
+    //   [_sstorage + DPE_STORE_SIZE .. + PCR_STORE_SIZE)             → Software PCR Store
+    //   [_sstorage + DPE_STORE_SIZE + PCR_STORE_SIZE .. _estorage)   → SPDM State Store
     // When built outside the firmware-bundler (e.g. cargo check), _sstorage ==
-    // _estorage == 0 so both slices are empty, which is safe.
+    // _estorage == 0 so all slices are empty, which is safe.
     const DPE_STORE_SIZE: usize = 0x400; // 1 KiB → DPE Handle Store
-    const PCR_STORE_SIZE: usize = 0xC00; // 3 KiB → Software PCR Store
-    let (dpe_handle_store, pcr_store) = {
+    const PCR_STORE_SIZE: usize = 0xA00; // 2.5 KiB → Software PCR Store
+    const SPDM_STORE_SIZE: usize = 0x200; // 512 B → SPDM Persistent SRAM Store
+    let (dpe_handle_store, pcr_store, spdm_state_store) = {
         let start = addr_of!(_sstorage) as *mut u8;
         let end = addr_of!(_estorage) as usize;
         let total_len = end.saturating_sub(start as usize);
         let dpe_len = DPE_STORE_SIZE.min(total_len);
         let pcr_len = PCR_STORE_SIZE.min(total_len.saturating_sub(dpe_len));
+        let spdm_len = SPDM_STORE_SIZE.min(total_len.saturating_sub(dpe_len + pcr_len));
         let full: &'static mut [u8] = core::slice::from_raw_parts_mut(start, total_len);
         let (dpe_sram, rest) = full.split_at_mut(dpe_len);
-        let pcr_sram = &mut rest[..pcr_len];
+        let (pcr_sram, rest) = rest.split_at_mut(pcr_len);
+        let spdm_sram = &mut rest[..spdm_len];
         let dpe = caliptra_mcu_components::dpe_handle_store::DpeHandleStoreComponent::new(
             board_kernel,
             caliptra_mcu_capsules_runtime::dpe_handle_store::DRIVER_NUM,
@@ -1026,7 +1083,14 @@ pub unsafe fn main() {
             pcr_sram,
         )
         .finalize(soft_pcr_store_component_static!());
-        (dpe, pcr)
+        let spdm =
+            caliptra_mcu_components::persistent_sram_store::PersistentSramStoreComponent::new(
+                board_kernel,
+                caliptra_mcu_capsules_runtime::persistent_sram_store::DRIVER_NUM,
+                spdm_sram,
+            )
+            .finalize(persistent_sram_store_component_static!());
+        (dpe, pcr, spdm)
     };
 
     #[cfg(feature = "mcu-mbox-service")]
@@ -1050,7 +1114,7 @@ pub unsafe fn main() {
     // enable interrupts globally
     csr::CSR
         .mie
-        .modify(csr::mie::mie::mext::SET + csr::mie::mie::msoft::SET + csr::mie::mie::BIT29::SET);
+        .modify(csr::mie::mie::mext::SET + csr::mie::mie::msoft::SET + csr::mie::mie::mtimer::SET);
     csr::CSR.mstatus.modify(csr::mstatus::mstatus::mie::SET);
 
     #[cfg(any(
@@ -1111,10 +1175,14 @@ pub unsafe fn main() {
             logging_flash,
             dpe_handle_store,
             pcr_store,
+            spdm_state_store,
         }
     );
 
-    #[cfg(not(feature = "test-mctp-capsule-loopback"))]
+    #[cfg(not(any(
+        feature = "test-mctp-capsule-loopback",
+        feature = "test-usb-stress-dev0"
+    )))]
     kernel::process::load_processes(
         board_kernel,
         chip,
@@ -1311,6 +1379,8 @@ pub unsafe fn main() {
         .modify(mci::bits::Notif0IntrEnT::NotifCptraMcuResetReqEn::SET);
 
     mci_wdt.set_flow_milestone(McuBootMilestones::FIRMWARE_OS_INITIALIZED.into());
+    #[cfg(feature = "test-usb-stress-dev0")]
+    crate::tests::usb_stress_test::start(mux_alarm, fpga_peripherals);
     board_kernel.kernel_loop(veer, chip, None::<&kernel::ipc::IPC<0>>, &main_loop_cap);
 }
 

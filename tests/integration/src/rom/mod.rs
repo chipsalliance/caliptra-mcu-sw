@@ -2,6 +2,7 @@
 
 mod test_ecc_errors;
 mod test_hitless_update;
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 mod test_i3c_services;
 mod test_lc_ctrl;
 mod test_otp_blank_check;

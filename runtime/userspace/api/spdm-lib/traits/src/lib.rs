@@ -28,6 +28,7 @@ mod io;
 mod measurements;
 mod pal;
 mod session_crypto;
+mod session_store;
 mod transport;
 mod vendor_defined;
 
@@ -38,6 +39,7 @@ pub use io::*;
 pub use measurements::*;
 pub use pal::*;
 pub use session_crypto::*;
+pub use session_store::*;
 pub use transport::*;
 pub use vendor_defined::*;
 

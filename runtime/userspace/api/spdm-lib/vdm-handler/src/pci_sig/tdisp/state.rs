@@ -1,6 +1,6 @@
 // Licensed under the Apache-2.0 license
 
-//! Fixed-size TDISP responder state.
+//! Configurable-capacity TDISP responder state.
 
 use core::cell::Cell;
 
@@ -8,38 +8,85 @@ use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     InterfaceId, START_INTERFACE_NONCE_SIZE,
 };
 
-/// Maximum number of TDISP interfaces tracked by the responder.
+/// Default maximum number of TDISP interfaces tracked by [`super::TdispResponder::new`].
 pub const MAX_TDISP_INTERFACES: usize = 64;
 
-pub(crate) struct TdispState {
-    interfaces: [Cell<Option<TdispInterfaceState>>; MAX_TDISP_INTERFACES],
+/// Single TDISP interface-state slot for caller-sized responder storage.
+pub struct TdispSlot(Cell<Option<TdispInterfaceState>>);
+
+impl TdispSlot {
+    /// Creates an empty interface-state slot.
+    pub const fn new() -> Self {
+        Self(Cell::new(None))
+    }
+
+    /// Creates an array of `N` empty interface-state slots.
+    pub const fn array<const N: usize>() -> [Self; N] {
+        [const { Self::new() }; N]
+    }
 }
 
-impl TdispState {
+impl Default for TdispSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct TdispState<S = [TdispSlot; MAX_TDISP_INTERFACES]> {
+    interfaces: S,
+}
+
+impl TdispState<[TdispSlot; MAX_TDISP_INTERFACES]> {
     pub(crate) const fn new() -> Self {
         Self {
-            interfaces: [const { Cell::new(None) }; MAX_TDISP_INTERFACES],
+            interfaces: TdispSlot::array(),
         }
+    }
+}
+
+impl<S> TdispState<S>
+where
+    S: AsRef<[TdispSlot]>,
+{
+    pub(crate) fn with_storage(mut interfaces: S) -> Option<Self>
+    where
+        S: AsMut<[TdispSlot]>,
+    {
+        let slice = interfaces.as_mut();
+        if slice.is_empty() {
+            return None;
+        }
+        for slot in slice {
+            slot.0.set(None);
+        }
+        Some(Self { interfaces })
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.interfaces.as_ref().len()
     }
 
     pub(crate) fn interface_state(&self, interface_id: InterfaceId) -> Option<TdispInterfaceState> {
-        self.interfaces.iter().find_map(|slot| match slot.get() {
-            Some(state) if state.interface_id == interface_id => Some(state),
-            _ => None,
-        })
+        self.interfaces
+            .as_ref()
+            .iter()
+            .find_map(|slot| match slot.0.get() {
+                Some(state) if state.interface_id == interface_id => Some(state),
+                _ => None,
+            })
     }
 
     pub(crate) fn init_interface(&self, interface_id: InterfaceId) -> bool {
-        if let Some(slot) = self
-            .interfaces
+        let slots = self.interfaces.as_ref();
+        if let Some(slot) = slots
             .iter()
-            .find(|slot| matches!(slot.get(), Some(state) if state.interface_id == interface_id))
+            .find(|slot| matches!(slot.0.get(), Some(state) if state.interface_id == interface_id))
         {
-            slot.set(Some(TdispInterfaceState::new(interface_id)));
+            slot.0.set(Some(TdispInterfaceState::new(interface_id)));
             return true;
         }
-        if let Some(slot) = self.interfaces.iter().find(|slot| slot.get().is_none()) {
-            slot.set(Some(TdispInterfaceState::new(interface_id)));
+        if let Some(slot) = slots.iter().find(|slot| slot.0.get().is_none()) {
+            slot.0.set(Some(TdispInterfaceState::new(interface_id)));
             return true;
         }
         false
@@ -50,12 +97,12 @@ impl TdispState {
         interface_id: InterfaceId,
         nonce: Option<[u8; START_INTERFACE_NONCE_SIZE]>,
     ) -> bool {
-        if let Some(slot) = self
-            .interfaces
-            .iter()
-            .find(|slot| matches!(slot.get(), Some(state) if state.interface_id == interface_id))
+        if let Some(slot) =
+            self.interfaces.as_ref().iter().find(
+                |slot| matches!(slot.0.get(), Some(state) if state.interface_id == interface_id),
+            )
         {
-            slot.set(Some(TdispInterfaceState {
+            slot.0.set(Some(TdispInterfaceState {
                 interface_id,
                 start_interface_nonce: nonce,
             }));
@@ -65,12 +112,12 @@ impl TdispState {
     }
 
     pub(crate) fn release_interface(&self, interface_id: InterfaceId) {
-        if let Some(slot) = self
-            .interfaces
-            .iter()
-            .find(|slot| matches!(slot.get(), Some(state) if state.interface_id == interface_id))
+        if let Some(slot) =
+            self.interfaces.as_ref().iter().find(
+                |slot| matches!(slot.0.get(), Some(state) if state.interface_id == interface_id),
+            )
         {
-            slot.set(None);
+            slot.0.set(None);
         }
     }
 }

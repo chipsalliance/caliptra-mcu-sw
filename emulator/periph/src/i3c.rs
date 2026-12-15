@@ -8,7 +8,7 @@ Abstract:
 
 use crate::i3c_protocol::{I3cController, I3cIbiOutcome, I3cIbiStatus};
 use crate::{I3cIncomingCommandClient, I3cTarget};
-use caliptra_emu_bus::{Clock, ReadWriteRegister, Timer};
+use caliptra_emu_bus::{ActionHandle, Clock, ReadWriteRegister, Timer};
 use caliptra_emu_bus::{Device, Event, EventData};
 use caliptra_emu_cpu::Irq;
 use caliptra_emu_types::RvData;
@@ -119,6 +119,8 @@ pub struct I3c {
     events_from_mcu: Option<mpsc::Receiver<Event>>,
 
     incoming_poll_pending: Arc<AtomicBool>,
+    /// The scheduled periodic poll.
+    next_poll: Option<ActionHandle>,
 }
 
 impl I3c {
@@ -129,6 +131,17 @@ impl I3c {
     /// coarser I3C interrupt-check granularity. 5000 ticks is enough for
     /// MCTP / SPDM exchanges and roughly 5x faster than the previous value.
     const HCI_TICKS: u64 = 5000;
+
+    /// Clock cycles between periodic polls. poll() forwards the recovery
+    /// events between Caliptra and the MCU, so it runs on every cycle while
+    /// the event channels are registered.
+    fn poll_interval(&self) -> u64 {
+        if self.events_from_caliptra.is_some() {
+            1
+        } else {
+            Self::HCI_TICKS
+        }
+    }
 
     pub fn new(
         clock: &Clock,
@@ -141,7 +154,7 @@ impl I3c {
 
         controller.attach_target(i3c_target.clone()).unwrap();
         let timer = Timer::new(clock);
-        timer.schedule_poll_in(Self::HCI_TICKS);
+        let next_poll = Some(timer.schedule_poll_in(Self::HCI_TICKS));
         let incoming_poll_pending = Arc::new(AtomicBool::new(false));
         let poll_scheduler = PollScheduler {
             pending: incoming_poll_pending.clone(),
@@ -187,6 +200,7 @@ impl I3c {
             events_to_mcu: None,
             events_from_mcu: None,
             incoming_poll_pending,
+            next_poll,
         }
     }
 
@@ -613,6 +627,10 @@ impl I3cPeripheral for I3c {
         self.events_from_caliptra = Some(events_from_caliptra);
         self.events_to_mcu = Some(events_to_mcu);
         self.events_from_mcu = Some(events_from_mcu);
+        if let Some(next_poll) = self.next_poll.take() {
+            self.timer.cancel(next_poll);
+        }
+        self.next_poll = Some(self.timer.schedule_poll_in(self.poll_interval()));
     }
     fn read_i3c_base_hci_version(&mut self) -> RvData {
         RvData::from(Self::HCI_VERSION)
@@ -1083,12 +1101,16 @@ impl I3cPeripheral for I3c {
         self.read_rx_data_into_buffer();
         self.write_tx_data_into_target();
         self.check_interrupts();
-        let next_poll = if self.incoming_poll_pending.swap(false, Ordering::Relaxed) {
-            1
-        } else {
-            Self::HCI_TICKS
-        };
-        self.timer.schedule_poll_in(next_poll);
+        if self.incoming_poll_pending.swap(false, Ordering::Relaxed) {
+            self.timer.schedule_poll_in(1);
+        }
+        // Every peripheral's poll request polls the whole bus, so schedule
+        // the periodic poll only once the previous one has fired. Scheduling
+        // one on every call multiplies the pending polls until one fires on
+        // every clock cycle.
+        if self.timer.fired(&mut self.next_poll) {
+            self.next_poll = Some(self.timer.schedule_poll_in(self.poll_interval()));
+        }
 
         if let Some(events_from_caliptra) = &self.events_from_caliptra {
             // Collect all events first to avoid borrowing issues

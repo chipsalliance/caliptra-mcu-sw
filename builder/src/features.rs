@@ -1,5 +1,7 @@
 // Licensed under the Apache-2.0 license
 
+use caliptra_mcu_hw_revision::{Capability, HardwareRevision};
+
 pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "active-i3c1",
     "test-i3c-simple",
@@ -34,7 +36,6 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-defmt-logging-release",
     "test-defmt-logging-vdm",
     "test-mctp-ctrl-cmds",
-    "test-mctp-linux-i3c",
     "test-mctp-user-loopback",
     "test-mctp-vdm-cmds",
     "test-mctp-vdm-production",
@@ -47,6 +48,7 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-mbox-sram",
     "test-external-otp",
     "test-handoff",
+    "test-pmp-rom-patching",
     "test-dpe-handle-store",
     "test-sw-pcr-store",
     "test-warm-reset",
@@ -58,6 +60,8 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-ekp",
     "test-network-boot",
 ];
+
+pub const LATEST_FPGA_RUNTIME_TEST_FEATURES: &[&str] = &["test-usb-stress-dev0"];
 
 pub const FPGA_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-i3c-simple",
@@ -96,8 +100,7 @@ pub const RELEASE_RUNTIME_TEST_FEATURES: &[&str] =
     &["test-flash-based-boot", "test-defmt-logging-release"];
 
 /// ROM-only test features that need a prebuilt ROM but no custom runtime.
-/// These features exist in both the emulator and FPGA ROM crates; the
-/// standard runtime is used unmodified.
+/// Filter these by hardware revision before building their fixtures.
 pub const ROM_ONLY_TEST_FEATURES: &[&str] = &[
     "ocp-lock",
     "stable-owner-key",
@@ -112,6 +115,36 @@ pub const ROM_ONLY_TEST_FEATURES: &[&str] = &[
     "test-svn-manifest",
     "test-usb-ocp-recovery",
 ];
+
+pub const LATEST_ROM_ONLY_TEST_FEATURES: &[&str] =
+    &["test-lpcip-usb-enumeration", "test-lpcip-usb-ocp-recovery"];
+
+pub const LATEST_EMULATOR_ROM_ONLY_TEST_FEATURES: &[&str] = &["test-lpcip-usb-host"];
+
+pub const LATEST_FPGA_ROM_ONLY_TEST_FEATURES: &[&str] = &["htg940"];
+
+pub(crate) fn rom_test_features_supported(revision: HardwareRevision, features: &str) -> bool {
+    revision.supports(Capability::RomI3cDotRecovery)
+        || !features
+            .split(',')
+            .any(|feature| feature == "test-i3c-services")
+}
+
+pub fn latest_rom_only_test_features(
+    revision: caliptra_mcu_hw_revision::HardwareRevision,
+    platform: &str,
+) -> Vec<&'static str> {
+    if revision != caliptra_mcu_hw_revision::HardwareRevision::Latest {
+        return vec![];
+    }
+    let mut features = LATEST_ROM_ONLY_TEST_FEATURES.to_vec();
+    if platform == "emulator" {
+        features.extend_from_slice(LATEST_EMULATOR_ROM_ONLY_TEST_FEATURES);
+    } else if platform == "fpga" {
+        features.extend_from_slice(LATEST_FPGA_ROM_ONLY_TEST_FEATURES);
+    }
+    features
+}
 
 pub const BARE_METAL_BINARIES: &[&str] = &[
     "caliptra-mcu-bare-metal",
@@ -146,8 +179,7 @@ impl RomVariant {
     }
 }
 
-/// Default set of ROM variants exercised by per-variant checks
-/// (`cargo xtask sizes`, `test_panic_missing`, etc.).
+/// ROM variants exercised by per-variant checks when supported by the revision.
 ///
 /// Mirrors what `cargo xtask all-build` builds for CI, so any size
 /// regression or panic introduction in a feature ROM is caught by
@@ -175,6 +207,27 @@ pub const ROM_VARIANTS: &[RomVariant] = &[
     RomVariant::new(Some("fpga"), Some("hw-2-1,test-rom-hooks")),
     RomVariant::new(Some("fpga"), Some("hw-2-1,test-stash-rom-digest")),
 ];
+
+/// Select ROMs for size, lint, and panic checks for the chosen revision.
+pub fn default_rom_variants(
+    revision: caliptra_mcu_hw_revision::HardwareRevision,
+) -> Vec<RomVariant> {
+    let mut variants: Vec<_> = ROM_VARIANTS
+        .iter()
+        .copied()
+        .filter(|variant| {
+            variant
+                .features
+                .is_none_or(|features| rom_test_features_supported(revision, features))
+        })
+        .collect();
+    for platform in [None, Some("fpga")] {
+        for feature in latest_rom_only_test_features(revision, platform.unwrap_or("emulator")) {
+            variants.push(RomVariant::new(platform, Some(feature)));
+        }
+    }
+    variants
+}
 
 /// Parse a `--variants` CLI value into a list of [`RomVariant`].
 ///
@@ -220,4 +273,69 @@ pub fn parse_variants(s: &str) -> Result<Vec<RomVariant>, String> {
         return Err(format!("no variants parsed from {s:?}"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_i3c_service_fixture_is_only_built_on_2_1() {
+        let variant = RomVariant::new(None, Some("test-i3c-services"));
+        assert!(default_rom_variants(HardwareRevision::V2_1).contains(&variant));
+        assert!(!default_rom_variants(HardwareRevision::Latest).contains(&variant));
+        assert!(rom_test_features_supported(
+            HardwareRevision::V2_1,
+            "hw-2-1,test-i3c-services"
+        ));
+        assert!(!rom_test_features_supported(
+            HardwareRevision::Latest,
+            "test-rom-hooks,test-i3c-services"
+        ));
+    }
+
+    #[test]
+    fn latest_usb_roms_are_checked_only_on_latest_hardware() {
+        assert_eq!(default_rom_variants(HardwareRevision::V2_1), ROM_VARIANTS);
+        let latest = default_rom_variants(HardwareRevision::Latest);
+        for platform in [None, Some("fpga")] {
+            assert!(latest.contains(&RomVariant::new(
+                platform,
+                Some("test-lpcip-usb-enumeration")
+            )));
+            assert!(latest.contains(&RomVariant::new(
+                platform,
+                Some("test-lpcip-usb-ocp-recovery")
+            )));
+        }
+        assert!(latest.contains(&RomVariant::new(None, Some("test-lpcip-usb-host"))));
+        assert!(!latest.contains(&RomVariant::new(Some("fpga"), Some("test-lpcip-usb-host"))));
+        assert!(latest.contains(&RomVariant::new(Some("fpga"), Some("htg940"))));
+        assert!(!latest.contains(&RomVariant::new(None, Some("htg940"))));
+    }
+
+    #[test]
+    fn platform_fixtures_are_prebuilt_only_for_latest() {
+        for revision in [HardwareRevision::V2_1, HardwareRevision::Latest] {
+            for platform in ["emulator", "fpga"] {
+                let features = latest_rom_only_test_features(revision, platform);
+                assert_eq!(
+                    features.contains(&"test-lpcip-usb-host"),
+                    revision == HardwareRevision::Latest && platform == "emulator"
+                );
+                assert_eq!(
+                    features.contains(&"htg940"),
+                    revision == HardwareRevision::Latest && platform == "fpga"
+                );
+                assert_eq!(
+                    features.contains(&"test-lpcip-usb-enumeration"),
+                    revision == HardwareRevision::Latest
+                );
+                assert_eq!(
+                    features.contains(&"test-lpcip-usb-ocp-recovery"),
+                    revision == HardwareRevision::Latest
+                );
+            }
+        }
+    }
 }

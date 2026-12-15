@@ -14,8 +14,17 @@ Abstract:
 
 #![no_std]
 
+#[cfg(all(feature = "usb-recovery", not(hw_rev = "latest")))]
+compile_error!("hardware-assisted USB recovery requires CALIPTRA_HW_REV=latest");
+
 #[cfg(all(feature = "ocp-lock", feature = "stable-owner-key"))]
 compile_error!("features `ocp-lock` and `stable-owner-key` are mutually exclusive");
+
+#[cfg(all(
+    feature = "test-i3c-services",
+    not(hw_capability = "rom-i3c-dot-recovery")
+))]
+compile_error!("feature `test-i3c-services` requires CALIPTRA_HW_REV=2.1");
 
 // SVN header types now live in `caliptra-mcu-romtime`; re-export them
 // here so existing `caliptra_mcu_rom_common::McuComponentSvn*` paths
@@ -45,7 +54,9 @@ mod rom_env;
 pub use rom_env::*;
 mod i3c;
 pub use i3c::{I3cConfig, I3cTimings, MCTP_DCR};
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 mod i3c_mailbox;
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 pub use i3c_mailbox::{DotContext, I3cMailboxHandler};
 mod mailbox;
 pub mod recovery;
@@ -60,6 +71,7 @@ mod firmware_headers;
 mod fw_boot;
 mod warm_boot;
 pub use cold_boot::ColdBoot;
+#[cfg(hw_capability = "rom-i3c-dot-recovery")]
 pub use cold_boot::I3cDotLockedRecoveryHandler;
 pub use fw_boot::FwBoot;
 pub use warm_boot::WarmBoot;
@@ -135,7 +147,7 @@ fn panic_is_possible() {
 #[cfg(target_arch = "riscv32")]
 fn rom_panic(_: &core::panic::PanicInfo) -> ! {
     panic_is_possible();
-    fatal_error_raw(0);
+    fatal_error(caliptra_mcu_error::McuError::GENERIC_PANIC);
 }
 
 #[inline(never)]
