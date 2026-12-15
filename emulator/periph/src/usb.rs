@@ -349,6 +349,10 @@ impl LpcipUsbHostController {
         state.memory[range].copy_from_slice(setup);
         state.address = address;
         state.pending_address = address;
+        // SETUP is shared with hardware OCP; EP0 OUT INTSTAT alone hands it
+        // to firmware. SETUP also initializes both control toggles to DATA1.
+        state.command |= SETUP;
+        state.eptoggle |= 3;
         if state
             .recovery
             .as_mut()
@@ -356,8 +360,6 @@ impl LpcipUsbHostController {
         {
             return Ok(());
         }
-        state.command |= SETUP;
-        state.eptoggle |= 3;
         state.intstat |= 1;
         Ok(())
     }
