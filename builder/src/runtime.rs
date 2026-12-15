@@ -100,7 +100,7 @@ pub fn runtime_build_with_apps(args: &CaliptraBuildArgs) -> Result<PathBuf> {
     let output_name = match output_name {
         Some(name) => name,
         None => crate::revisioned_name(&format!("runtime-{}.bin", platform_str))?,
-    };)
+    };
 
     let common = Common {
         manifest,
