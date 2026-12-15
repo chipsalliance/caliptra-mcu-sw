@@ -36,7 +36,7 @@ fn set_toggle(driver: &UsbStressDriver, value: u32) {
 }
 
 #[test]
-fn interrupt_reset_waits_for_nak_and_data0_then_primes_each_direction_once() {
+fn interrupt_periodic_tr_reset_waits_for_nak_and_data0_then_primes_each_direction_once() {
     let mut driver = driver();
     driver.driver.params.force_full_speed = true;
     driver.profile.out_type = TransferType::Interrupt;
@@ -49,7 +49,7 @@ fn interrupt_reset_waits_for_nak_and_data0_then_primes_each_direction_once() {
     for (descriptor, address) in [(BULK_OUT, 8), (BULK_IN, 16)] {
         assert_eq!(
             driver.driver.read_word(descriptor).unwrap(),
-            TOGGLE_RESET | address
+            ENDPOINT_TYPE | TOGGLE_RESET | address
         );
     }
     let nak = DevcmdstatT::IntonnakAo::SET.value | DevcmdstatT::IntonnakAi::SET.value;
@@ -106,6 +106,62 @@ fn interrupt_reset_waits_for_nak_and_data0_then_primes_each_direction_once() {
     driver.poll_bulk().unwrap();
     assert_eq!(driver.driver.read_word(BULK_OUT).unwrap() & TOGGLE_RESET, 0);
     assert_eq!(driver.nak_reset_events, 2);
+}
+
+#[test]
+fn ep0_continuations_do_not_replay_reserved_toggle_or_reset_bits() {
+    let driver = driver();
+    for input in [false, true] {
+        let descriptor = if input { 2 } else { 0 };
+        driver
+            .driver
+            .write_word(descriptor, TOGGLE | TOGGLE_RESET)
+            .unwrap();
+        driver.arm_control_next(input, 64).unwrap();
+        let word = driver.driver.read_word(descriptor).unwrap();
+        assert_ne!(word & ACTIVE, 0);
+        assert_eq!(word & (TOGGLE | TOGGLE_RESET), 0);
+    }
+}
+
+#[test]
+fn periodic_tr_reset_rejects_stale_data1_in_both_directions() {
+    let mut driver = driver();
+    driver.driver.params.force_full_speed = true;
+    driver.profile.out_type = TransferType::Interrupt;
+    driver.profile.in_type = TransferType::Interrupt;
+    driver.alternate = 1;
+    driver.mode = 1;
+    for input in [false, true] {
+        let bit = driver.endpoint_bit(input);
+        set_toggle(&driver, bit);
+        driver.start_toggle_reset(input).unwrap();
+        let word = driver
+            .driver
+            .read_word(driver.descriptor_index(input))
+            .unwrap();
+        assert_eq!(
+            word & (ACTIVE | DISABLED | INTERRUPT_TYPE | TOGGLE_RESET),
+            ENDPOINT_TYPE | TOGGLE_RESET
+        );
+        driver.driver.params.registers.dev0_csr_intstat.set(bit);
+        driver.poll_toggle_resets().unwrap();
+        assert!(driver.toggle_reset_pending[usize::from(input)]);
+        assert_eq!(driver.nak_reset_events, u32::from(input));
+        set_toggle(&driver, 0);
+        driver.poll_toggle_resets().unwrap();
+        assert!(!driver.toggle_reset_pending[usize::from(input)]);
+        assert_eq!(
+            driver
+                .driver
+                .read_word(driver.descriptor_index(input))
+                .unwrap()
+                & (INTERRUPT_TYPE | TOGGLE_RESET),
+            INTERRUPT_TYPE
+        );
+    }
+    assert_eq!(driver.nak_reset_events, 2);
+    assert_eq!(driver.driver.nak_interrupts, 0);
 }
 
 #[test]
@@ -209,7 +265,10 @@ fn interrupt_clear_halt_stages_a_fresh_data0_reset_and_session_reset_cancels_it(
             .read_word(driver.descriptor_index(input))
             .unwrap();
         assert_ne!(word & TOGGLE_RESET, 0);
-        assert_eq!(word & (ACTIVE | DISABLED | INTERRUPT_TYPE | STALL), 0);
+        assert_eq!(
+            word & (ACTIVE | DISABLED | INTERRUPT_TYPE | STALL),
+            ENDPOINT_TYPE
+        );
         driver.reset_session();
         assert_eq!(driver.toggle_reset_pending, [false; 2]);
         assert_eq!(driver.driver.nak_interrupts, 0);
@@ -249,7 +308,7 @@ fn halting_in_preserves_an_out_toggle_reset_requested_by_clear_halt() {
     for (descriptor, address) in [(BULK_OUT, 8), (BULK_IN, 16)] {
         assert_eq!(
             driver.driver.read_word(descriptor).unwrap(),
-            TOGGLE_RESET | address
+            ENDPOINT_TYPE | TOGGLE_RESET | address
         );
     }
 }
@@ -271,7 +330,7 @@ fn mixed_runtime_alternate_resets_only_the_interrupt_direction() {
     let incoming = driver.descriptor_index(true);
     assert_eq!(
         driver.driver.read_word(incoming).unwrap() & (ACTIVE | INTERRUPT_TYPE | TOGGLE_RESET),
-        TOGGLE_RESET
+        ENDPOINT_TYPE | TOGGLE_RESET
     );
     let bit = driver.endpoint_bit(true);
     set_toggle(&driver, 0);
@@ -455,7 +514,7 @@ fn interrupt_epconfig_type_survives_idle_halt_and_clear_halt() {
             })
             .unwrap();
         let word = driver.driver.read_word(descriptor).unwrap();
-        assert_eq!(word & (INTERRUPT_TYPE | STALL | ACTIVE), 0);
+        assert_eq!(word & (INTERRUPT_TYPE | STALL | ACTIVE), ENDPOINT_TYPE);
         assert_ne!(word & TOGGLE_RESET, 0);
         assert!(driver.toggle_reset_pending[usize::from(input)]);
         set_toggle(&driver, 0);
