@@ -13,8 +13,8 @@
 #![no_main]
 #![no_std]
 
-use caliptra_mcu_rom_common::RomEnv;
 use caliptra_mcu_romtime::{LifecycleControllerState, LifecycleToken, McuBootMilestones};
+use caliptra_mcu_test_harness::RomEnv;
 use tock_registers::interfaces::Readable;
 
 const GO_BIT: u32 = 1 << 0;

@@ -123,8 +123,7 @@ fn write_eat_claims_template() {
         private_claims: &claim_values.private_claims,
     };
 
-    let mut evidence_scratch = [0u8; 512];
-    let template = encode_claims_to_vec(&claims, &mut evidence_scratch);
+    let template = encode_claims_to_vec(&claims);
     let nonce_pos = find_subslice(&template, &nonce_marker).expect("nonce marker not found");
     let debug_status_key_pos =
         find_subslice_from(&template, &debug_status_key, nonce_pos + nonce_marker.len())
@@ -234,22 +233,7 @@ fn generate_cose_template(algorithm: CoseAlgorithm) -> CoseTemplate {
         .protected_header(&protected)
         .unprotected_headers(&unprotected);
 
-    #[cfg(hw_rev = "2.1")]
-    let cose = cose.payload(&payload_marker).signature(&sig_marker);
-
-    #[cfg(hw_rev = "2.1")]
-    let sig_ctx_len = cose
-        .get_signature_context(&mut ctx_buf)
-        .expect("encode signature context");
-
-    #[cfg(hw_rev = "2.1")]
-    let cose_len = cose
-        .encode(Some(&[cbor_tags::SELF_DESCRIBED_CBOR, cbor_tags::CWT]))
-        .expect("encode COSE_Sign1");
-
-    #[cfg(hw_rev = "latest")]
     let mut sig_ctx_len = 0;
-    #[cfg(hw_rev = "latest")]
     let cose_len = cose
         .encode(
             Some(&[cbor_tags::SELF_DESCRIBED_CBOR, cbor_tags::CWT]),
@@ -632,21 +616,13 @@ fn marker<const N: usize>(start: u8) -> [u8; N] {
     out
 }
 
-fn encode_claims_to_vec(claims: &OcpEatClaims<'_>, scratch: &mut [u8]) -> Vec<u8> {
+fn encode_claims_to_vec(claims: &OcpEatClaims<'_>) -> Vec<u8> {
     let mut out = [0u8; 1024];
     let len = {
         let mut encoder = CborEncoder::new(&mut out);
-        #[cfg(hw_rev = "2.1")]
         claims
-            .encode(&mut encoder, scratch)
+            .encode(&mut encoder)
             .expect("encode EAT claims template");
-        #[cfg(hw_rev = "latest")]
-        {
-            let _ = scratch;
-            claims
-                .encode(&mut encoder)
-                .expect("encode EAT claims template");
-        }
         encoder.len()
     };
     out[..len].to_vec()
@@ -923,8 +899,7 @@ class_id_hex = "00112233445566778899aabbccddeeff"
             rim_locators: None,
             private_claims: &[],
         };
-        let mut scratch = [0u8; 512];
-        let encoded = encode_claims_to_vec(&claims, &mut scratch);
+        let encoded = encode_claims_to_vec(&claims);
         let oid_bytes = OcpEatProfile::EccMldsaX5ChainOrKid.oid().as_bytes();
         assert!(find_subslice(&encoded, oid_bytes).is_some());
     }

@@ -10,6 +10,7 @@
 #[cfg(any(feature = "fw-manifest-dot", feature = "svn-manifest"))]
 use crate::{fatal_error, MCU_MEMORY_MAP};
 use crate::{RomEnv, RomParameters};
+use caliptra_api::SocManager;
 #[cfg(feature = "svn-manifest")]
 use caliptra_mcu_error::McuError;
 #[cfg(any(feature = "fw-manifest-dot", feature = "svn-manifest"))]
@@ -22,9 +23,9 @@ use caliptra_mcu_romtime::{HexWord, McuRomBootStatus};
 /// own magic, and either advances the offset past its header or leaves
 /// it unchanged. A processor that finds its magic but fails validation
 /// is a fatal boot error.
-pub(crate) fn process_firmware_headers(
-    env: &mut RomEnv,
-    params: &RomParameters,
+pub(crate) fn process_firmware_headers<S: SocManager>(
+    env: &mut RomEnv<S>,
+    params: &RomParameters<'_, S>,
     base_offset: u32,
 ) -> u32 {
     #[cfg_attr(
@@ -49,7 +50,11 @@ pub(crate) fn process_firmware_headers(
 }
 
 #[cfg(feature = "fw-manifest-dot")]
-fn process_fw_manifest_dot(env: &mut RomEnv, params: &RomParameters, offset: u32) -> u32 {
+fn process_fw_manifest_dot<S: SocManager>(
+    env: &mut RomEnv<S>,
+    params: &RomParameters<'_, S>,
+    offset: u32,
+) -> u32 {
     use crate::device_ownership_transfer;
     use zerocopy::FromBytes;
 
@@ -104,7 +109,11 @@ fn process_fw_manifest_dot(env: &mut RomEnv, params: &RomParameters, offset: u32
 /// floor. All fuse interaction is gated by
 /// `CPTRA_CORE_ANTI_ROLLBACK_DISABLE`.
 #[cfg(feature = "svn-manifest")]
-fn process_svn_manifest(env: &mut RomEnv, params: &RomParameters, offset: u32) -> u32 {
+fn process_svn_manifest<S: SocManager>(
+    env: &mut RomEnv<S>,
+    params: &RomParameters<'_, S>,
+    offset: u32,
+) -> u32 {
     use caliptra_mcu_registers_generated::fuses::MCU_COMPONENT_SVN_MANIFEST_MIN_SVN;
     use caliptra_mcu_romtime::{
         McuComponentSvnManifest, SvnLimits, MCU_COMPONENT_SVN_MANIFEST_SIZE,
@@ -176,8 +185,8 @@ fn process_svn_manifest(env: &mut RomEnv, params: &RomParameters, offset: u32) -
 /// Reject the boot if the manifest is rolled back relative to
 /// `MCU_COMPONENT_SVN_MANIFEST_MIN_SVN`. No OTP writes.
 #[cfg(feature = "svn-manifest")]
-fn check_manifest_min_svn(
-    env: &mut RomEnv,
+fn check_manifest_min_svn<S: SocManager>(
+    env: &mut RomEnv<S>,
     manifest: &caliptra_mcu_romtime::McuComponentSvnManifest,
 ) {
     use caliptra_mcu_registers_generated::fuses::MCU_COMPONENT_SVN_MANIFEST_MIN_SVN;
@@ -195,8 +204,8 @@ fn check_manifest_min_svn(
 /// Burn `MCU_COMPONENT_SVN_MANIFEST_MIN_SVN` up to `manifest.min_svn`.
 /// Caller must have run [`check_manifest_min_svn`] first.
 #[cfg(feature = "svn-manifest")]
-fn burn_manifest_min_svn(
-    env: &mut RomEnv,
+fn burn_manifest_min_svn<S: SocManager>(
+    env: &mut RomEnv<S>,
     manifest: &caliptra_mcu_romtime::McuComponentSvnManifest,
 ) {
     use caliptra_mcu_registers_generated::fuses::MCU_COMPONENT_SVN_MANIFEST_MIN_SVN;
@@ -214,8 +223,8 @@ fn burn_manifest_min_svn(
 /// with an unmapped `component_id` are skipped with a logged warning
 /// (spec'd behaviour). No OTP writes.
 #[cfg(feature = "svn-manifest")]
-fn check_per_component_min_svn(
-    env: &mut RomEnv,
+fn check_per_component_min_svn<S: SocManager>(
+    env: &mut RomEnv<S>,
     manifest: &caliptra_mcu_romtime::McuComponentSvnManifest,
     svn_fuse_map: &[crate::SvnFuseMapEntry],
 ) {
@@ -246,8 +255,8 @@ fn check_per_component_min_svn(
 /// `entry.min_svn`. Caller must have run [`check_per_component_min_svn`]
 /// first.
 #[cfg(feature = "svn-manifest")]
-fn burn_per_component_min_svn(
-    env: &mut RomEnv,
+fn burn_per_component_min_svn<S: SocManager>(
+    env: &mut RomEnv<S>,
     manifest: &caliptra_mcu_romtime::McuComponentSvnManifest,
     svn_fuse_map: &[crate::SvnFuseMapEntry],
 ) {
@@ -267,8 +276,8 @@ fn burn_per_component_min_svn(
 /// Read a bit-count encoded SVN fuse via the OTP entry's layout. Halts
 /// the boot on any OTP error.
 #[cfg(feature = "svn-manifest")]
-fn read_fuse(
-    env: &mut RomEnv,
+fn read_fuse<S: SocManager>(
+    env: &mut RomEnv<S>,
     entry: &'static caliptra_mcu_registers_generated::fuses::FuseEntryInfo,
 ) -> u32 {
     match env.otp.read_entry(entry) {
@@ -283,8 +292,8 @@ fn read_fuse(
 /// Advance `entry` to `requested` if it exceeds `current` and verify via
 /// readback. No-op when `requested <= current`.
 #[cfg(feature = "svn-manifest")]
-fn burn_min_svn(
-    env: &mut RomEnv,
+fn burn_min_svn<S: SocManager>(
+    env: &mut RomEnv<S>,
     entry: &'static caliptra_mcu_registers_generated::fuses::FuseEntryInfo,
     current: u32,
     requested: u32,

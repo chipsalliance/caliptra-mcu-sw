@@ -12,11 +12,12 @@
 
 use crate::{fatal_error, RomEnv};
 use caliptra_api::mailbox::{CommandId, FwInfoResp, MailboxReqHeader};
+use caliptra_api::SocManager;
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::fuses::{
     FuseEntryInfo, OTP_CPTRA_CORE_RUNTIME_SVN, OTP_CPTRA_CORE_SOC_MANIFEST_SVN,
 };
-use caliptra_mcu_romtime::{CaliptraSoC, McuComponentSvnManifest, Otp};
+use caliptra_mcu_romtime::{McuComponentSvnManifest, Otp, SocManagerMailbox};
 use core::fmt::Write;
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -30,7 +31,10 @@ pub(crate) const CALIPTRA_SVN_BITS: u32 = 128;
 /// boot); the SoC manifest SVN is not exposed by `FW_INFO`. No OTP
 /// writes. Caller must have verified `CPTRA_CORE_ANTI_ROLLBACK_DISABLE`
 /// is not set.
-pub(crate) fn check_caliptra_owned_svns(env: &mut RomEnv, manifest: &McuComponentSvnManifest) {
+pub(crate) fn check_caliptra_owned_svns<S: SocManager>(
+    env: &mut RomEnv<S>,
+    manifest: &McuComponentSvnManifest,
+) {
     if manifest.caliptra_runtime_min_svn == 0 {
         return;
     }
@@ -47,7 +51,10 @@ pub(crate) fn check_caliptra_owned_svns(env: &mut RomEnv, manifest: &McuComponen
 
 /// Apply the header's Caliptra-owned SVN burns. Caller must have run
 /// [`check_caliptra_owned_svns`] first; only OTP HW errors fatal here.
-pub(crate) fn burn_caliptra_owned_svns(env: &mut RomEnv, manifest: &McuComponentSvnManifest) {
+pub(crate) fn burn_caliptra_owned_svns<S: SocManager>(
+    env: &mut RomEnv<S>,
+    manifest: &McuComponentSvnManifest,
+) {
     if manifest.caliptra_runtime_min_svn > 0 {
         burn_svn(
             &env.otp,
@@ -69,7 +76,7 @@ fn burn_fatal() -> ! {
     fatal_error(McuError::ROM_CALIPTRA_RUNTIME_SVN_BURN_ERROR);
 }
 
-fn query_fw_svn(soc_manager: &mut CaliptraSoC) -> u32 {
+fn query_fw_svn(soc_manager: &mut impl SocManager) -> u32 {
     // Safety: `MailboxReqHeader` is `repr(C)` with size 4; transmuting
     // an all-zero header to `[u32; 1]` is sound.
     let mut req_u32: [u32; core::mem::size_of::<MailboxReqHeader>() / 4] =

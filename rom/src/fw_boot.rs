@@ -14,13 +14,14 @@ Abstract:
 
 use crate::firmware_headers::process_firmware_headers;
 use crate::{fatal_error, BootFlow, RomEnv, RomParameters, MCU_MEMORY_MAP};
+use caliptra_api::SocManager;
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_romtime::{McuBootMilestones, McuRomBootStatus};
 
 pub struct FwBoot {}
 
 impl BootFlow for FwBoot {
-    fn run(env: &mut RomEnv, params: RomParameters) -> ! {
+    fn run<S: SocManager>(env: &mut RomEnv<S>, params: RomParameters<'_, S>) -> ! {
         crate::call_hook(params.hooks, |h| h.pre_fw_boot());
         caliptra_mcu_romtime::println!("[mcu-rom] Starting fw boot reset flow");
         env.mci
