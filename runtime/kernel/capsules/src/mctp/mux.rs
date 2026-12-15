@@ -49,6 +49,13 @@ fn parse_packet(packet: &[u8]) -> (MCTPHeader, Option<MessageType>, usize) {
 /// one message is transmitted per driver instance at a time.
 /// Receive is event based. The received packet in the rx buffer is
 /// matched against the pending receive requests.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TxOwner {
+    Idle,
+    Control,
+    Sender,
+}
+
 pub struct MuxMCTPDriver<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> {
     mctp_device: &'a dyn MCTPTransportBinding<'a>,
     next_msg_tag: Cell<u8>, //global msg tag. increment by 1 for next tag upto 7 and wrap around.
@@ -60,6 +67,7 @@ pub struct MuxMCTPDriver<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> {
     receiver_list: List<'a, MCTPRxState<'a>>,
     tx_pkt_buffer: TakeCell<'static, [u8]>, // Static buffer for tx packet.
     rx_pkt_buffer: TakeCell<'static, [u8]>, //Static buffer for rx packet
+    tx_owner: Cell<TxOwner>,
     clock: &'a A,
     deferred_call: DeferredCall,
 }
@@ -84,6 +92,7 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MuxMCTPDriver<'a, A, M> {
             receiver_list: List::new(),
             tx_pkt_buffer: TakeCell::new(tx_pkt_buf),
             rx_pkt_buffer: TakeCell::new(rx_pkt_buf),
+            tx_owner: Cell::new(TxOwner::Idle),
             clock,
             deferred_call: DeferredCall::new(),
         }
@@ -201,10 +210,13 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MuxMCTPDriver<'a, A, M> {
 
                         match res {
                             Ok(_) => {
-                                let resp_len = MCTP_HDR_SIZE + control_resp.resp_len;
+                                let resp_len =
+                                    mctp_hdr_start + MCTP_HDR_SIZE + control_resp.resp_len;
+                                self.tx_owner.set(TxOwner::Control);
                                 match self.mctp_device.transmit(resp_buf, resp_len) {
                                     Ok(_) => Ok(()),
                                     Err((err, tx_buf)) => {
+                                        self.tx_owner.set(TxOwner::Idle);
                                         self.tx_pkt_buffer.replace(tx_buf);
                                         Err(err)
                                     }
@@ -225,7 +237,12 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MuxMCTPDriver<'a, A, M> {
     }
 
     fn send_next_packet(&self, cur_sender: &'a MCTPTxState<'a, A, M>) {
-        let mut tx_pkt = SubSliceMut::new(self.tx_pkt_buffer.take().unwrap());
+        // If a control reply (or previous packet) currently owns `tx_pkt_buffer`,
+        // `send_done` will re-drive the sender queue once the buffer returns.
+        let Some(buf) = self.tx_pkt_buffer.take() else {
+            return;
+        };
+        let mut tx_pkt = SubSliceMut::new(buf);
         let mctp_hdr_offset = self.mctp_hdr_offset();
         let pkt_end_offset = self.get_mtu();
 
@@ -235,12 +252,14 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MuxMCTPDriver<'a, A, M> {
         match cur_sender.fill_next_packet(&mut tx_pkt, self.local_eid.get()) {
             Ok(len) => {
                 tx_pkt.reset();
+                self.tx_owner.set(TxOwner::Sender);
                 match self
                     .mctp_device
                     .transmit(tx_pkt.take(), len + mctp_hdr_offset)
                 {
                     Ok(_) => (),
                     Err((err, buf)) => {
+                        self.tx_owner.set(TxOwner::Idle);
                         capsule_error!("MCTP-MUX", "Failed to transmit: 0x{:x}", err as u32);
                         self.tx_pkt_buffer.replace(buf);
                         cur_sender.send_done(Err(err));
@@ -336,19 +355,28 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MuxMCTPDriver<'a, A, M> {
 impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> TransportTxClient for MuxMCTPDriver<'a, A, M> {
     fn send_done(&self, tx_buffer: &'static mut [u8], result: Result<(), ErrorCode>) {
         self.tx_pkt_buffer.replace(tx_buffer);
+        let owner = self.tx_owner.replace(TxOwner::Idle);
 
-        let mut cur_sender = self.sender_list.head();
-        if let Some(sender) = cur_sender {
-            if sender.is_eom() || result.is_err() {
-                sender.send_done(result);
-                self.sender_list.pop_head();
-                cur_sender = self.sender_list.head();
+        match owner {
+            TxOwner::Control | TxOwner::Idle => {
+                if let Some(cur_sender) = self.sender_list.head() {
+                    self.send_next_packet(cur_sender);
+                }
+            }
+            TxOwner::Sender => {
+                let mut cur_sender = self.sender_list.head();
+                if let Some(sender) = cur_sender {
+                    if sender.is_eom() || result.is_err() {
+                        sender.send_done(result);
+                        self.sender_list.pop_head();
+                        cur_sender = self.sender_list.head();
+                    }
+                }
+                if let Some(cur_sender) = cur_sender {
+                    self.send_next_packet(cur_sender);
+                }
             }
         }
-
-        if let Some(cur_sender) = cur_sender {
-            self.send_next_packet(cur_sender);
-        };
     }
 }
 
