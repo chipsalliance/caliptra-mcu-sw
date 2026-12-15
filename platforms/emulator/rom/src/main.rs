@@ -41,8 +41,8 @@ mod network_mbox_test;
 
 mod mcu_image_verifier;
 
-/// Address of the ROM patch blob, which stands in for the OTP read on silicon: the 4 KiB right
-/// after the staging SRAM window in `EMULATOR_MEMORY_MAP`. The window is configured 4 KiB short of
+/// Address of the ROM patch blob, which stands in for the OTP read on silicon: the 5 KiB right
+/// after the staging SRAM window in `EMULATOR_MEMORY_MAP`. The window is configured 5 KiB short of
 /// the physical staging SRAM so that nothing else uses this area.
 #[cfg(all(target_arch = "riscv32", hw_capability = "rom-patching"))]
 const ROM_PATCH_BLOB_ADDR: usize = caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP
@@ -50,7 +50,7 @@ const ROM_PATCH_BLOB_ADDR: usize = caliptra_mcu_config_emulator::EMULATOR_MEMORY
     + caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP.staging_sram_size as usize;
 /// Size of the ROM patch blob area. The ROM reads only the size the blob's Start Header declares.
 #[cfg(all(target_arch = "riscv32", hw_capability = "rom-patching"))]
-const ROM_PATCH_BLOB_SIZE: usize = 4096;
+const ROM_PATCH_BLOB_SIZE: usize = 5 * 1024;
 
 #[cfg(target_arch = "riscv32")]
 #[no_mangle]

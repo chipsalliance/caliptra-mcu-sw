@@ -33,7 +33,7 @@ size = 1024
 # patch SRAM offset 0x20_0000 + 0x48) used for ROM replacement functions.
 [platform.rom_patch_funcs]
 offset = 0x2120_0048
-size = 0x400
+size = 0xFB8 # 4 KiB patch SRAM minus 72 bytes of metadata.
 
 # This section is optional.
 [rom]

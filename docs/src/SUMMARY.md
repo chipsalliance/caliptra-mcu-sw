@@ -2,6 +2,8 @@
 
 - [MCU Specification](./mcu.md)
 - [Reference ROM Specification](./rom.md)
+    - [MCU ROM Patching](./rom-patching.md)
+        - [VCK190 Test Results](./rom-patching-test-results.md)
     - [ROM I3C Services](./rom_i3c_services.md)
     - [Device Ownership Transfer](./dot.md)
         - [DOT I3C Recovery Protocol](./dot_i3c.md)

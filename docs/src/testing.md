@@ -35,6 +35,59 @@ The `xtask test` command supports several advanced options to aid CI flows:
 *   `--shard <SHARD>`: Runs a specific shard of tests (e.g., `hash:1/4`) to enable splitting tests across CI machines.
 *   `--workspace-remap <PATH>`: Remaps the workspace path when running archived tests.
 
+### FPGA ROM patching
+
+On a 2.2 FPGA host, run the ROM-patching tests with:
+
+```shell
+CALIPTRA_HW_REV=latest cargo test -p caliptra-mcu-tests-integration \
+  --features fpga_realtime rom_patch_fpga -- --test-threads=1 --nocapture
+```
+
+Use the FPGA test environment and Core revision selected by
+`cargo xtask switch-version latest`. These tests build feature-specific FPGA
+ROMs from source unless `CPTRA_ROM_PATCH_TEST_DIR` points to prebuilt ROM/ELF
+pairs. That directory must contain `default`, `test-rom-patch-demo`,
+`test-rom-exception`, `test-rom-patch-demo+test-rom-exception`, and
+`test-rom-patch-hw`, each with
+`.bin` and `.elf` extensions from the same build. The tests require read/write
+access to `/dev/mem` as well as the
+usual FPGA devices. Do not run them concurrently with other board users.
+The host writes only the reserved 5 KiB staging-SRAM blob region at `0xB00FEC00`;
+the MCU ROM alone writes the hardware-protected patch SRAM.
+
+The FPGA tests use staging SRAM as the patch source, not OTP. The hardware probe
+ROM bypasses the parser to exercise actual MCU bus transactions and reports
+results through MCI error/info registers. Run only these probes by filtering
+on `rom_patch_fpga_hw`.
+
+| Group | Hardware checks |
+|---|---|
+| Demo and exceptions | Redirection on cold/firmware boot, malformed-blob rejection before SRAM writes, normal exception forwarding with and without patching |
+| Full SRAM | First-write activation, sequential writes and patterned readback of all 1,024 words in the physical 4 KiB SRAM |
+| Restricted writes | Nonzero first offset, byte/halfword stores, overwrite, skipped word, and write after Core release are rejected |
+| Read/fetch boundaries | Unwritten reads/fetches fault, written code executes, byte/halfword reads work, and written data stays readable after Core release |
+| Decode boundary | Access immediately above SRAM does not alias valid words. This MCI decode hole returns zero/ignores writes without an AXI error |
+| Lifecycle | TEST_UNLOCKED0 through TEST_UNLOCKED7 and DEV accept writes. PROD and PROD_END reject writes without activating patch mode |
+| Reset retention | Warm reset preserves activation, code, and write pointer. Cold reset clears activation and restarts the write pointer |
+| Eight redirects | All eight independent function replacements execute, filling all 4 KiB of patch SRAM including metadata |
+
+The reference manifests reserve 4,024 bytes for patch functions plus 72 bytes
+of metadata, filling the physical 4 KiB SRAM. The eight-redirect test checks
+this exact size and the resulting 4,112-byte blob, which fits the 5 KiB staging
+reservation. The fetch probe initializes 64 bytes of return
+instructions so instruction fetch-ahead stays within written SRAM.
+
+Not validated by this suite: synthesis sizes of zero/invalid/alternative values,
+ECC injection, invalid lifecycle encodings or forced lifecycle-fatal conditions,
+TEST_LOCKED/RAW/RMA/SCRAP lifecycle cases, live lifecycle transitions,
+non-MCU AXI requester rejection, UDS/FE delivery zeroization, and provisioning
+write/digest blocking. Size and ECC-injection cases require other hardware
+configurations or RTL facilities and are intentionally excluded here.
+Identity/provisioning checks need dedicated observable fixtures and positive
+controls, not reads of write-only secret registers. None of these omissions is
+reported as a passing hardware test.
+
 ## Adding a New Integration Test
 
 Integration tests usually involve a specific feature in the MCU runtime and potentially matching behavior in the emulator. Follow these steps to add a new test:

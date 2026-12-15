@@ -56,10 +56,10 @@ pub const FPGA_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     handoff_size: 1024,
 
     staging_sram_offset: 0xb00c_0000,
-    // The FPGA's staging SRAM is 256 KiB. The window stops 4 KiB short: the last 4 KiB
+    // The FPGA's staging SRAM is 256 KiB. The window stops 5 KiB short: the last 5 KiB
     // (`staging_sram_offset + staging_sram_size`..) hold the ROM patch blob, which the ROM reads
     // on every pass, so nothing else may use them.
-    staging_sram_size: 256 * 1024 - 4 * 1024,
+    staging_sram_size: 256 * 1024 - 5 * 1024,
 };
 
 pub const FPGA_MCU_STRAPS: McuStraps = McuStraps {
