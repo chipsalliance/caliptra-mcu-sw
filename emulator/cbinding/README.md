@@ -193,7 +193,7 @@ char uart_buffer[1024];
 while (1) {
     emulator_step(emulator);
 
-    // Get streaming UART output (clears buffer after reading)
+    // Get streaming UART output (consumes returned bytes, preserving unread output)
     int len = emulator_get_uart_output_streaming(emulator, uart_buffer, sizeof(uart_buffer));
     if (len > 0) {
         printf("%.*s", len, uart_buffer);  // Display UART output
@@ -213,7 +213,7 @@ int emulator_uart_rx_ready(struct CEmulator* emulator);
 // Get UART output (keeps data in buffer)
 int emulator_get_uart_output(struct CEmulator* emulator, char* buffer, size_t size);
 
-// Get UART output (clears buffer after reading - for streaming)
+// Get UART output (consumes returned bytes, preserving unread output)
 int emulator_get_uart_output_streaming(struct CEmulator* emulator, char* buffer, size_t size);
 ```
 

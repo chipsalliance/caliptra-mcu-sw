@@ -90,9 +90,13 @@ mod test {
         // Wait for the Caliptra mailbox to become available.
         let mut mb_available = false;
         println!("Waiting for Caliptra mailbox TAP to become available ...");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while let Ok(rsp) = core_tap.read_reg(&CaliptraCoreReg::SsDbgManufServiceRegRsp) {
             if rsp & 0x200 != 0 {
                 mb_available = true;
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
                 break;
             }
             println!("waiting {:x?} ...", rsp);

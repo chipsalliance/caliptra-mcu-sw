@@ -6,7 +6,14 @@ use caliptra_mcu_tock_veer::timers::InternalTimers;
 use capsules_core::virtualizers::virtual_alarm::MuxAlarm;
 use kernel::platform::chip::InterruptService;
 
+#[cfg(feature = "test-usb-stress-dev0")]
+const USB_DEVICE0_IRQ: u32 = 3;
+
 pub struct FpgaPeripherals<'a> {
+    #[cfg(feature = "test-usb-stress-dev0")]
+    pub usb_stress: kernel::utilities::cells::OptionalCell<
+        &'static crate::tests::usb_stress_test::StressService,
+    >,
     pub uart: SemihostUart<'a>,
     //    pub dma: caliptra_mcu_dma_driver::axicdma::AxiCDMA<'a, InternalTimers<'a>>,
     pub dma: caliptra_mcu_dma_driver::nodma::NoDMA<'a, InternalTimers<'a>>,
@@ -19,6 +26,8 @@ impl<'a> FpgaPeripherals<'a> {
         mci_regs: caliptra_mcu_romtime::StaticRef<mci::regs::Mci>,
     ) -> Self {
         Self {
+            #[cfg(feature = "test-usb-stress-dev0")]
+            usb_stress: kernel::utilities::cells::OptionalCell::empty(),
             uart: SemihostUart::new(alarm),
             //            dma: caliptra_mcu_dma_driver::axicdma::AxiCDMA::new(caliptra_mcu_dma_driver::axicdma::DMA_CTRL_BASE, false, alarm),
             dma: caliptra_mcu_dma_driver::nodma::NoDMA::new(alarm),
@@ -37,6 +46,13 @@ impl<'a> FpgaPeripherals<'a> {
 
 impl<'a> InterruptService for FpgaPeripherals<'a> {
     unsafe fn service_interrupt(&self, _interrupt: u32) -> bool {
+        #[cfg(feature = "test-usb-stress-dev0")]
+        if _interrupt == USB_DEVICE0_IRQ {
+            return self.usb_stress.map_or(false, |service| {
+                service.handle_interrupt();
+                true
+            });
+        }
         false
     }
 }

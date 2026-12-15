@@ -16,6 +16,10 @@ pub enum Capability {
     MboxStatusCompletion,
     NumericSvnFloors,
     NamedSocIfcConfig,
+    DedicatedItrngConfig,
+    VendorPkHashLockMasks,
+    RomPatching,
+    RomI3cDotRecovery,
 }
 
 impl Capability {
@@ -28,6 +32,10 @@ impl Capability {
         Self::MboxStatusCompletion,
         Self::NumericSvnFloors,
         Self::NamedSocIfcConfig,
+        Self::DedicatedItrngConfig,
+        Self::VendorPkHashLockMasks,
+        Self::RomPatching,
+        Self::RomI3cDotRecovery,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -40,6 +48,10 @@ impl Capability {
             Self::MboxStatusCompletion => "mbox-status-completion",
             Self::NumericSvnFloors => "numeric-svn-floors",
             Self::NamedSocIfcConfig => "named-soc-ifc-config",
+            Self::DedicatedItrngConfig => "dedicated-itrng-config",
+            Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
+            Self::RomPatching => "rom-patching",
+            Self::RomI3cDotRecovery => "rom-i3c-dot-recovery",
         }
     }
 }
@@ -53,7 +65,11 @@ pub enum HardwareRevision {
 impl HardwareRevision {
     pub const fn capabilities(self) -> &'static [Capability] {
         match self {
-            Self::V2_1 => &[Capability::OwnerPkHashMailbox, Capability::MboxTargetDone],
+            Self::V2_1 => &[
+                Capability::OwnerPkHashMailbox,
+                Capability::MboxTargetDone,
+                Capability::RomI3cDotRecovery,
+            ],
             Self::Latest => &[
                 Capability::UsbSupport,
                 Capability::RecoveryInterfaceSelect,
@@ -61,6 +77,9 @@ impl HardwareRevision {
                 Capability::MboxStatusCompletion,
                 Capability::NumericSvnFloors,
                 Capability::NamedSocIfcConfig,
+                Capability::DedicatedItrngConfig,
+                Capability::VendorPkHashLockMasks,
+                Capability::RomPatching,
             ],
         }
     }
@@ -195,7 +214,7 @@ mod tests {
 
         assert_eq!(
             HardwareRevision::V2_1.capabilities(),
-            &[OwnerPkHashMailbox, MboxTargetDone]
+            &[OwnerPkHashMailbox, MboxTargetDone, RomI3cDotRecovery]
         );
         assert_eq!(
             HardwareRevision::Latest.capabilities(),
@@ -206,6 +225,9 @@ mod tests {
                 MboxStatusCompletion,
                 NumericSvnFloors,
                 NamedSocIfcConfig,
+                DedicatedItrngConfig,
+                VendorPkHashLockMasks,
+                RomPatching,
             ]
         );
         for revision in [HardwareRevision::V2_1, HardwareRevision::Latest] {
@@ -223,6 +245,14 @@ mod tests {
             );
             assert_eq!(
                 revision.supports(NamedSocIfcConfig),
+                revision == HardwareRevision::Latest
+            );
+            assert_eq!(
+                revision.supports(VendorPkHashLockMasks),
+                revision == HardwareRevision::Latest
+            );
+            assert_eq!(
+                revision.supports(RomPatching),
                 revision == HardwareRevision::Latest
             );
         }
@@ -318,17 +348,13 @@ mod tests {
             let fpga = root.join(revision.fpga_path());
             assert_eq!(fpga, root.join("hw").join(directory).join("fpga"));
             for input in [
-                "fpga_configuration.tcl",
                 "bitstream_manifests/subsystem.toml",
                 "kernel-modules/Makefile",
                 "launch_openocd.sh",
-                "src/caliptra_fpga_realtime_regs.rdl",
+                "openocd_ss.txt",
             ] {
                 assert!(fpga.join(input).is_file(), "{revision}: {input}");
             }
-            let configuration =
-                std::fs::read_to_string(fpga.join("fpga_configuration.tcl")).unwrap();
-            assert!(configuration.contains("set ssrtlDir $fpgaDir/../caliptra-ss"));
         }
     }
 }

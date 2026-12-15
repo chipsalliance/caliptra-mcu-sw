@@ -109,9 +109,9 @@ flowchart TB
   uses the `SpdmPal` trait.
 - **Platform abstraction layer**: `SpdmPal` combines the traits `SpdmPalAlloc`,
   `SpdmPalIoTransport`, `SpdmPalHash`, `SpdmPalCertStore`,
-  `SpdmPalMeasurements` and `SpdmPalSessionCrypto`. `McuSpdmPal` implements
-  them using the Caliptra mailbox, the certificate store and a measurement
-  provider.
+  `SpdmPalMeasurements`, `SpdmPalSessionCrypto` and `SpdmPalSessionStore`.
+  `McuSpdmPal` implements them using the Caliptra mailbox, the certificate
+  store, a measurement provider and (on DOE) the persistent session store.
 - **Transports**: move SPDM messages over the wire. `McuSpdmPal` uses one
   `SpdmPalTransport`, either MCTP (message type 0x05 for SPDM, 0x06 for
   secured SPDM) or DOE (data object type 1 for SPDM, 2 for secured SPDM).
@@ -149,6 +149,7 @@ pub struct SpdmStack<Pal: SpdmPal, const MAX_SESSIONS: usize = 1, Vdm: SpdmVdmBa
 impl<Pal: SpdmPal, const MAX_SESSIONS: usize, Vdm: SpdmVdmBackend> SpdmStack<Pal, MAX_SESSIONS, Vdm> {
     pub fn new(pal: Pal) -> Self;                                // no VDM backend
     pub fn with_vdm_backend(pal: Pal, vdm_backend: Vdm) -> Self;
+    pub fn restore_retained_sessions(&mut self) -> McuResult<usize>;
     pub async fn run(&mut self) -> McuResult<()>;
 }
 ```
@@ -357,6 +358,10 @@ stateDiagram-v2
 - `END_SESSION` removes that session. `GET_VERSION` removes all sessions.
 - Any `DecryptError`, including a failed `FINISH` HMAC check, removes the
   session.
+- Sessions established with `TerminationPolicy == 1` when the Responder's
+  `retain_session` policy is enabled can be retained across hitless firmware
+  updates (`FW_HITLESS_UPD_RESET`). See
+  [SPDM Secure Session Retention](./spdm_session_retention.md).
 
 ### Session Manager
 `SessionManager` in

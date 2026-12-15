@@ -4,18 +4,19 @@
 
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
-use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder};
+use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder, TdispSlot};
 use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     tdisp_error_code, TdiStatus, TdispMessageHeader, TDISP_ERROR_UNSPECIFIED,
 };
 
-pub(crate) async fn handle<D, Alloc>(
-    tdisp: &TdispResponder<D>,
+pub(crate) async fn handle<D, S, Alloc>(
+    tdisp: &TdispResponder<D, S>,
     req_hdr: TdispMessageHeader,
     scratch: &Alloc,
 ) -> McuResult<TdispHandlerResult>
 where
     D: TdispDriver,
+    S: AsRef<[TdispSlot]>,
     Alloc: SpdmPalAlloc,
 {
     let result = tdisp

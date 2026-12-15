@@ -214,6 +214,7 @@ fn test_rotate_vendor_pk_hash() -> Result<()> {
     // Boot with default caliptra_fw
     let mut hw = start_command_authorized_runtime(TestParams {
         feature: Some("test-mcu-mbox-cmds"),
+        initial_mcu_generic_input_wires: [0, 1],
         custom_caliptra_fw: Some(CustomCaliptraFw {
             fw_bytes: caliptra_fw.clone(),
             vendor_pk_hash: vendor_pk_hash_arr,

@@ -118,6 +118,11 @@ HEK seed states are defined in accordance with the TCG EKP specification (`calip
 
 During cold boot, MCU ROM evaluates the available HEK slots, configures the hardware encryption engine, notifies Caliptra Core, and passes the discovered state to the runtime kernel.
 
+ROM zeroizes its temporary HEK seed buffers on return, including error returns,
+and explicitly wipes them before its fatal exits. Platform callbacks receiving
+seed references must return errors rather than halt execution so ROM can perform
+this cleanup; callbacks must also wipe any seed copies they create.
+
 ### The `Platform` Trait
 
 Integrators implement the `Platform` trait in `caliptra_mcu_romtime::ocp_lock::Platform`:

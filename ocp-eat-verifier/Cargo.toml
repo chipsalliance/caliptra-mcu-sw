@@ -17,7 +17,7 @@ ocptoken = { path = "ocptoken-lib", package = "ocptoken-lib" }
 coset = '0.4.1'
 hex = "0.4"
 thiserror = "2.0"
-openssl = { version = "0.10", features = ["vendored"] }
+openssl = { version = "0.10.79", features = ["vendored"] }
 clap = { version = "4", features = ["derive"] }
 corim-rs = { git = "https://github.com/chipsalliance/caliptra-corim-rs.git", branch = "caliptra-main" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

@@ -1,21 +1,30 @@
 # Licensed under the Apache-2.0 license
 
 name: Nightly Workflows
+run-name: Nightly Workflows (${{ inputs.hw-revision || 'all' }})
 
 on:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
+    inputs:
+      hw-revision:
+        description: Hardware revision to test
+        type: choice
+        options: [all, "2.1", latest]
+        default: all
 
 jobs:
-  attestation_e2e:
-    uses: ./.github/workflows/attestation.yml
+  revision_2_1:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.hw-revision == '' || inputs.hw-revision == 'all' || inputs.hw-revision == '2.1' }}
+    uses: ./.github/workflows/nightly-revision.yml
+    with:
+      hw-revision: "2.1"
+    secrets: inherit
 
-  caliptra_util_host_validator_tests:
-    uses: ./.github/workflows/caliptra-util-host-validator.yml
-
-  rom_runtime_compatibility:
-    uses: ./.github/workflows/rom-runtime-compatibility.yml
-
-  spdm_validator_tests:
-    uses: ./.github/workflows/spdm-validator.yml
+  revision_latest:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.hw-revision == '' || inputs.hw-revision == 'all' || inputs.hw-revision == 'latest' }}
+    uses: ./.github/workflows/nightly-revision.yml
+    with:
+      hw-revision: "latest"
+    secrets: inherit

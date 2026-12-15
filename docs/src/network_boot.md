@@ -267,6 +267,26 @@ Initiates the boot source discovery process.
 | 0 | 1 | Message Type | 0x01 - InitiateBoot |
 | 1 | 3 | Reserved | Must be 0 |
 | 4 | 4 | Protocol Version | Version of the messaging protocol |
+| 8 | N | Source Specific | Optional source-specific initialization parameters (N = 0 if unused) |
+
+The fixed request header is 8 bytes. `N` is the mailbox message length in bytes
+minus 8; there is no separate payload-length field. Any padding used to transfer
+the final mailbox word is not part of the message length or payload.
+
+The Source Specific payload is opaque to this protocol. Its format and
+interpretation are platform-defined, for example MAC/PHY settings, RGMII delays,
+a MAC address, or timeouts. A provider uses these parameters before starting
+network discovery. Platforms that do not need source-specific initialization
+send only the 8-byte header (`N = 0`).
+
+`InitiateBootRequest` represents the fixed header. Its `write_to_buf` helper
+appends the optional payload and returns the message length; `parse_from` returns
+the header and payload separately. The MCU ROM's
+`NetworkImageProvider::new(mbox, source_specific)` accepts a borrowed byte slice
+and sends it after the header during InitiateBoot. An empty slice sends `N = 0`.
+Requests exceeding the mailbox capacity fail with `DataTooLarge`. Current
+platform callers pass an empty slice, and the reference network boot provider
+does not interpret source-specific parameters.
 
 **Response Packet:**
 

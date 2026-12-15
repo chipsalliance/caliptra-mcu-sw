@@ -115,29 +115,33 @@ impl SyscallDriver for FakeDMADriver {
                 }
 
                 const SRAM_LOCAL_BASE: u32 = 0x4000_0000;
-                const SRAM_SIZE: u32 = 1024 * 1024;
+                const SRAM_TOTAL_SIZE: u32 = 1024 * 1024;
+                const STORAGE_SIZE: u32 = 0x1000;
+                const DMA_SRAM_SIZE: u32 = SRAM_TOTAL_SIZE - STORAGE_SIZE;
+                const FPGA_SRAM_TOTAL_SIZE: u32 = 512 * 1024;
+                const FPGA_DMA_SRAM_SIZE: u32 = FPGA_SRAM_TOTAL_SIZE - STORAGE_SIZE;
                 const CPTRA_SRAM_AXI_BASE: u32 = 0xA8C0_0000;
 
                 let axi_addr = if local_addr >= SRAM_LOCAL_BASE
-                    && local_addr < SRAM_LOCAL_BASE.wrapping_add(SRAM_SIZE)
+                    && local_addr < SRAM_LOCAL_BASE.wrapping_add(SRAM_TOTAL_SIZE)
                 {
                     let offset = local_addr - SRAM_LOCAL_BASE;
                     let Some(end) = offset.checked_add(len) else {
                         return crate::command_return::failure(ErrorCode::Size);
                     };
-                    if end > SRAM_SIZE {
+                    if end > DMA_SRAM_SIZE {
                         return crate::command_return::failure(ErrorCode::Size);
                     }
                     CPTRA_SRAM_AXI_BASE.wrapping_add(offset)
                 } else if local_addr >= CPTRA_SRAM_AXI_BASE
-                    && local_addr < CPTRA_SRAM_AXI_BASE.wrapping_add(512 * 1024)
+                    && local_addr < CPTRA_SRAM_AXI_BASE.wrapping_add(FPGA_SRAM_TOTAL_SIZE)
                 {
                     // FPGA layout simulation:
                     let offset = local_addr - CPTRA_SRAM_AXI_BASE;
                     let Some(end) = offset.checked_add(len) else {
                         return crate::command_return::failure(ErrorCode::Size);
                     };
-                    if end > 512 * 1024 {
+                    if end > FPGA_DMA_SRAM_SIZE {
                         return crate::command_return::failure(ErrorCode::Size);
                     }
                     local_addr

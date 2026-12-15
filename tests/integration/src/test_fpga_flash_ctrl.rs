@@ -47,6 +47,20 @@ pub mod test {
         run_imaginary_flash_controller_service_with_init(mci_base, None)
     }
 
+    /// Variant that starts from an erased flash whose logging partition holds `entries`.
+    pub fn run_imaginary_flash_controller_service_with_log(mci_base: u64, entries: &[&[u8]]) {
+        use caliptra_mcu_config_fpga::flash::LOGGING_PARTITION;
+        let seeded =
+            caliptra_mcu_testing_common::logging_seed::splice_logging_partition_into_flash_image(
+                None,
+                entries,
+                LOGGING_PARTITION.offset,
+                LOGGING_PARTITION.size,
+                256,
+            );
+        run_imaginary_flash_controller_service_with_init(mci_base, Some(seeded))
+    }
+
     /// Variant that accepts initial flash content.
     pub fn run_imaginary_flash_controller_service_with_init(
         mci_base: u64,

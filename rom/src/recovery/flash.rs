@@ -106,15 +106,15 @@ impl ImageProvider for FlashImageProvider<'_> {
     }
 
     fn next_bytes(&mut self, data: &mut [u8]) -> Result<(), ()> {
-        let data_to_retrieve = data.len().min(self.image_size - self.current_offset);
+        if data.len() > self.image_size - self.current_offset {
+            caliptra_mcu_romtime::println!("[mcu-rom] Flash recovery read exceeds remaining image");
+            return Err(());
+        }
         self.flash_driver
-            .read(
-                self.flash_offset + self.current_offset,
-                data.get_mut(..data_to_retrieve).ok_or(())?,
-            )
+            .read(self.flash_offset + self.current_offset, data)
             .map_err(|_| ())?;
 
-        self.current_offset += data_to_retrieve;
+        self.current_offset += data.len();
         Ok(())
     }
 
@@ -235,9 +235,13 @@ mod tests {
             let mut provider = FlashImageProvider::new(&mut partition);
             assert_eq!(provider.image_ready(2), Ok(4));
             let mut bytes = [0xff; 8];
-            provider.next_bytes(&mut bytes).unwrap();
+            assert_eq!(provider.next_bytes(&mut bytes), Err(()));
+            assert_eq!(provider.bytes_loaded(), 0);
+            assert_eq!(bytes, [0xff; 8]);
+            assert_eq!(provider.next_bytes(&mut bytes[..4]), Ok(()));
             assert_eq!(provider.bytes_loaded(), 4);
             assert_eq!(bytes, [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+            assert_eq!(provider.next_bytes(&mut bytes[4..]), Err(()));
         }
     }
 
@@ -284,7 +288,7 @@ mod tests {
             let mut provider = FlashImageProvider::new(&mut partition);
             assert_eq!(provider.image_ready(2), Ok(4));
             let mut bytes = [0; 4];
-            provider.next_bytes(&mut bytes).unwrap();
+            assert_eq!(provider.next_bytes(&mut bytes), Ok(()));
             assert_eq!(bytes, [1, 2, 3, 4]);
         }
     }

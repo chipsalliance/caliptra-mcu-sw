@@ -7,7 +7,7 @@
 
 Common issues:
 - SCL pad voltage between 0 and 1.5V indicates that the I/O bank is unpowered. The indicated LED below on the side of the board with the power connector will be off.
-  - ![](../images/versal_vadj_indicator.jpg)
+  - ![](https://raw.githubusercontent.com/chipsalliance/caliptra-infra/main/hw/2.2/subsystem/fpga/images/versal_vadj_indicator.jpg)
   - Connect the System Controller Ethernet port (next to HDMI ports) to the network.
   - Connect to the System Controller serial port (third COM port) and capture IP
   - Navigate to BEAM Tool Web Address printed by System Controller. Port 50002

@@ -40,11 +40,15 @@ mod io;
 pub mod measurements;
 mod pal;
 mod session_crypto;
+#[cfg(any(feature = "spdm-session-retention", test))]
+pub mod session_store;
 
 #[cfg(feature = "pcr-quote")]
 pub use measurements::PcrQuoteMeasurementProvider;
 pub use measurements::{MeasurementProvider, OcpEatMeasurementProvider};
 pub use pal::*;
+#[cfg(any(feature = "spdm-session-retention", test))]
+pub use session_store::McuSpdmSessionStore;
 
 pub use caliptra_mcu_spdm_codec as codec;
 

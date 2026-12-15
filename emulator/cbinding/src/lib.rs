@@ -352,6 +352,10 @@ pub unsafe extern "C" fn emulator_init(
             config.hw_revision_patch as u64,
         ),
         flash_based_boot: config.flash_based_boot != 0,
+        #[cfg(hw_rev = "latest")]
+        usb_recovery: false,
+        #[cfg(hw_rev = "latest")]
+        usbip_listen: None,
         allow_sideloaded_rom: config.allow_sideloaded_rom != 0,
         ocp_lock: config.ocp_lock_en != 0,
         // Use provided offset and size override parameters (-1 means use default)
@@ -651,7 +655,8 @@ pub unsafe extern "C" fn emulator_uart_rx_ready(emulator_memory: *mut CEmulator)
 }
 
 /// Get the most recent UART output (streaming mode)
-/// This function returns only the new output since the last call and clears the buffer.
+/// Removes only the bytes returned, preserving unread output for subsequent calls.
+/// Copies at most `buffer_size - 1` bytes and null-terminates the output.
 ///
 /// # Arguments
 /// * `emulator_memory` - Pointer to the initialized emulator
@@ -688,8 +693,7 @@ pub unsafe extern "C" fn emulator_get_uart_output_streaming(
 
         if copy_len > 0 {
             ptr::copy_nonoverlapping(uart_data.as_ptr() as *const c_char, output_buffer, copy_len);
-            // Clear the buffer after reading
-            uart_data.clear();
+            uart_data.drain(..copy_len);
         }
 
         // Null terminate

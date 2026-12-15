@@ -21,11 +21,19 @@ permissions:
   pull-requests: write
 
 jobs:
+  changes:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/check-doc-only.yml
+
   backport:
+    needs: changes
     if: >
-      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.docs-only != 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
       (github.event.pull_request.merged == true &&
-       !contains(github.event.pull_request.labels.*.name, 'no-backport'))
+       !contains(github.event.pull_request.labels.*.name, 'no-backport')))
     runs-on: e2-standard-2-AI
     timeout-minutes: 30
 
