@@ -25,6 +25,7 @@
     - [MCTP](./mctp.md)
     - [SPDM](./spdm.md)
         - [SPDM Responder Support](./spdm_support.md)
+        - [Secure Session Retention](./spdm_session_retention.md)
         - [PCI DOE](./doe.md)
         - [IDE Key Management](./ide_km.md)
         - [TDISP](./tdisp.md)

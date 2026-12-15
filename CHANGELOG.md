@@ -1,3 +1,48 @@
+# rom-sdk-2.2.0rc1
+
+## Caliptra MCU ROM SDK 2.2.0 RC1 Release Notes
+
+Release notes for ROM and `romtime` changes introduced since ROM SDK 2.1.1.
+Hardware-specific 2.2 functionality uses `CALIPTRA_HW_REV=latest`; the 2.1
+hardware and Core selections remain supported.
+
+This prerelease is not a qualified release. The embedded MCU runtime version
+remains 2.2.0; the RC1 suffix identifies the release candidate, not a separate
+numeric firmware version.
+
+### Features
+
+- **Hardware & Build Compatibility**:
+  - Add revision-aware hardware selection, pinned Core source switching, and centralized hardware capabilities (#2291, #2292)
+  - Update latest subsystem registers, fuse layouts, OTP access widths, and Core build compatibility (#2388, #2389, #2439)
+  - Provision 2.2 iTRNG settings through dedicated configuration registers
+- **USB Recovery**:
+  - Add the shared LPCIP Device 0 driver and reference ULPI PHY initialization (#2390)
+  - Integrate hardware-assisted USB OCP recovery into common ROM, retaining Core authentication, image sequencing, and firmware handoff (#2395)
+  - Add the latest-only HTG940 development ROM variant and FPGA USB recovery configuration (#2397)
+  - Enable hub hardware LPM support for USB CV suspend/resume preparation; L1 entry/exit qualification remains separate (#2440)
+- **Boot & Fuse Policy**:
+  - Lock the selected vendor public-key hash on Caliptra 2.2 (#2350)
+  - Synchronize FPGA/emulator END_STASH handoff with the updated Core boot contract (#2425)
+  - Finalize an empty boot-time stash in the opt-in HTG940 development ROM; this is not a general production measurement policy (#2440)
+  - Report MCU runtime version 2.2.0 on latest builds while preserving 2.1.2 on 2.1 builds
+
+### Fixes
+
+- Fail explicitly when I3C services cannot acquire mailbox ownership, harden warm-boot CFI, and validate recovery chunk accounting and image-header sizes (#2429)
+- Clear MCI NOTIF0 status with write-one-to-clear semantics (#2362)
+- Read FPGA flash page buffers using 32-bit word accesses (#2254)
+- Restore optional source-specific network `InitiateBoot` payloads (#2416)
+
+### Validation & Scope
+
+- Add Linux USB/IP/libusb end-to-end common-ROM recovery tests, including interruption, invalid images, and cleanup (#2395)
+- Add VCK190 recovery, corrupt-image, and interrupted-transfer tests, plus HTG940 physical USB recovery validation (#2397)
+- Re-enable vendor-lock and ROM ECC integration tests on 2.2 (#2422)
+- Reference ULPI configurations are not subsystem PHY requirements. Recovery validation does not establish USB CV, full high-speed throughput, or L1 suspend/resume compliance.
+
+**Full Changelog**: https://github.com/chipsalliance/caliptra-mcu-sw/compare/rom-sdk-2.1.1...rom-sdk-2.2.0rc1
+
 # rt-sdk-2.1.2
 
 ## Caliptra MCU Runtime SDK 2.1.2 Release Notes

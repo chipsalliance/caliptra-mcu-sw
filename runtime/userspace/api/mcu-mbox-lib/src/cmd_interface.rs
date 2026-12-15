@@ -1198,7 +1198,7 @@ fn caliptra_passthrough_cmd(cmd: CommandId) -> Option<u32> {
 /// It is deliberately not a [`McuMailboxResp`] variant: that enum sizes *every*
 /// command's allocation by its largest variant, so folding attestation in would
 /// inflate all of them.
-/// The `InvokeDpeRespPrefix` (12 B) + `DeriveContextExportedCdiRespPrefix` (80 B)
+/// The `InvokeDpeResp` framing (12 B) + `DeriveContextExportedCdiRespHdr` (80 B)
 /// staged ahead of the leaf certificate when `dpe_derive_context_exported_cdi`
 /// receives the response in-place in `resp_buf`.
 const DPE_EXPORTED_CDI_IN_PLACE_PREFIX_LEN: usize = 92;
@@ -1224,6 +1224,8 @@ pub const DPE_SIGNER_CONTEXT_SIGN_RESP_SIZE: usize =
 /// ML-DSA-87 signature (`sig_buf`, 4,627 B) side-by-side after
 /// `CaliptraDpeSigner::sign` stages `SignWithExportedMldsaResp` (7,228 B)
 /// in-place.
+/// The epoch key report uses this layout; the endorsement certificate signs ML-DSA-87 in place
+/// within `mcu_caliptra_api::ocp_lock::ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN` (asserted in the app).
 ///
 /// Public so integrators can size their MCU mailbox scratch pool against
 /// this path.

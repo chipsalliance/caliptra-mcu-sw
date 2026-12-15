@@ -454,10 +454,10 @@ pub mod test {
         let core_req = MailboxReqHeader {
             chksum: calc_checksum(CommandId::CAPABILITIES.into(), &[]),
         };
-        let core_resp = hw
-            .caliptra_mailbox_execute(CommandId::CAPABILITIES.into(), core_req.as_bytes())
-            .expect("Core CAPABILITIES command failed")
-            .expect("Core CAPABILITIES returned no response");
+        // The MCU runtime uses the Caliptra mailbox while it starts, so the lock can be held.
+        let core_resp =
+            crate::runtime::core_request(&mut hw, CommandId::CAPABILITIES, core_req.as_bytes())
+                .expect("Core CAPABILITIES command failed");
         let core_capabilities = CapabilitiesResp::read_from_bytes(&core_resp)
             .expect("invalid Core CAPABILITIES response")
             .capabilities;

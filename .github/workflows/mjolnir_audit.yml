@@ -16,7 +16,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/check-doc-only.yml
+
   mjolnir-audit:
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
     name: Mjolnir Security Audit (PR)
     runs-on: e2-standard-2-reporter
     timeout-minutes: 30

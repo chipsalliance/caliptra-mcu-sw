@@ -287,7 +287,7 @@ mod test {
         panic!(
             "OCP_DEV_IDENTITY_PROVISION_TOOL_BIN env var not set and {binary_name} was not found.\n\
              Searched:\n{searched}\n\
-             Build it with: cd caliptra-util-host && cargo build -p caliptra-spdm-vdm-client --bin ocp_dev_identity_provision_tool\n\
+             Build it with: cd caliptra-util-host && LIBSPDM_LIB_DIR=$PWD/target/libspdm-lib cargo build -p ocp-dev-identity-provision\n\
              Or with: cd caliptra-util-host && cargo xtask build\n\
              Then set OCP_DEV_IDENTITY_PROVISION_TOOL_BIN to the built binary path"
         );

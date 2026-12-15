@@ -129,7 +129,7 @@ pub(crate) enum LargeResponse {
 #[derive(Copy, Clone)]
 pub(crate) struct ActiveLargeResponse {
     pub(crate) handle: u8,
-    pub(crate) next_seq_num: u16,
+    pub(crate) next_seq_num: u32,
     pub(crate) bytes_sent: usize,
     pub(crate) response_size: usize,
     pub(crate) kind: LargeResponse,
@@ -148,7 +148,7 @@ impl ActiveLargeResponse {
 pub(crate) struct ChunkState {
     pub(crate) in_use: bool,
     pub(super) handle: u8,
-    pub(super) seq_num: u16,
+    pub(super) seq_num: u32,
     pub(super) bytes_received: u32,
     pub(super) large_msg_size: u32,
     pub(super) session_id: Option<u32>,
@@ -236,6 +236,10 @@ impl<L: core::ops::DerefMut<Target = [u8]>> LargeMessageCtx<L> {
 
     pub fn request_in_progress(&self) -> bool {
         matches!(self.mode, LargeMessageMode::Request(_)) && self.state.in_use
+    }
+
+    pub fn request_session_id(&self) -> Option<u32> {
+        self.state.session_id
     }
 
     pub(crate) fn active_request(&self) -> Option<&ActiveLargeRequest> {
@@ -330,7 +334,7 @@ impl<L: core::ops::DerefMut<Target = [u8]>> LargeMessageCtx<L> {
     pub(crate) fn append_streaming_request(
         &mut self,
         handle: u8,
-        seq_num: u16,
+        seq_num: u32,
         chunk_len: usize,
     ) -> Result<(), SpdmError> {
         if !self.request_in_progress()
@@ -354,7 +358,7 @@ impl<L: core::ops::DerefMut<Target = [u8]>> LargeMessageCtx<L> {
     pub fn append_request(
         &mut self,
         handle: u8,
-        seq_num: u16,
+        seq_num: u32,
         chunk: &[u8],
     ) -> Result<(), SpdmError> {
         if !self.request_in_progress()

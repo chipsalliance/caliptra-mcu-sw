@@ -2,7 +2,7 @@
 
 //! GET_TDISP_CAPABILITIES command handler.
 
-use caliptra_mcu_spdm_codec::errors::SPDM_UNSPECIFIED;
+use crate::pci_sig::VDM_BUFFER_TOO_SMALL;
 use caliptra_mcu_spdm_traits::{McuResult, SpdmPalAlloc};
 
 use crate::pci_sig::tdisp::{TdispDriver, TdispHandlerResult, TdispResponder};
@@ -11,8 +11,8 @@ use caliptra_mcu_spdm_codec::vendor_defined::pci_sig::tdisp::{
     TDISP_CAPS_RSP_LEN, TDISP_ERROR_UNSPECIFIED, TDISP_HEADER_LEN,
 };
 
-pub(crate) async fn handle<D, Alloc>(
-    tdisp: &TdispResponder<D>,
+pub(crate) async fn handle<D, S, Alloc>(
+    tdisp: &TdispResponder<D, S>,
     _req_hdr: TdispMessageHeader,
     req_payload: &[u8],
     scratch: &Alloc,
@@ -32,7 +32,7 @@ where
         Ok(0) => {
             rsp_caps.encode(
                 out.get_mut(TDISP_HEADER_LEN..TDISP_HEADER_LEN + TDISP_CAPS_RSP_LEN)
-                    .ok_or(SPDM_UNSPECIFIED)?,
+                    .ok_or(VDM_BUFFER_TOO_SMALL)?,
             )?;
             Ok(TdispHandlerResult::Response(TDISP_CAPS_RSP_LEN))
         }

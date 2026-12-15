@@ -33,6 +33,26 @@ mod test {
         bootfsm_break: bool,
         enable_mcu_uart_log: bool,
     ) -> DefaultHwModel {
+        ss_setup_with_uds(
+            initial_lc_state,
+            rma_or_scrap_ppd,
+            debug_intent,
+            bootfsm_break,
+            enable_mcu_uart_log,
+            /*blank_uds_seed=*/ false,
+        )
+    }
+
+    /// `ss_setup` with a choice of whether the UDS seed partition of the OTP memory is left
+    /// blank.
+    pub fn ss_setup_with_uds(
+        initial_lc_state: Option<LifecycleControllerState>,
+        rma_or_scrap_ppd: bool,
+        debug_intent: bool,
+        bootfsm_break: bool,
+        enable_mcu_uart_log: bool,
+        blank_uds_seed: bool,
+    ) -> DefaultHwModel {
         let firmware_bundle = FirmwareBinaries::from_env().unwrap();
 
         let init_params = InitParams {
@@ -44,6 +64,7 @@ mod test {
             debug_intent,
             bootfsm_break,
             enable_mcu_uart_log,
+            blank_uds_seed,
             ..Default::default()
         };
         let mut m = DefaultHwModel::new_unbooted(init_params).unwrap();

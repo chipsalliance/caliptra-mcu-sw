@@ -169,6 +169,40 @@ fn get_version_clears_transcript_and_chunk_state() {
 }
 
 #[test]
+fn failed_asymmetric_negotiation_requests_resynch_and_get_version_recovers() {
+    let pal = TestPal::default();
+    let mut state = support::negotiated_state(SpdmVersion::V14);
+    state.negotiated_base_asym_sel = caliptra_mcu_spdm_codec::AsymAlgos::EMPTY;
+    let mut sessions = SessionManager::new();
+    let io = TestIo::message(vec![
+        SpdmVersion::V14.to_u8(),
+        ReqRespCode::GET_DIGESTS.0,
+        0,
+        0,
+    ]);
+    let err = block_on(dispatch(
+        &mut state,
+        &mut sessions,
+        &pal,
+        &io,
+        ReqRespCode::GET_DIGESTS,
+        &NoVdmBackend,
+    ))
+    .unwrap_err();
+    assert_eq!(err.spec_byte(), SPDM_REQUEST_RESYNCH.spec_byte());
+    assert_eq!(state.phase, Phase::AfterAlgorithms);
+
+    dispatch_request(
+        &mut state,
+        &mut sessions,
+        &pal,
+        get_version_request(SpdmVersion::V10.to_u8(), 0, 0),
+    )
+    .unwrap();
+    assert_eq!(state.phase, Phase::AfterVersion);
+}
+
+#[test]
 fn get_version_ignores_reserved_parameters() {
     let pal = TestPal::default();
     let mut state = ConnectionState::default();

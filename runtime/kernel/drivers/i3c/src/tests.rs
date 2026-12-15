@@ -7,12 +7,7 @@
 use super::*;
 use crate::hil::I3CTarget;
 use kernel::hil::time::{Frequency, Ticks, Ticks32};
-use std::sync::{Mutex, MutexGuard};
 use tock_registers::registers::ReadWrite;
-
-// Tock's deferred-call registry is global and single-threaded. Serialize all
-// tests, including construction, and keep the total number of instances < 32.
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TestFrequency;
 impl Frequency for TestFrequency {
@@ -107,11 +102,47 @@ impl Registers {
 
 type Driver = I3CCore<'static, TestAlarm>;
 
+const TEST_MDB: u8 = 0xae;
+
+// Stands in for a client that announces each queued response with an IBI:
+// MDB only, or followed by the 2-byte big-endian length, which leaves the IBI
+// port holding one payload word after the descriptor.
+fn announce(
+    driver: &Driver,
+    buf: &'static mut [u8],
+    len: usize,
+    mdb_only: bool,
+) -> Result<(), (ErrorCode, &'static mut [u8])> {
+    driver.transmit_read(buf, len)?;
+    let len_be = (len as u16).to_be_bytes();
+    let payload: &[u8] = if mdb_only { &[] } else { &len_be };
+    driver.send_ibi(TEST_MDB, payload).unwrap();
+    Ok(())
+}
+
+fn transmit(
+    driver: &Driver,
+    buf: &'static mut [u8],
+    len: usize,
+) -> Result<(), (ErrorCode, &'static mut [u8])> {
+    announce(driver, buf, len, false)
+}
+
+fn pending(len: u16) -> Option<(u8, [u8; MAX_IBI_PAYLOAD_LEN], usize)> {
+    let [hi, lo] = len.to_be_bytes();
+    Some((TEST_MDB, [hi, lo, 0, 0], 2))
+}
+
+fn pending_mdb_only() -> Option<(u8, [u8; MAX_IBI_PAYLOAD_LEN], usize)> {
+    Some((TEST_MDB, [0; MAX_IBI_PAYLOAD_LEN], 0))
+}
+
 struct TxRecorder {
     driver: &'static Driver,
     calls: Cell<usize>,
     buffer: TakeCell<'static, [u8]>,
     next: TakeCell<'static, [u8]>,
+    next_mdb_only: Cell<bool>,
 }
 
 impl TxClient for TxRecorder {
@@ -120,15 +151,17 @@ impl TxClient for TxRecorder {
         self.calls.set(self.calls.get() + 1);
         self.buffer.replace(buffer);
         if let Some(next) = self.next.take() {
-            self.driver.transmit_read(next, 4).unwrap();
+            announce(self.driver, next, 4, self.next_mdb_only.get()).unwrap();
         }
     }
 }
 
 struct RxRecorder {
     driver: &'static Driver,
+    tx: &'static TxRecorder,
     requested: Cell<usize>,
     calls: Cell<usize>,
+    tx_calls_at_rx: Cell<usize>,
     len: Cell<usize>,
     available: TakeCell<'static, [u8]>,
     received: TakeCell<'static, [u8]>,
@@ -144,6 +177,7 @@ impl RxClient for RxRecorder {
 
     fn receive_write(&self, buffer: &'static mut [u8], len: usize) {
         self.calls.set(self.calls.get() + 1);
+        self.tx_calls_at_rx.set(self.tx.calls.get());
         self.len.set(len);
         self.received.replace(buffer);
         // A real FIFO pop deasserts RxDescStat. Test RAM has no read side effects.
@@ -152,7 +186,6 @@ impl RxClient for RxRecorder {
 }
 
 struct Harness {
-    _guard: MutexGuard<'static, ()>,
     registers: Registers,
     driver: &'static Driver,
     alarm: &'static TestAlarm,
@@ -162,25 +195,25 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let guard = TEST_LOCK.lock().unwrap();
-        assert!(!DeferredCall::has_tasks());
         let registers = Registers::new();
         let alarm = Box::leak(Box::new(TestAlarm::new()));
         let mux = Box::leak(Box::new(MuxAlarm::new(alarm)));
         alarm.set_alarm_client(mux);
         let driver = Box::leak(Box::new(Driver::new(registers.base(), mux)));
         driver.init();
-        DeferredCall::verify_setup();
         let tx = Box::leak(Box::new(TxRecorder {
             driver,
             calls: Cell::new(0),
             buffer: TakeCell::empty(),
             next: TakeCell::empty(),
+            next_mdb_only: Cell::new(false),
         }));
         let rx = Box::leak(Box::new(RxRecorder {
             driver,
+            tx,
             requested: Cell::new(0),
             calls: Cell::new(0),
+            tx_calls_at_rx: Cell::new(0),
             len: Cell::new(0),
             available: TakeCell::empty(),
             received: TakeCell::empty(),
@@ -188,7 +221,6 @@ impl Harness {
         driver.set_tx_client(tx);
         driver.set_rx_client(rx);
         Self {
-            _guard: guard,
             registers,
             driver,
             alarm,
@@ -227,10 +259,7 @@ impl Harness {
 
     fn complete_tx(&self) {
         self.ibi_done(0);
-        assert!(!DeferredCall::has_tasks());
         self.private_read_done();
-        assert!(DeferredCall::service_next_pending().is_some());
-        assert!(!DeferredCall::has_tasks());
     }
 }
 
@@ -262,7 +291,7 @@ fn tx_bounds_and_word_padding() {
         for (i, byte) in buf.iter_mut().enumerate() {
             *byte = i as u8;
         }
-        let result = h.driver.transmit_read(buf, len);
+        let result = transmit(h.driver, buf, len);
         if valid {
             assert!(result.is_ok());
             assert_eq!(h.registers.port(0x278).get(), len as u32);
@@ -291,11 +320,11 @@ fn tx_bounds_and_word_padding() {
 }
 
 #[test]
-fn tx_busy_until_deferred_completion_and_callback_can_send_next() {
+fn tx_busy_until_completion_and_callback_can_send_next() {
     let h = Harness::new();
     let first = buffer(4);
     let first_ptr = first.as_ptr();
-    h.driver.transmit_read(first, 4).unwrap();
+    transmit(h.driver, first, 4).unwrap();
     let second = buffer(4);
     let second_ptr = second.as_ptr();
     for acked in [false, true] {
@@ -304,20 +333,18 @@ fn tx_busy_until_deferred_completion_and_callback_can_send_next() {
         }
         let busy = buffer(4);
         let busy_ptr = busy.as_ptr();
-        let (error, returned) = h.driver.transmit_read(busy, 4).unwrap_err();
+        let (error, returned) = transmit(h.driver, busy, 4).unwrap_err();
         assert_eq!(error, ErrorCode::BUSY);
         assert_eq!(returned.as_ptr(), busy_ptr);
         assert_eq!(h.tx.calls.get(), 0);
     }
-    assert!(!DeferredCall::has_tasks());
-    let (error, _) = h.driver.transmit_read(buffer(0), 0).unwrap_err();
+    let (error, _) = transmit(h.driver, buffer(0), 0).unwrap_err();
     assert_eq!(error, ErrorCode::BUSY);
-    h.private_read_done();
     h.tx.next.replace(second);
-    assert!(DeferredCall::service_next_pending().is_some());
+    h.private_read_done();
     assert_eq!(h.tx.calls.get(), 1);
     assert_eq!(h.tx.buffer.take().unwrap().as_ptr(), first_ptr);
-    assert_eq!(h.driver.pending_ibi.get(), Some((MDB_PENDING_READ_MCTP, 4)));
+    assert_eq!(h.driver.pending_ibi.get(), pending(4));
     h.complete_tx();
     assert_eq!(h.tx.calls.get(), 2);
     assert_eq!(h.tx.buffer.take().unwrap().as_ptr(), second_ptr);
@@ -328,13 +355,11 @@ fn private_read_before_ibi_keeps_buffer_until_both_complete() {
     let h = Harness::new();
     let buf = buffer(4);
     let ptr = buf.as_ptr();
-    h.driver.transmit_read(buf, 4).unwrap();
+    transmit(h.driver, buf, 4).unwrap();
     h.private_read_done();
-    assert!(!DeferredCall::has_tasks());
     assert_eq!(h.tx.calls.get(), 0);
     assert!(h.driver.tx_buffer.is_some());
     h.ibi_done(0);
-    assert!(DeferredCall::service_next_pending().is_some());
     assert_eq!(h.tx.calls.get(), 1);
     assert_eq!(h.tx.buffer.take().unwrap().as_ptr(), ptr);
 }
@@ -349,10 +374,10 @@ fn configured_read_and_write_limits_are_enforced() {
     assert_eq!(info.max_write_len, 3);
     let tx = buffer(5);
     let ptr = tx.as_ptr();
-    let (error, tx) = h.driver.transmit_read(tx, 5).unwrap_err();
+    let (error, tx) = transmit(h.driver, tx, 5).unwrap_err();
     assert_eq!(error, ErrorCode::SIZE);
     assert_eq!(tx.as_ptr(), ptr);
-    h.driver.transmit_read(tx, 4).unwrap();
+    transmit(h.driver, tx, 4).unwrap();
     h.complete_tx();
     assert_eq!(h.tx.buffer.take().unwrap().as_ptr(), ptr);
     h.driver.set_rx_buffer(buffer(8));
@@ -370,17 +395,16 @@ fn failed_ibi_resends_without_completing_or_releasing_buffer() {
     let h = Harness::new();
     let buf = buffer(5);
     let ptr = buf.as_ptr();
-    h.driver.transmit_read(buf, 5).unwrap();
+    transmit(h.driver, buf, 5).unwrap();
     for status in 1..=4 {
         h.registers.port(0x280).set(0);
         h.ibi_done(status);
         assert_eq!(h.registers.port(0x280).get(), 5u16.swap_bytes() as u32);
-        assert_eq!(h.driver.pending_ibi.get(), Some((MDB_PENDING_READ_MCTP, 5)));
+        assert_eq!(h.driver.pending_ibi.get(), pending(5));
         assert_eq!(h.tx.calls.get(), 0);
-        assert!(!DeferredCall::has_tasks());
         let busy = buffer(4);
         let busy_ptr = busy.as_ptr();
-        let (error, returned) = h.driver.transmit_read(busy, 4).unwrap_err();
+        let (error, returned) = transmit(h.driver, busy, 4).unwrap_err();
         assert_eq!(error, ErrorCode::BUSY);
         assert_eq!(returned.as_ptr(), busy_ptr);
     }
@@ -393,11 +417,11 @@ fn failed_ibi_resends_without_completing_or_releasing_buffer() {
 fn mdb_only_ibi_retries_and_preserves_completion_order() {
     for read_first in [false, true] {
         let h = Harness::new();
-        h.driver.set_pending_read_ibi_mdb_only(true).unwrap();
+        h.tx.next_mdb_only.set(true);
         let first = buffer(256);
         let first_ptr = first.as_ptr();
-        h.driver.transmit_read(first, 256).unwrap();
-        let descriptor = IbiDescriptor::Mdb.val(MDB_PENDING_READ_MCTP as u32).value;
+        announce(h.driver, first, 256, true).unwrap();
+        let descriptor = IbiDescriptor::Mdb.val(TEST_MDB as u32).value;
         assert_eq!(h.registers.port(0x278).get(), 256);
         assert_eq!(h.registers.port(0x280).get(), descriptor);
 
@@ -405,12 +429,8 @@ fn mdb_only_ibi_retries_and_preserves_completion_order() {
             h.registers.port(0x280).set(0);
             h.ibi_done(status);
             assert_eq!(h.registers.port(0x280).get(), descriptor);
-            assert_eq!(
-                h.driver.pending_ibi.get(),
-                Some((MDB_PENDING_READ_MCTP, 256))
-            );
+            assert_eq!(h.driver.pending_ibi.get(), pending_mdb_only());
             assert_eq!(h.tx.calls.get(), 0);
-            assert!(!DeferredCall::has_tasks());
         }
 
         if read_first {
@@ -419,23 +439,21 @@ fn mdb_only_ibi_retries_and_preserves_completion_order() {
             h.ibi_done(0);
         }
         assert_eq!(h.tx.calls.get(), 0);
-        assert!(!DeferredCall::has_tasks());
         assert!(h.driver.tx_buffer.is_some());
-        if read_first {
-            h.ibi_done(0);
-        } else {
-            h.private_read_done();
-        }
 
         let second = buffer(4);
         let second_ptr = second.as_ptr();
         h.tx.next.replace(second);
         h.registers.port(0x280).set(0);
-        assert!(DeferredCall::service_next_pending().is_some());
+        if read_first {
+            h.ibi_done(0);
+        } else {
+            h.private_read_done();
+        }
         assert_eq!(h.tx.calls.get(), 1);
         assert_eq!(h.tx.buffer.take().unwrap().as_ptr(), first_ptr);
         assert_eq!(h.registers.port(0x280).get(), descriptor);
-        assert_eq!(h.driver.pending_ibi.get(), Some((MDB_PENDING_READ_MCTP, 4)));
+        assert_eq!(h.driver.pending_ibi.get(), pending_mdb_only());
         h.complete_tx();
         assert_eq!(h.tx.calls.get(), 2);
         assert_eq!(h.tx.buffer.take().unwrap().as_ptr(), second_ptr);
@@ -443,52 +461,57 @@ fn mdb_only_ibi_retries_and_preserves_completion_order() {
 }
 
 #[test]
-fn pending_read_ibi_format_is_busy_until_buffer_returned() {
-    for mdb_only in [false, true] {
-        let h = Harness::new();
-        h.driver.set_pending_read_ibi_mdb_only(mdb_only).unwrap();
-        h.driver.transmit_read(buffer(5), 5).unwrap();
-        for stage in 0..3 {
-            if stage == 1 {
-                h.ibi_done(0);
-            } else if stage == 2 {
-                h.private_read_done();
-            }
-            assert_eq!(
-                h.driver.set_pending_read_ibi_mdb_only(!mdb_only),
-                Err(ErrorCode::BUSY)
-            );
-            assert_eq!(h.driver.pending_read_ibi_mdb_only.get(), mdb_only);
-        }
-        assert!(DeferredCall::service_next_pending().is_some());
-        assert_eq!(h.tx.calls.get(), 1);
-        h.driver.set_pending_read_ibi_mdb_only(!mdb_only).unwrap();
-        h.driver.transmit_read(buffer(256), 256).unwrap();
-        let expected = if mdb_only {
-            256u16.swap_bytes() as u32
-        } else {
-            IbiDescriptor::Mdb.val(MDB_PENDING_READ_MCTP as u32).value
-        };
-        assert_eq!(h.registers.port(0x280).get(), expected);
-        h.complete_tx();
-        assert_eq!(h.tx.calls.get(), 2);
-    }
+fn transmit_read_leaves_ibi_to_the_caller() {
+    let h = Harness::new();
+    h.driver.transmit_read(buffer(4), 4).unwrap();
+    assert_eq!(h.registers.port(0x280).get(), 0);
+    assert!(h.driver.pending_ibi.is_none());
+}
+
+#[test]
+fn send_ibi_writes_mdb_and_payload() {
+    let h = Harness::new();
+    h.driver.send_ibi(TEST_MDB, &[]).unwrap();
+    assert_eq!(
+        h.registers.port(0x280).get(),
+        (IbiDescriptor::Mdb.val(TEST_MDB as u32) + IbiDescriptor::DataLength.val(0)).value
+    );
+    assert_eq!(h.driver.pending_ibi.get(), pending_mdb_only());
+    h.ibi_done(0);
+    assert!(h.driver.pending_ibi.is_none());
+
+    h.driver.send_ibi(TEST_MDB, &[0x12, 0x34, 0x56]).unwrap();
+    // The payload word follows the descriptor; payload[0] is sent first.
+    assert_eq!(h.registers.port(0x280).get(), 0x0056_3412);
+    assert_eq!(
+        h.driver.pending_ibi.get(),
+        Some((TEST_MDB, [0x12, 0x34, 0x56, 0], 3))
+    );
+}
+
+#[test]
+fn send_ibi_rejects_oversized_payload_and_outstanding_ibi() {
+    let h = Harness::new();
+    assert_eq!(
+        h.driver.send_ibi(TEST_MDB, &[0; MAX_IBI_PAYLOAD_LEN + 1]),
+        Err(ErrorCode::SIZE)
+    );
+    assert!(h.driver.pending_ibi.is_none());
+    h.driver.send_ibi(TEST_MDB, &[]).unwrap();
+    assert_eq!(h.driver.send_ibi(TEST_MDB, &[]), Err(ErrorCode::BUSY));
 }
 
 #[test]
 fn spurious_ibi_does_not_complete_twice() {
     let h = Harness::new();
     h.ibi_done(0);
-    assert!(!DeferredCall::has_tasks());
     assert_eq!(h.registers.port(0x280).get(), 0);
-    h.driver.transmit_read(buffer(4), 4).unwrap();
+    transmit(h.driver, buffer(4), 4).unwrap();
     // An empty interrupt must not release a still-pending IBI.
     h.driver.handle_interrupt();
     assert_eq!(h.tx.calls.get(), 0);
-    assert!(!DeferredCall::has_tasks());
     h.complete_tx();
     h.ibi_done(0);
-    assert!(!DeferredCall::has_tasks());
     assert_eq!(h.tx.calls.get(), 1);
 }
 
@@ -574,7 +597,7 @@ fn zero_length_rx_keeps_buffer_and_empty_tx_retries() {
     h.alarm.fire();
     assert!(h.driver.retry_outgoing_read.get());
     assert!(h.alarm.is_armed());
-    h.driver.transmit_read(buffer(4), 4).unwrap();
+    transmit(h.driver, buffer(4), 4).unwrap();
     assert!(!h.driver.retry_outgoing_read.get());
     h.complete_tx();
 }
@@ -613,4 +636,28 @@ fn address_validity_and_interrupt_enable_disable() {
         .is_set(InterruptEnable::IbiDoneEn));
     h.driver.disable();
     assert_eq!(h.driver.registers.tti_interrupt_enable.get(), 0);
+}
+
+#[test]
+fn back_to_back_tx_complete_and_rx_completes_tx_before_delivering_rx() {
+    let h = Harness::new();
+    let tx_buf = buffer(4);
+    let tx_ptr = tx_buf.as_ptr();
+    h.rx.available.replace(buffer(4));
+
+    h.driver.transmit_read(tx_buf, 4).unwrap();
+    h.ibi_done(0);
+
+    // Controller completes private read and sends next private write before ISR runs.
+    h.receive(4, 0);
+    h.driver
+        .registers
+        .tti_interrupt_status
+        .write(InterruptStatus::TxDescComplete::SET + InterruptStatus::RxDescStat::SET);
+    h.driver.handle_interrupt();
+
+    assert_eq!(h.tx.calls.get(), 1);
+    assert_eq!(h.tx.buffer.take().unwrap().as_ptr(), tx_ptr);
+    assert_eq!(h.rx.calls.get(), 1);
+    assert_eq!(h.rx.tx_calls_at_rx.get(), 1);
 }

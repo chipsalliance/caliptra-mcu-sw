@@ -24,8 +24,6 @@ use caliptra_mcu_libtock_console::Console;
 use caliptra_mcu_scratch_alloc::{BitmapAllocator, StaticBitmapAllocatorCell, BITMAP_SLOT_SIZE};
 use caliptra_mcu_spdm_pal::McuSpdmPal;
 use caliptra_mcu_spdm_stack::SpdmStack;
-#[cfg(feature = "ocp-nvme-profile")]
-use caliptra_mcu_spdm_traits::SpdmPalTransport;
 #[cfg(feature = "doe")]
 use caliptra_mcu_spdm_transports::McuSpdmDoeTransport;
 use caliptra_mcu_spdm_transports::McuSpdmMctpTransport;
@@ -144,13 +142,6 @@ const MAX_STREAMED_SET_CERTIFICATE_REQUEST_LEN: usize = caliptra_mcu_spdm_codec:
 
 /// Conservative upper bound on transport MTU. The real MTU is a runtime
 /// transport property, so the budget uses a declared ceiling instead.
-///
-/// The `ocp-nvme-profile` feature configures a 4 KiB DOE `DataTransferSize`,
-/// so the ceiling — and the scratch budget derived from it — rises to match.
-/// The default remains 1024.
-#[cfg(feature = "ocp-nvme-profile")]
-const MAX_TRANSPORT_MTU: usize = 4096;
-#[cfg(not(feature = "ocp-nvme-profile"))]
 const MAX_TRANSPORT_MTU: usize = 1024;
 
 const fn scratch_alloc_size(size: usize) -> usize {
@@ -339,28 +330,14 @@ const fn required_session_scratch() -> usize {
     }
 }
 
-/// Extra scratch per responder pool when `ocp-nvme-profile` is enabled.
+/// Bitmap allocator pool size per responder task.
 ///
-/// That profile raises [`MAX_TRANSPORT_MTU`] from 1024 to 4096, which grows the
-/// large-message path (the dominant term in [`required_scratch`]) by the same
-/// amount. Growing each pool by exactly that difference keeps the headroom the
-/// default sizes carry; the pool assertions below check the result.
-///
-/// This is only the reference app's demonstration profile. Sizing is an
-/// integrator decision: the reusable libraries expose the transfer-size and
-/// allocator APIs, so an integrator configures its own pool directly rather
-/// than through this feature.
-#[cfg(feature = "ocp-nvme-profile")]
-const PROFILE_SCRATCH_GROWTH: usize = 4096 - 1024;
-#[cfg(not(feature = "ocp-nvme-profile"))]
-const PROFILE_SCRATCH_GROWTH: usize = 0;
-
 /// MCTP hosts Caliptra VDM and must hold a buffered large request while its
 /// handler uses transient DPE/SHA mailbox workspaces. It must also hold a
 /// signed MEASUREMENTS response while ML-DSA-87 signing runs.
 #[cfg(feature = "attested-csr")]
 const MCTP_SPDM_SCRATCH_SIZE: usize = {
-    let declared = 24 * 1024 + PROFILE_SCRATCH_GROWTH;
+    let declared = 24 * 1024;
     assert!(
         declared >= required_scratch(),
         "MCTP SPDM scratch pool is too small for required_scratch()"
@@ -374,7 +351,7 @@ const MCTP_SPDM_SCRATCH_SIZE: usize = {
 
 #[cfg(not(feature = "attested-csr"))]
 const MCTP_SPDM_SCRATCH_SIZE: usize = {
-    let declared = 18 * 1024 + PROFILE_SCRATCH_GROWTH;
+    let declared = 18 * 1024;
     assert!(
         declared >= required_scratch(),
         "MCTP SPDM scratch pool is too small for required_scratch()"
@@ -386,11 +363,16 @@ const MCTP_SPDM_SCRATCH_SIZE: usize = {
     declared
 };
 
+#[cfg(feature = "test-spdm-session-retention")]
+const DOE_EXTRA_SESSION_SCRATCH: usize = 3 * 1024;
+#[cfg(not(feature = "test-spdm-session-retention"))]
+const DOE_EXTRA_SESSION_SCRATCH: usize = 0;
+
 /// DOE needs room for measurement records and secure-session crypto workspaces,
 /// including the chunked ML-KEM / ML-DSA-87 KEY_EXCHANGE path.
 #[cfg(feature = "attested-csr")]
 const DOE_SPDM_SCRATCH_SIZE: usize = {
-    let declared = 24 * 1024 + PROFILE_SCRATCH_GROWTH;
+    let declared = 24 * 1024 + DOE_EXTRA_SESSION_SCRATCH;
     assert!(
         declared >= required_session_scratch(),
         "DOE SPDM scratch pool is too small for required_session_scratch()"
@@ -400,7 +382,7 @@ const DOE_SPDM_SCRATCH_SIZE: usize = {
 
 #[cfg(not(feature = "attested-csr"))]
 const DOE_SPDM_SCRATCH_SIZE: usize = {
-    let declared = 19 * 1024 + PROFILE_SCRATCH_GROWTH;
+    let declared = 19 * 1024 + DOE_EXTRA_SESSION_SCRATCH;
     assert!(
         declared >= required_session_scratch(),
         "DOE SPDM scratch pool is too small for required_session_scratch()"
@@ -450,10 +432,21 @@ pub(crate) unsafe fn borrow_boot_scratch() -> BootScratch {
     )
 }
 
+#[cfg(all(feature = "doe", feature = "test-spdm-session-retention"))]
+const DOE_MAX_SESSIONS: usize = 2;
+#[cfg(all(feature = "doe", not(feature = "test-spdm-session-retention")))]
+const DOE_MAX_SESSIONS: usize = 1;
+
 /// Spawn SPDM responder tasks after [`crate::cert_store::init`] succeeds,
 /// consuming the boot owner before the MCTP responder starts.
-pub(crate) fn spawn_spdm_tasks(spawner: &Spawner, boot_owner: BootScratch) {
+pub(crate) fn spawn_spdm_tasks(
+    spawner: &Spawner,
+    boot_owner: BootScratch,
+    storage_layout_valid: bool,
+) {
     let mut cw = Console::<DefaultSyscalls>::writer();
+    #[cfg(not(feature = "doe"))]
+    let _ = storage_layout_valid;
 
     // Dropping `BootScratch` zeroizes the borrowed static pool before the
     // responder reuses it.
@@ -464,7 +457,10 @@ pub(crate) fn spawn_spdm_tasks(spawner: &Spawner, boot_owner: BootScratch) {
     }
     #[cfg(feature = "doe")]
     {
-        if spawner.spawn(spdm_doe_responder()).is_err() {
+        if spawner
+            .spawn(spdm_doe_responder(storage_layout_valid))
+            .is_err()
+        {
             crate::log_error!(cw, "SPDM: Failed to spawn DOE responder");
         }
     }
@@ -530,50 +526,16 @@ async fn spdm_mctp_responder() {
 
 #[cfg(feature = "doe")]
 #[embassy_executor::task]
-async fn spdm_doe_responder() {
+async fn spdm_doe_responder(storage_layout_valid: bool) {
     let mut cw = Console::<DefaultSyscalls>::writer();
+    #[cfg(not(feature = "spdm-session-retention"))]
+    let _ = storage_layout_valid;
 
-    // This reference app's datacenter storage profile requires a 4 KiB
-    // DataTransferSize. That minimum is integrator/profile policy, so the app
-    // selects it here (behind the `ocp-nvme-profile` feature) rather than baking
-    // it into the reusable DOE transport, which carries no profile rule of its
-    // own. Without the feature the transport uses its own default
-    // DataTransferSize and the stack chunks larger messages as usual.
-    #[cfg(feature = "ocp-nvme-profile")]
-    let doe_transport = {
-        const PROFILE_MIN_DATA_TRANSFER_SIZE: usize = 4096;
-        let doe_transport = McuSpdmDoeTransport::with_transfer_size(
-            doe::driver_num::DOE_SPDM,
-            PROFILE_MIN_DATA_TRANSFER_SIZE,
-        );
-        if !doe_transport.exists() {
-            crate::log_info!(cw, "SPDM_DOE: No DOE device, exiting");
-            return;
-        }
-        // Enforce the profile minimum once at init against the driver-bounded
-        // MTU. A short driver MTU exits this task gracefully rather than
-        // panicking deep in the transport.
-        let doe_mtu = SpdmPalTransport::mtu(&doe_transport);
-        if doe_mtu < PROFILE_MIN_DATA_TRANSFER_SIZE {
-            // Error, not info: this leaves the DOE responder disabled for good.
-            crate::log_error!(
-                cw,
-                "SPDM_DOE: DataTransferSize 0x{} < profile min, exiting",
-                crate::Hex32(doe_mtu as u32)
-            );
-            return;
-        }
-        doe_transport
-    };
-    #[cfg(not(feature = "ocp-nvme-profile"))]
-    let doe_transport = {
-        let doe_transport = McuSpdmDoeTransport::new(doe::driver_num::DOE_SPDM);
-        if !doe_transport.exists() {
-            crate::log_info!(cw, "SPDM_DOE: No DOE device, exiting");
-            return;
-        }
-        doe_transport
-    };
+    let doe_transport = McuSpdmDoeTransport::new(doe::driver_num::DOE_SPDM);
+    if !doe_transport.exists() {
+        crate::log_info!(cw, "SPDM_DOE: No DOE device, exiting");
+        return;
+    }
 
     #[repr(C, align(64))]
     struct ScratchBuf([u8; DOE_SPDM_SCRATCH_SIZE]);
@@ -601,8 +563,34 @@ async fn spdm_doe_responder() {
             MAX_BUFFERED_SPDM_MSG_SIZE,
         )
     };
+    #[cfg(feature = "spdm-session-retention")]
+    let pal = if !storage_layout_valid {
+        crate::log_error!(
+            cw,
+            "SPDM_DOE: persistent storage layout invalid, disabling session retention"
+        );
+        pal
+    } else {
+        match crate::measurement::reset_boot_kind() {
+            Ok(boot_kind) => {
+                match caliptra_mcu_spdm_pal::McuSpdmSessionStore::init(boot_kind, DOE_MAX_SESSIONS)
+                {
+                    Ok(session_store) => pal.with_session_store(session_store),
+                    Err(e) => {
+                        crate::log_error!(
+                            cw,
+                            "SPDM_DOE: session store init failed: 0x{}",
+                            crate::Hex32(u32::from(e))
+                        );
+                        pal
+                    }
+                }
+            }
+            Err(_) => pal,
+        }
+    };
     #[cfg(feature = "test-doe-spdm-tdisp-ide-validator")]
-    let mut stack = SpdmStack::<_, 1, _>::with_vdm_backend(
+    let mut stack = SpdmStack::<_, DOE_MAX_SESSIONS, _>::with_vdm_backend(
         pal,
         PciSigIdeKmTdispVdm::new(
             TEST_PCI_SIG_VENDOR_ID,
@@ -612,8 +600,19 @@ async fn spdm_doe_responder() {
         ),
     );
     #[cfg(not(feature = "test-doe-spdm-tdisp-ide-validator"))]
-    let mut stack =
-        SpdmStack::<_, 1, _>::with_vdm_backend(pal, caliptra_vdm::AppVdmBackend::disabled());
+    let mut stack = SpdmStack::<_, DOE_MAX_SESSIONS, _>::with_vdm_backend(
+        pal,
+        caliptra_vdm::AppVdmBackend::disabled(),
+    );
+
+    #[cfg(feature = "spdm-session-retention")]
+    if let Err(e) = stack.restore_retained_sessions() {
+        crate::log_error!(
+            cw,
+            "SPDM_DOE: restore retained sessions failed: 0x{}",
+            crate::Hex32(u32::from(e))
+        );
+    }
 
     crate::log_info!(cw, "SPDM_DOE: starting spdm-lib DOE run loop");
     Mci::<DefaultSyscalls>::new()

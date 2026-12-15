@@ -95,7 +95,7 @@ pub fn send_error<'a, M: NetworkMailbox<'a>>(
 /// the main loop. This avoids blocking inside a mailbox callback where
 /// the emulator cannot process ethernet RX.
 pub fn handle_initiate_boot_start(data: &[u8], ip_version: IpVersion) -> Result<()> {
-    let _req: &InitiateBootRequest = match parse_fixed(data) {
+    let (_req, _source_specific) = match InitiateBootRequest::parse_from(data) {
         Some(req) => req,
         None => return Err(NetworkMboxError::InvalidArgument),
     };
@@ -120,7 +120,7 @@ pub fn handle_initiate_boot<'a, M: NetworkMailbox<'a>>(
     toc: &mut Toc,
     dhcp_result: &mut Option<network::DhcpResult>,
 ) -> Result<()> {
-    let _req: &InitiateBootRequest = match parse_fixed(data) {
+    let (_req, _source_specific) = match InitiateBootRequest::parse_from(data) {
         Some(req) => req,
         None => {
             return send_error(

@@ -121,6 +121,50 @@ fn dispatch_vdm_request<V: SpdmVdmBackend>(
 }
 
 #[test]
+fn empty_store_completes_vca_and_dispatches_a_plaintext_vdm() {
+    use super::capabilities_tests::capabilities_request;
+    use crate::algorithms::tests::negotiate_request;
+
+    let version = SpdmVersion::V14;
+    let pal = TestPal {
+        supported_slots: 1,
+        provisioned_slots: 0,
+        ..TestPal::default()
+    };
+    let mut state = ConnectionState::default();
+    let mut sessions = SessionManager::<_, _, _, 1>::new();
+    let vdm = TestVdmBackend {
+        payload: vec![0x42],
+        force_large: false,
+    };
+    let mut send = |request: Vec<u8>| {
+        let code = ReqRespCode(request[1]);
+        let io = TestIo::message(request);
+        block_on(dispatch(&mut state, &mut sessions, &pal, &io, code, &vdm))
+    };
+
+    let get_version = vec![SpdmVersion::V10.to_u8(), ReqRespCode::GET_VERSION.0, 0, 0];
+    assert_eq!(send(get_version).unwrap()[1], ReqRespCode::VERSION.0);
+    let caps = capabilities_request(version, 0, 0, CapFlags::CERT, 1024, 1024);
+    assert_eq!(send(caps).unwrap()[1], ReqRespCode::CAPABILITIES.0);
+    let algs = negotiate_request(
+        version,
+        PqcAsymAlgos::ML_DSA_87,
+        AsymAlgos::ECDSA_ECC_NIST_P384,
+        false,
+    );
+    assert_eq!(send(algs).unwrap()[1], ReqRespCode::ALGORITHMS.0);
+
+    let get_digests = vec![version.to_u8(), ReqRespCode::GET_DIGESTS.0, 0, 0];
+    assert_eq!(send(get_digests).unwrap_err(), SPDM_UNSPECIFIED);
+    let response = send(vdm_request(version, false, &[0x01])).unwrap();
+    assert_eq!(response[1], ReqRespCode::VENDOR_DEFINED_RESPONSE.0);
+    assert!(response.ends_with(&vdm.payload));
+    assert_eq!(state.asym_algo(), SpdmPalAsymAlgo::MlDsa87);
+    assert!(pal.sign_ops.borrow().is_empty());
+}
+
+#[test]
 fn test_vdm_v14_large_request_success() {
     let pal = TestPal::default();
     let mut state = init_vdm_test_state(SpdmVersion::V14, &pal);
