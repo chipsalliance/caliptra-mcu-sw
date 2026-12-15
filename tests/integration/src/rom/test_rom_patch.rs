@@ -425,6 +425,18 @@ fn rom_patch_probe_bad_total_words() {
     run_until_fatal(&mut hw, McuError::ROM_PATCH_INCOMPLETE);
 }
 
+/// A patch write interrupted after its first word (a valid `total_words`) is rejected on the
+/// probe: the read of the last word faults, as it is above the write pointer.
+#[test]
+fn rom_patch_probe_interrupted_write() {
+    let _lock = lock();
+    // The smallest valid patch: the table and one `.patch_funcs` word.
+    let total_words = (PATCH_FUNCS_OFFSET / 4 + 1) as u32;
+    let mut hw = start(None, vec![(PATCH_SRAM, total_words.to_le_bytes().to_vec())]);
+
+    run_until_fatal(&mut hw, McuError::ROM_PATCH_INCOMPLETE);
+}
+
 /// A ROM exception with no patch still reaches `_exception_handler`: with no patch, the ROM
 /// restores `mtvec` to it. The original banner is printed first, as nothing patches it.
 #[test]

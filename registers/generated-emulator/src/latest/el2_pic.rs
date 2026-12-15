@@ -18,6 +18,22 @@ pub trait El2PicPeripheral {
     fn poll(&mut self) {}
     fn warm_reset(&mut self) {}
     fn update_reset(&mut self) {}
+    /// Checked before a read at `addr` (relative to the block) is decoded, so a peripheral
+    /// can fail accesses that hardware filters out.
+    fn filter_read(
+        &mut self,
+        _addr: caliptra_emu_types::RvAddr,
+    ) -> Result<(), caliptra_emu_bus::BusError> {
+        Ok(())
+    }
+    /// Checked before a write at `addr` (relative to the block) is decoded, so a peripheral
+    /// can fail accesses that hardware filters out.
+    fn filter_write(
+        &mut self,
+        _addr: caliptra_emu_types::RvAddr,
+    ) -> Result<(), caliptra_emu_bus::BusError> {
+        Ok(())
+    }
     fn generated(&mut self) -> Option<&mut El2PicGenerated> {
         None
     }
@@ -439,6 +455,7 @@ impl caliptra_emu_bus::Bus for El2PicBus {
         if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
             return Err(caliptra_emu_bus::BusError::LoadAddrMisaligned);
         }
+        self.periph.filter_read(addr)?;
         match addr {
             0..0x400 => Ok(caliptra_emu_types::RvData::from(
                 self.periph.read_meipl(addr as usize / 4).reg.get(),
@@ -477,6 +494,7 @@ impl caliptra_emu_bus::Bus for El2PicBus {
         if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
             return Err(caliptra_emu_bus::BusError::StoreAddrMisaligned);
         }
+        self.periph.filter_write(addr)?;
         match addr {
             0..0x400 => {
                 self.periph.write_meipl(
