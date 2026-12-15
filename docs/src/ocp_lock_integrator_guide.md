@@ -292,11 +292,6 @@ pub trait RuntimeConfig: Send + Sync {
     /// Returns the 20-byte serial number for generated X.509 endorsement certificates.
     /// NOTE: Do not include leading zeros.
     fn endorsement_cert_serial_number(&self) -> &[u8; 20];
-
-    /// Indicates whether TCG EKP mode is active on this platform.
-    fn ekp_mode_active(&self) -> bool {
-        false
-    }
 }
 ```
 
@@ -308,9 +303,6 @@ pub struct AppRuntimeConfig;
 impl caliptra_mcu_romtime::ocp_lock::RuntimeConfig for AppRuntimeConfig {
     fn endorsement_cert_serial_number(&self) -> &[u8; 20] {
         &[0x7F; 20]
-    }
-    fn ekp_mode_active(&self) -> bool {
-        true
     }
 }
 
@@ -381,7 +373,7 @@ For EKP attestation verification, the MCU generates signed Epoch Key Reports adh
 ```rust
 let mut report_buf = [0u8; MAX_RESP_DATA_SIZE];
 let report_len = ocp_lock
-    .get_ocp_lock_epoch_key_report(&nonce, sek_state, &signer, &mut report_buf)
+    .get_ocp_lock_epoch_key_report(&nonce, sek_state, ekp_allowed, &signer, &mut report_buf)
     .await?;
 ```
 
@@ -394,7 +386,7 @@ The evidence payload is formatted as a CBOR Map (`TCG EKP Feature Set Evidence`,
 | `0` | `claim_map_label` | Text | `"TCG EKP Feature Set Evidence"` |
 | `1` | `version` | Text | `"1.00"` |
 | `2` | `nonce` | Bytes | 32-byte freshness nonce from requester |
-| `3` | `ekp_allowed` | Bool | Value from `RuntimeConfig::ekp_mode_active()` |
+| `3` | `ekp_allowed` | Bool | Epoch Key Purge table `ekp_allowed` value, supplied by the requester (storage firmware) in the request |
 | `4` | `max_hek_sanitizations` | Uint | Total HEK slots in OTP (`total_slots`) |
 | `5` | `remaining_hek_sanitizations`| Uint | Count of slots in `Programmed` or `Unused` state |
 | `6` | `hek_state` | Uint | Active HEK seed state (`HekSeedState`) |
@@ -455,7 +447,7 @@ sequenceDiagram
     LibApi-->>Host: DER-encoded X.509 Endorsement Certificate
 
     Note over Host,OTP: 2. Attestation Reporting
-    Host->>MBox: MC_GET_OCP_LOCK_EPOCH_KEY_REPORT(nonce, sek_state)
+    Host->>MBox: MC_GET_OCP_LOCK_EPOCH_KEY_REPORT(nonce, sek_state, ekp_allowed)
     MBox->>LibApi: get_ocp_lock_epoch_key_report()
     LibApi->>Kernel: Read all HEK slot fuse states
     LibApi->>LibApi: Encode CBOR ('TCG EKP Feature Set Evidence')
@@ -489,7 +481,7 @@ To integrate OCP LOCK into a custom platform:
 2. **Configure `RomConfig`**: Set `key_release_addr` to your encryption engine's physical register address and `mek_size` (typically 64) in your ROM board setup.
 3. **Configure Kernel `KernelConfig`**: Implement `KernelConfig` or use the common `RuntimeOcpLockPlatform` in your board configuration.
 4. **Instantiate OTP Capsule**: In `platforms/<board>/runtime/src/board.rs`, read `handoff.rom.ocp_lock.hek_state`, instantiate `OcpLockContext`, and pass it to `OtpComponent`.
-5. **Implement `RuntimeConfig`**: In userspace `main.rs`, define your `RuntimeConfig` providing a 20-byte serial number without leading zeros and enabling `ekp_mode_active` if desired.
+5. **Implement `RuntimeConfig`**: In userspace `main.rs`, define your `RuntimeConfig` providing a 20-byte serial number without leading zeros. `ekp_allowed` is no longer a runtime-config item; the requester supplies it in each report request.
 6. **Register Mailbox Handlers**: In `caliptra_cmd_handler`, delegate the OCP LOCK commands to `OcpLock` methods with `CaliptraDpeSigner`.
 7. **Verify with Integration Tests**: Run `cargo test -p caliptra-mcu-tests-integration runtime::test_ocp_lock` to validate end-to-end rotation, endorsement certificates, and attestation reports.
 

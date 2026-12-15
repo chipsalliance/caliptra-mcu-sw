@@ -719,10 +719,11 @@ pub trait CaliptraCmdHandler {
         alloc: &Alloc,
         nonce: &[u8; 32],
         sek_state: SekState,
+        ekp_allowed: bool,
         algorithm: EndorsementAlgorithm,
         report_buf: &mut [u8],
     ) -> CaliptraCmdResult<usize> {
-        let _ = (alloc, nonce, sek_state, algorithm, report_buf);
+        let _ = (alloc, nonce, sek_state, ekp_allowed, algorithm, report_buf);
         Err(CaliptraCompletionCode::UnsupportedOperation)
     }
 
