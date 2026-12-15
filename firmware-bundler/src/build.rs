@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Result};
+use caliptra_mcu_hw_revision::Capability;
 use caliptra_mcu_tbf_header::TbfHeader;
 
 use crate::manifest::RuntimeVariant;
@@ -29,6 +30,14 @@ const ROM_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all --remove-section=.
 const KERNEL_OBJCOPY_FLAGS: &str =
     "--strip-sections --strip-all --remove-section .apps --remove-section .attributes";
 const APP_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all";
+
+/// Extra rustc flags for a ROM built for a hardware revision with the `rom-patching` capability.
+///
+/// `-align-all-functions=2` gives every function compiled from source a 4-byte aligned entry, so
+/// the NA4 PMP entry that redirects a patched function covers exactly the function's first
+/// instruction word. The precompiled `compiler_builtins` functions (`memcpy`, `memmove`, `memset`,
+/// `memcmp`) stay 2-byte aligned, so a patch builder must refuse them as targets.
+const ROM_PATCHING_RUSTFLAGS: &str = "-Cllvm-args=-align-all-functions=2";
 const RUNTIME_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all";
 
 fn user_app_defmt_log_level(features: &Option<String>) -> Option<&'static str> {
@@ -346,10 +355,12 @@ impl<'a> BuildPass<'a> {
             .rom
             .as_ref()
             .is_some_and(|rom| rom.name == app.name);
-        if let (true, Some(flags)) = (is_rom, &self.build_args.rom_rustflags) {
-            let (var, value) = merged_rustflags(&self.manifest.platform.tuple, flags, |name| {
-                std::env::var(name).ok()
-            });
+        if is_rom && revision.supports(Capability::RomPatching) {
+            let (var, value) = merged_rustflags(
+                &self.manifest.platform.tuple,
+                ROM_PATCHING_RUSTFLAGS,
+                |name| std::env::var(name).ok(),
+            );
             cmd.env(var, value);
         }
 
@@ -395,7 +406,7 @@ mod tests {
     use super::*;
 
     const TUPLE: &str = "riscv32imc-unknown-none-elf";
-    const FLAGS: &str = "-Cllvm-args=-align-all-functions=2";
+    const FLAGS: &str = ROM_PATCHING_RUSTFLAGS;
 
     fn merge(vars: &[(&str, &str)]) -> (String, String) {
         merged_rustflags(TUPLE, FLAGS, |name| {

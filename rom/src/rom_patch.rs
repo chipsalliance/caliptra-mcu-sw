@@ -26,9 +26,9 @@ Abstract:
     - define the `rom_patch_funcs` window (patch SRAM base + 0x48, and its
       capacity) in its firmware-bundler manifest, which gives the linker
       symbols `PATCH_FUNCS_START` and `PATCH_FUNCS_LENGTH`;
-    - build its ROM with the 4-byte function alignment flag (see
-      `builder/src/rom.rs`), so that one NA4 PMP entry covers the first
-      instruction word of a redirected function;
+    - build its ROM with the firmware bundler, which adds the 4-byte function
+      alignment flag (see `firmware-bundler/src/build.rs`), so that one NA4
+      PMP entry covers the first instruction word of a redirected function;
     - define `MCU_MEMORY_MAP` (see `rom.rs`). Its `mci_offset` and
       `rom_offset` are read at run time, also by the assembly below.
 
