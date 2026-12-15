@@ -28,7 +28,7 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 fn linked_apps_follow_allocated_tbf_chain() {
     let temp = tempfile::Builder::new()
         .prefix("bundle-chain-")
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .tempdir()
         .unwrap();
     let common = Common::new_for_test(temp.path().to_path_buf());
     std::fs::write(
