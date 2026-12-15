@@ -1901,22 +1901,21 @@ mod tests {
 
     #[test]
     fn registered_runtimes_are_named_cargo_features() {
-        for (manifest, runtime_features) in [
+        for (contents, runtime_features) in [
             (
-                "platforms/emulator/runtime/Cargo.toml",
+                include_str!("../../platforms/emulator/runtime/Cargo.toml"),
                 crate::features::EMULATOR_RUNTIME_TEST_FEATURES,
             ),
             (
-                "platforms/emulator/runtime/Cargo.toml",
+                include_str!("../../platforms/emulator/runtime/Cargo.toml"),
                 crate::features::RELEASE_RUNTIME_TEST_FEATURES,
             ),
             (
-                "platforms/fpga/runtime/Cargo.toml",
+                include_str!("../../platforms/fpga/runtime/Cargo.toml"),
                 crate::features::FPGA_RUNTIME_TEST_FEATURES,
             ),
         ] {
-            let contents = std::fs::read_to_string(PROJECT_ROOT.join(manifest)).unwrap();
-            let manifest: toml::Value = toml::from_str(&contents).unwrap();
+            let manifest: toml::Value = toml::from_str(contents).unwrap();
             let features = manifest["features"].as_table().unwrap();
             for feature in runtime_features {
                 assert!(
