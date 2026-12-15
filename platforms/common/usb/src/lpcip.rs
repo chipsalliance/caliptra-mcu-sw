@@ -586,6 +586,15 @@ impl LpcipUsbDriver {
             }
             return Ok(UsbPoll::BusReset);
         }
+        // SETUP is also asserted for hardware-owned OCP traffic. Only EP0 OUT
+        // INTSTAT hands it to firmware; leave EP0 buffers and SETUP untouched otherwise.
+        if command & DevcmdstatT::Setup::SET.value != 0
+            && self.params.registers.dev0_csr_intstat.get()
+                & usb_combo::bits::IntstatT::Ep0out::SET.value
+                == 0
+        {
+            return Ok(UsbPoll::Idle);
+        }
         // A new SETUP may arrive after the previous status ACK but before polling.
         // Only an IN-completion interrupt proves that the deferred action committed.
         let event = match self.stage {
