@@ -321,7 +321,7 @@ Queries metadata about a specific firmware image.
 | 48 | 4 | Reserved | For future use |
 
 #### 3. Image Download Request
-Initiates download of a firmware image. The image is transferred in chunks. The MCU ROM and BootSourceProvider should share a fixed CHUNK_SIZE configuration to indicate the maximum number of bytes that can be transferred in a chunk.
+Initiates download of a firmware image. The image is transferred in chunks. The MCU ROM and BootSourceProvider share a fixed CHUNK_SIZE (`MAX_IMAGE_CHUNK_SIZE` in the `boot-source-protocol` crate, currently 1024 bytes) that indicates the maximum number of bytes that can be transferred in a chunk.
 
 **Request Packet:**
 
@@ -340,7 +340,7 @@ Initiates download of a firmware image. The image is transferred in chunks. The 
 | 1 | 1 | Status | 0x00=Success, non-zero=Error |
 | 2 | 2 | Sequence Number | For ordered delivery |
 | 4 | 4 | Offset | Current byte offset in image |
-| 8 | 4 | Chunk Size | Size of data in this chunk. If value is less than CHUNK_SIZE, then this is the last chunk. |
+| 8 | 4 | Chunk Size | Size of data in this chunk, at most CHUNK_SIZE. Chunks may be shorter (including zero-length); the transfer is complete once Image Size bytes from the metadata response have been received. |
 | 12 | N | Image Data | Chunk payload (size = Chunk Size field) |
 
 #### 4. Chunk Acknowledgment

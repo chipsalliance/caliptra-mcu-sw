@@ -306,7 +306,7 @@ pub fn handle_chunk_ack<'a, M: NetworkMailbox<'a>>(
     let o = offset.get();
 
     // Read available data from the TFTP buffer.
-    let mut chunk_buf = [0u8; 4096];
+    let mut chunk_buf = [0u8; MAX_IMAGE_CHUNK_SIZE];
     let chunk_max = max_chunk_size.min(chunk_buf.len());
     let chunk_len = network::take_tftp_chunk(&mut chunk_buf[..chunk_max]);
 
@@ -360,7 +360,7 @@ pub fn send_next_chunk<'a, M: NetworkMailbox<'a>>(
     let s = seq.get();
     let o = offset.get();
 
-    let mut chunk_buf = [0u8; 4096];
+    let mut chunk_buf = [0u8; MAX_IMAGE_CHUNK_SIZE];
     let chunk_max = max_chunk_size.min(chunk_buf.len());
     let chunk_len = network::take_tftp_chunk(&mut chunk_buf[..chunk_max]);
 

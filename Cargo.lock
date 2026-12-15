@@ -2008,6 +2008,7 @@ version = "0.1.0"
 name = "caliptra-mcu-network-rom"
 version = "0.1.0"
 dependencies = [
+ "boot-source-protocol",
  "caliptra-mcu-network-app-boot-source",
  "caliptra-mcu-network-app-rom-test",
  "caliptra-mcu-network-config",

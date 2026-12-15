@@ -10,7 +10,7 @@ use core::cell::Cell;
 use caliptra_mcu_boot_source_protocol::messages::{
     ChunkAck, ChunkAckFlags, FinalizeRequest, ImageChunkHeader, ImageDownloadRequest,
     ImageMetadataRequest, ImageMetadataResponse, InitiateBootRequest, InitiateBootResponse, Status,
-    CALIPTRA_FMC_RT_IDENTIFIER, MCU_RT_IDENTIFIER, SOC_MANIFEST_IDENTIFIER,
+    CALIPTRA_FMC_RT_IDENTIFIER, MAX_IMAGE_CHUNK_SIZE, MCU_RT_IDENTIFIER, SOC_MANIFEST_IDENTIFIER,
 };
 use caliptra_mcu_network_hil::network_mbox::{
     NetworkMailbox, NetworkMailboxClient, NetworkMboxError, NetworkMboxStatus,
@@ -29,8 +29,8 @@ const NETWORK_OP_TIMEOUT_SECS: u64 = 30;
 /// Timeout in cycles for any single network operation.
 const NETWORK_OP_TIMEOUT_CYCLES: u64 = CLOCK_FREQ_HZ * NETWORK_OP_TIMEOUT_SECS;
 
-/// Maximum response size in dwords. Must fit ImageChunkHeader (12) + max payload (1024).
-const MAX_RESP_DW: usize = 276;
+/// Maximum response size in dwords, sized for the largest response: a full ImageChunk.
+const MAX_RESP_DW: usize = (ImageChunkHeader::SIZE + MAX_IMAGE_CHUNK_SIZE).div_ceil(4);
 
 /// Internal state for tracking the current protocol phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub struct NetworkImageProvider<'a, M: NetworkMailbox<'a>> {
     /// Identifier of the current download.
     identifier: Cell<u32>,
     /// Buffer for the latest received chunk payload.
-    chunk_buf: core::cell::UnsafeCell<[u8; 1024]>,
+    chunk_buf: core::cell::UnsafeCell<[u8; MAX_IMAGE_CHUNK_SIZE]>,
     /// Number of valid bytes in chunk_buf.
     chunk_len: Cell<usize>,
     /// Offset into chunk_buf that has been consumed by `next_bytes`.
@@ -85,7 +85,7 @@ impl<'a, M: NetworkMailbox<'a>> NetworkImageProvider<'a, M> {
             initiated: Cell::new(false),
             download_started: Cell::new(false),
             identifier: Cell::new(0),
-            chunk_buf: core::cell::UnsafeCell::new([0u8; 1024]),
+            chunk_buf: core::cell::UnsafeCell::new([0u8; MAX_IMAGE_CHUNK_SIZE]),
             chunk_len: Cell::new(0),
             chunk_consumed: Cell::new(0),
             had_error: Cell::new(false),
@@ -243,11 +243,11 @@ impl<'a, M: NetworkMailbox<'a>> NetworkImageProvider<'a, M> {
     /// # Safety
     /// Safe in bare-metal single-threaded context.
     #[allow(clippy::mut_from_ref)]
-    fn chunk_buf_mut(&self) -> &mut [u8; 1024] {
+    fn chunk_buf_mut(&self) -> &mut [u8; MAX_IMAGE_CHUNK_SIZE] {
         unsafe { &mut *self.chunk_buf.get() }
     }
 
-    fn chunk_buf_ref(&self) -> &[u8; 1024] {
+    fn chunk_buf_ref(&self) -> &[u8; MAX_IMAGE_CHUNK_SIZE] {
         unsafe { &*self.chunk_buf.get() }
     }
 }
@@ -270,7 +270,7 @@ impl<'a, M: NetworkMailbox<'a>> NetworkMailboxClient for NetworkImageProvider<'a
         rx_buf: &'static mut [u32],
         dlen: usize,
     ) {
-        let copy_len = dlen.min(MAX_RESP_DW * 4);
+        let copy_len = dlen.min(MAX_RESP_DW * 4).min(rx_buf.len() * 4);
         let dw_len = copy_len.div_ceil(4);
         let mut local_dw = [0u32; MAX_RESP_DW];
         for i in 0..dw_len {
@@ -508,6 +508,7 @@ mod tests {
     use super::*;
     use core::cell::RefCell;
     use std::boxed::Box;
+    use std::vec;
 
     #[derive(Default)]
     struct MockMailbox<'a> {
@@ -586,15 +587,23 @@ mod tests {
 
     #[test]
     fn malformed_chunk_responses_fail_without_publishing_stale_data() {
-        for (advertised, supplied) in [(4, 3), (1025, 0)] {
+        const MAX: usize = MAX_IMAGE_CHUNK_SIZE;
+        // (advertised chunk_size, supplied payload bytes, rx buffer dwords)
+        for (advertised, supplied, rx_dw) in [
+            (4, 3, MAX_RESP_DW),
+            (MAX + 1, 0, MAX_RESP_DW),
+            (MAX, MAX - 1, MAX_RESP_DW),
+            // dlen claims more than the mailbox buffer holds.
+            (MAX, MAX, 4),
+        ] {
             let mbox = MockMailbox::default();
             let provider = NetworkImageProvider::new(&mbox, &[]);
             provider.phase.set(Phase::WaitImageChunk);
             provider.chunk_buf_mut().fill(0xa5);
             provider.bytes_received.set(8);
             provider.last_seq.set(2);
-            let header = ImageChunkHeader::new(3, 8, advertised);
-            let response = Box::leak(Box::new([0u32; 4]));
+            let header = ImageChunkHeader::new(3, 8, advertised as u32);
+            let response = Box::leak(vec![0u32; rx_dw].into_boxed_slice());
             response.as_mut_bytes()[..ImageChunkHeader::SIZE].copy_from_slice(header.as_bytes());
             provider.response_received(
                 NetworkMboxTargetStatus {
@@ -648,6 +657,45 @@ mod tests {
             let mut data = [0u8; 3];
             assert_eq!(provider.next_bytes(&mut data[..payload.len()]), Ok(()));
             assert_eq!(&data[..payload.len()], payload);
+            assert_eq!(mbox.restores.get(), 1);
+        }
+    }
+
+    #[test]
+    fn full_size_chunk_is_accepted_and_oversized_dlen_clamped() {
+        let payload = [0x5a; MAX_IMAGE_CHUNK_SIZE];
+        let exact_len = ImageChunkHeader::SIZE + MAX_IMAGE_CHUNK_SIZE;
+        // (rx buffer dwords, dlen)
+        for (rx_dw, dlen) in [
+            (MAX_RESP_DW, exact_len),
+            (MAX_RESP_DW + 4, (MAX_RESP_DW + 4) * 4),
+        ] {
+            let mbox = MockMailbox::default();
+            let provider = NetworkImageProvider::new(&mbox, &[]);
+            provider.phase.set(Phase::WaitImageChunk);
+            let header = ImageChunkHeader::new(1, 0, MAX_IMAGE_CHUNK_SIZE as u32);
+            let response = Box::leak(vec![0xffff_ffffu32; rx_dw].into_boxed_slice());
+            let len = header
+                .write_to_buf(&payload, response.as_mut_bytes())
+                .unwrap();
+            assert_eq!(len, exact_len);
+            provider.response_received(
+                NetworkMboxTargetStatus {
+                    status: NetworkMboxStatus::CmdComplete,
+                    done: true,
+                },
+                response,
+                dlen,
+            );
+
+            assert_eq!(
+                provider.poll_until_phase_change(Phase::WaitImageChunk),
+                Ok(())
+            );
+            assert_eq!(provider.chunk_len.get(), MAX_IMAGE_CHUNK_SIZE);
+            assert_eq!(provider.bytes_loaded(), MAX_IMAGE_CHUNK_SIZE);
+            assert_eq!(provider.last_seq.get(), 1);
+            assert_eq!(provider.chunk_buf_ref(), &payload);
             assert_eq!(mbox.restores.get(), 1);
         }
     }
