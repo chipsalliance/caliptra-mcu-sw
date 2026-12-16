@@ -161,6 +161,11 @@ pub struct EmulatorArgs {
     #[arg(long)]
     pub i3c_port: Option<u16>,
 
+    /// Boot from the images that an external Recovery Agent sends over the
+    /// I3C socket, instead of running the built-in BMC. Requires `--i3c-port`.
+    #[arg(long, default_value_t = false)]
+    pub external_bmc: bool,
+
     /// Device lifecycle value (0=Unprovisioned, 1=Manufacturing, 2=Reserved, 3=Production).
     #[arg(long, value_parser = maybe_hex::<u32>, default_value_t = DeviceLifecycle::Production as u32)]
     pub device_security_state: u32,
@@ -361,6 +366,26 @@ impl Emulator {
         let test_feature = cli.test_feature.as_deref().unwrap_or("");
         let is_flash_based_boot = cli.flash_based_boot || test_feature == "test-flash-based-boot";
 
+        if cli.external_bmc {
+            // The socket serves one client at a time, and the streaming boot
+            // PLDM daemon stays connected to it.
+            let problem = if cli.i3c_port.is_none() {
+                Some("needs an I3C port")
+            } else if is_flash_based_boot {
+                Some("cannot be used with flash-based boot")
+            } else if cli.streaming_boot.is_some() {
+                Some("cannot be used with a streaming boot package")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("External BMC mode {problem}"),
+                ));
+            }
+        }
+
         // Configure stub warnings based on CLI flag
         caliptra_mcu_emulator_registers_generated::stub_warnings::set_stub_warnings(
             cli.stub_warnings,
@@ -442,7 +467,7 @@ impl Emulator {
             None
         };
 
-        let use_mcu_recovery_interface = is_flash_based_boot;
+        let use_mcu_recovery_interface = is_flash_based_boot || cli.external_bmc;
 
         let (mut caliptra_cpu, soc_to_caliptra, _, ext_mci) = start_caliptra(StartCaliptraArgs {
             rom: BytesOrPath::Path(cli.caliptra_rom),
@@ -653,6 +678,7 @@ impl Emulator {
         );
 
         let i3c_dynamic_address = i3c.get_dynamic_address().unwrap();
+        let i3c_recovery_address: u8 = i3c.get_recovery_address().unwrap().into();
 
         let doe_event_irq = pic.register_irq(McuRootBus::DOE_MBOX_EVENT_IRQ);
         let doe_mbox_periph = DoeMboxPeriph::default();
@@ -1008,8 +1034,17 @@ impl Emulator {
         cpu.register_events();
 
         let mut bmc;
-        if is_flash_based_boot {
+        if use_mcu_recovery_interface {
             println!("Emulator is using MCU recovery interface");
+            if cli.external_bmc {
+                if i3c_controller_join_handle.is_none() {
+                    i3c_controller_join_handle = Some(i3c_controller.start());
+                }
+                println!(
+                    "Waiting for a Recovery Agent at I3C address {i3c_recovery_address:#04x} on port {}",
+                    cli.i3c_port.unwrap()
+                );
+            }
             bmc = None;
             let (caliptra_event_sender, caliptra_event_receiver) = caliptra_cpu.register_events();
             let (mcu_event_sender, mcu_event_receiver) = cpu.register_events();

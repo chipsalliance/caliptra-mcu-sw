@@ -20,6 +20,7 @@ mod emu_ctrl;
 mod flash_ctrl;
 mod i3c;
 pub(crate) mod i3c_protocol;
+mod i3c_recovery;
 mod lc_ctrl;
 mod mci;
 mod mcu_mbox0;

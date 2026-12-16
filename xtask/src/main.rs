@@ -62,6 +62,16 @@ enum Commands {
         #[arg(long)]
         i3c_port: Option<u16>,
 
+        /// Wait for an external BMC to send the recovery images over the I3C
+        /// socket, instead of running the built-in one
+        #[arg(
+            long,
+            default_value_t = false,
+            requires = "i3c_port",
+            conflicts_with_all = ["streaming_boot", "flash_image"]
+        )]
+        external_bmc: bool,
+
         /// Features to build runtime with
         #[arg(long)]
         features: Vec<String>,

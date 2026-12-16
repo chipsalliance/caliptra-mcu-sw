@@ -409,6 +409,9 @@ impl McuHwModel for ModelFpgaRealtime {
         Self: Sized,
     {
         println!("ModelFpgaRealtime::new_unbooted");
+        if params.external_bmc {
+            bail!("the FPGA model does not support an external BMC");
+        }
 
         // Install per-instance emulator state on this thread BEFORE any
         // worker thread is spawned below (start_i3c_socket etc. spawn via

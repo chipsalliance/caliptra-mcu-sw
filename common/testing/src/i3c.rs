@@ -153,14 +153,17 @@ bitfield! {
     u16, data_length, set_data_length: 63, 48;
 }
 
+/// `ResponseDescriptor::err_status` of a transfer that the target NACKed.
+pub const RESPONSE_ERR_NACK: u8 = 5;
+
 bitfield! {
     #[derive(Clone, Copy, Default, FromBytes, IntoBytes)]
     pub struct ResponseDescriptor(u32);
     impl Debug;
 
     pub u16, data_length, set_data_length: 15, 0;
-    u8, tid, set_tid: 27, 24;
-    u8, err_status, set_err_status: 31, 28;
+    pub u8, tid, set_tid: 27, 24;
+    pub u8, err_status, set_err_status: 31, 28;
 }
 
 #[derive(Clone, Debug)]
@@ -207,6 +210,11 @@ impl From<I3cTcriCommand> for u64 {
 impl I3cTcriCommand {
     pub fn is_read(&self) -> bool {
         u64::from(self.clone()) & (1 << 29) != 0
+    }
+
+    /// Transaction ID, echoed in the response descriptor.
+    pub fn tid(&self) -> u8 {
+        ((u64::from(self.clone()) >> 3) & 0xf) as u8
     }
 
     pub fn raw_data_len(&self) -> usize {
