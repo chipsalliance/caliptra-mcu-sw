@@ -185,6 +185,72 @@ payloads for integrity checking. The CRC is computed over:
 
 The CRC uses the standard CRC-8/SMBUS algorithm (polynomial `0x07`, init `0x00`).
 
+## Recovery Target
+
+The I3C core has a second target, the virtual target, which gives a Recovery
+Agent (the BMC) access to the OCP Recovery registers. The emulator models it at
+address `0x09`; the MCTP target is at `0x08`.
+
+On the FPGA, the hardware model's built-in BMC sends the images to the virtual
+target in I3C transfers. An external agent cannot do this yet, because the FPGA
+model ignores the address of a command from the I3C socket and sends it to the
+MCTP target.
+
+The messages use the I3C framing of the OCP Recovery commands, with the same
+CRC-8 as MCTP:
+
+- **Command write**: a private write of `command`, the 16-bit little-endian
+  payload length, the payload and the CRC.
+- **Command read**: a private write of `command` and the CRC, then a private
+  read that returns the 16-bit length, the payload and the CRC. Use
+  `data_length = 0` to read the whole answer.
+
+A private read without a valid command read before it returns no data and
+`err_status = 5` (NACK). Errors in a command are reported in the protocol error
+byte of `DEVICE_STATUS` until the next command. Writes get no response.
+
+The emulator connects the registers to Caliptra when it runs with
+`--external-bmc`, which disables the built-in BMC:
+
+```bash
+cargo xtask runtime --external-bmc --i3c-port 65500
+```
+
+This prints the paths of the three images to send, in order.
+
+### Booting with OpenBMC
+
+```bash
+cargo xtask runtime --openbmc
+```
+
+This boots the emulator with OpenBMC's `ocp-recovery-tool` as the BMC. The tool
+runs as a host process and sends the images over the I3C socket. The emulator
+keeps running afterwards.
+
+The tool is built from the `caliptra-ocp-recovery` branch of
+[swenson/openbmc](https://github.com/swenson/openbmc/tree/caliptra-ocp-recovery),
+which is OpenBMC's `phosphor-bmc-code-mgmt` with:
+
+- the [`libocp` series proposed to OpenBMC](https://gerrit.openbmc.org/q/topic:ocp-fw-recovery)
+- FIFO support for it, based on ASPEED's patches
+- a transport for the emulator's I3C socket
+
+Each run fetches the head of the branch into `target/openbmc/src`. It needs
+`git` and a compiler with C++23 support: g++ 14 or later, or the one in `CXX`.
+
+To use the tool by itself, build it and start the emulator with
+`--external-bmc`:
+
+```bash
+cargo xtask openbmc-build
+target/openbmc/ocp-recovery-tool --emulator-port 65500 GetDeviceStatus
+```
+
+The emulated recovery FIFO accepts a whole image, so this does not exercise the
+tool's flow control. The I3C socket serves one client at a time; MCTP clients
+can connect after the recovery.
+
 ## Typical Flows
 
 ### Private Write
