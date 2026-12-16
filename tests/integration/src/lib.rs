@@ -768,10 +768,17 @@ mod test {
 
     pub fn start_runtime_hw_model(params: TestParams) -> DefaultHwModel {
         let ram_seed_features;
-        let params = if caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
+        let ram_logging = caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
             == caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
-            && params.seeded_log_entries.is_some()
-        {
+            || matches!(
+                params.feature,
+                Some(
+                    "test-mctp-vdm-cmds-ram"
+                        | "test-mcu-mbox-cmds-ram"
+                        | "test-defmt-logging-release-ram"
+                )
+            );
+        let params = if ram_logging && params.seeded_log_entries.is_some() {
             assert_eq!(
                 params.seeded_log_entries.unwrap(),
                 caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES,
@@ -782,9 +789,15 @@ mod test {
                 "RAM test seeding requires a runtime built with test-log-ram-seed"
             );
             ram_seed_features = match params.feature {
-                Some("test-mctp-vdm-cmds") => "test-mctp-vdm-cmds-ram".to_string(),
-                Some("test-mcu-mbox-cmds") => "test-mcu-mbox-cmds-ram".to_string(),
-                Some("test-defmt-logging-release") => "test-defmt-logging-release-ram".to_string(),
+                Some("test-mctp-vdm-cmds" | "test-mctp-vdm-cmds-ram") => {
+                    "test-mctp-vdm-cmds-ram".to_string()
+                }
+                Some("test-mcu-mbox-cmds" | "test-mcu-mbox-cmds-ram") => {
+                    "test-mcu-mbox-cmds-ram".to_string()
+                }
+                Some("test-defmt-logging-release" | "test-defmt-logging-release-ram") => {
+                    "test-defmt-logging-release-ram".to_string()
+                }
                 Some(feature) if !feature.is_empty() => format!("{feature},test-log-ram-seed"),
                 _ => "test-log-ram-seed".to_string(),
             };

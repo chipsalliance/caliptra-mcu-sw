@@ -153,7 +153,8 @@ pub(crate) async fn async_main() {
         feature = "test-defmt-logging-vdm-ram",
         feature = "test-mctp-vdm-cmds-ram",
         feature = "test-mcu-mbox-cmds-ram",
-        feature = "test-defmt-logging-release-ram"
+        feature = "test-defmt-logging-release-ram",
+        feature = "test-defmt-logging-release-ram-roundtrip"
     ))]
     assert_eq!(
         caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM,

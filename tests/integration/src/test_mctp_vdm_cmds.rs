@@ -424,8 +424,9 @@ pub mod test {
         #[cfg(feature = "fpga_realtime")]
         {
             use caliptra_mcu_config_fpga::flash::LOGGING_PARTITION;
-            let entries = if caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
-                == caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
+            let entries = if feature == "test-mctp-vdm-cmds-ram"
+                || caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
+                    == caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
             {
                 &[][..]
             } else {
@@ -489,6 +490,11 @@ pub mod test {
     #[test]
     fn test_mctp_vdm_cmds() {
         start_vdm_test("test-mctp-vdm-cmds", LevelFilter::Info, false);
+    }
+
+    #[test]
+    fn test_mctp_vdm_cmds_ram() {
+        start_vdm_test("test-mctp-vdm-cmds-ram", LevelFilter::Info, false);
     }
 
     #[test]

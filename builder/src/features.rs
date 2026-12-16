@@ -111,6 +111,7 @@ pub const RELEASE_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-flash-based-boot",
     "test-defmt-logging-release",
     "test-defmt-logging-release-ram",
+    "test-defmt-logging-release-ram-roundtrip",
 ];
 
 /// ROM-only test features that need a prebuilt ROM but no custom runtime.
