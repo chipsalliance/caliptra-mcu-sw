@@ -25,9 +25,8 @@ use caliptra_image_gen::{
 use caliptra_image_types::{
     FwVerificationPqcKeyType, ImageBundle, ImageManifest, ImageRevision, IMAGE_MANIFEST_BYTE_SIZE,
 };
-use caliptra_mcu_flash_image::{
-    MCU_RT_IDENTIFIER, OWNER_MEASUREMENT_POLICY_IDENTIFIER, O_AUTH_KEY_ID, V_AUTH_KEY_ID,
-};
+pub use caliptra_mcu_flash_image::MCU_RT_IDENTIFIER;
+use caliptra_mcu_flash_image::{OWNER_MEASUREMENT_POLICY_IDENTIFIER, O_AUTH_KEY_ID, V_AUTH_KEY_ID};
 use hex::ToHex;
 use std::{
     collections::HashSet,
@@ -53,6 +52,16 @@ const FPGA_MCU_STAGING_ADDR: u64 = {
     assert!(end - start >= FPGA_MAX_MCU_FW_SIZE);
     end - FPGA_MAX_MCU_FW_SIZE
 };
+
+/// Maximum valid MCU Runtime SVN encoded in the MCU Runtime IME `flags[23:16]`.
+pub const MAX_MCU_RUNTIME_SVN: u32 = 128;
+const MCU_RUNTIME_SVN_SHIFT: u32 = 16;
+const MCU_RUNTIME_SVN_MASK: u32 = 0xFF;
+
+/// Extracts the MCU Runtime SVN encoded in `ImageMetadataFlags` bits `[23:16]`.
+pub const fn mcu_runtime_svn_from_flags(flags: u32) -> u32 {
+    (flags >> MCU_RUNTIME_SVN_SHIFT) & MCU_RUNTIME_SVN_MASK
+}
 
 /// Default SHA-384 test vendor authorization-key digest, derived from
 /// label "caliptra-mcu-test-vendor-authorization-keys".
@@ -147,6 +156,7 @@ pub struct CaliptraBuilder {
     owner_soc_images: Option<Vec<ImageCfg>>,
     mcu_image_cfg: Option<ImageCfg>,
     soc_manifest_svn: Option<u32>,
+    mcu_runtime_svn: Option<u32>,
     owner_manifest_svn: Option<u32>,
     target_dir: Option<PathBuf>,
     vendor: String,
@@ -182,6 +192,7 @@ impl CaliptraBuilder {
             owner_soc_images: args.owner_soc_images.clone(),
             mcu_image_cfg: args.mcu_image_cfg.clone(),
             soc_manifest_svn: args.soc_manifest_svn,
+            mcu_runtime_svn: args.mcu_runtime_svn,
             owner_manifest_svn: args.owner_manifest_svn,
             target_dir: args.target_dir.clone(),
             vendor: args
@@ -688,6 +699,11 @@ impl CaliptraBuilder {
         Ok(self.owner_auth_manifest.clone().unwrap())
     }
 
+    pub fn set_mcu_runtime_svn(&mut self, svn: Option<u32>) {
+        self.mcu_runtime_svn = svn;
+        self.soc_manifest = None;
+    }
+
     pub fn replace_manifest_config(
         &mut self,
         metadata: Vec<ImageCfg>,
@@ -710,6 +726,31 @@ impl CaliptraBuilder {
             let _ = self.get_caliptra_fw()?;
         }
         Ok(self.vendor_pk_hash.as_ref().unwrap())
+    }
+
+    fn encode_mcu_runtime_svn_for_revision(
+        flags: &mut ImageMetadataFlags,
+        svn: Option<u32>,
+        revision: caliptra_mcu_hw_revision::HardwareRevision,
+    ) -> Result<()> {
+        if let Some(svn) = svn {
+            if !revision.supports(caliptra_mcu_hw_revision::Capability::McuRtSvnFuse) {
+                bail!(
+                    "MCU runtime SVN is not supported on hardware revision {}",
+                    revision
+                );
+            }
+            if svn > MAX_MCU_RUNTIME_SVN {
+                bail!(
+                    "MCU runtime SVN {} exceeds maximum {}",
+                    svn,
+                    MAX_MCU_RUNTIME_SVN
+                );
+            }
+            flags.0 = (flags.0 & !(MCU_RUNTIME_SVN_MASK << MCU_RUNTIME_SVN_SHIFT))
+                | ((svn & MCU_RUNTIME_SVN_MASK) << MCU_RUNTIME_SVN_SHIFT);
+        }
+        Ok(())
     }
 
     fn get_mcu_manifest_metadata(
@@ -757,6 +798,11 @@ impl CaliptraBuilder {
             }
         };
         flags.set_exec_bit(cfg.exec_bit);
+        Self::encode_mcu_runtime_svn_for_revision(
+            &mut flags,
+            self.mcu_runtime_svn,
+            crate::hardware_revision()?,
+        )?;
 
         Ok(AuthManifestImageMetadata {
             fw_id: cfg.image_id,
@@ -2287,6 +2333,72 @@ mod tests {
         );
         assert_eq!(req.requests.vendor_imc_signatures.digest_sha384.len(), 96);
         assert_eq!(req.requests.owner_imc_signatures.digest_sha384.len(), 96);
+    }
+
+    #[test]
+    fn test_mcu_runtime_svn_flag_encoding_and_validation() {
+        use caliptra_mcu_hw_revision::HardwareRevision::{Latest, V2_1};
+
+        for svn in [0, 1, 42, MAX_MCU_RUNTIME_SVN] {
+            let mut flags = ImageMetadataFlags(0);
+            flags.set_image_source(1);
+            flags.set_exec_bit(5);
+            CaliptraBuilder::encode_mcu_runtime_svn_for_revision(&mut flags, Some(svn), Latest)
+                .unwrap();
+            assert_eq!(flags.image_source(), 1);
+            assert_eq!(flags.exec_bit(), 5);
+            assert_eq!(mcu_runtime_svn_from_flags(flags.0), svn);
+            assert_eq!(flags.0 & !(0xFF << 16), (5 << 8) | 1);
+        }
+
+        let mut flags = ImageMetadataFlags(0);
+        let err = CaliptraBuilder::encode_mcu_runtime_svn_for_revision(
+            &mut flags,
+            Some(MAX_MCU_RUNTIME_SVN + 1),
+            Latest,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
+
+        CaliptraBuilder::encode_mcu_runtime_svn_for_revision(&mut flags, None, V2_1).unwrap();
+        let err = CaliptraBuilder::encode_mcu_runtime_svn_for_revision(&mut flags, Some(0), V2_1)
+            .unwrap_err();
+        assert!(err.to_string().contains("not supported"));
+    }
+
+    #[test]
+    fn test_unsigned_auth_manifest_encodes_independent_mcu_runtime_svn() {
+        let directory = tempdir().unwrap();
+        let firmware = directory.path().join("mcu.bin");
+        std::fs::write(&firmware, b"mcu runtime svn test firmware").unwrap();
+
+        let revision = crate::hardware_revision().unwrap();
+        let mcu_svn = revision
+            .supports(caliptra_mcu_hw_revision::Capability::McuRtSvnFuse)
+            .then_some(42);
+        let mut builder = CaliptraBuilder::new(&crate::CaliptraBuildArgs {
+            mcu_firmware: Some(firmware),
+            soc_manifest_svn: Some(7),
+            mcu_runtime_svn: mcu_svn,
+            target_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        });
+        let manifest_path = directory.path().join("mcu-svn-manifest.bin");
+        let (path, _) = builder
+            .get_unsigned_auth_manifest(manifest_path.to_str(), None)
+            .unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let manifest = AuthorizationManifest::read_from_bytes(&bytes).unwrap();
+        assert_eq!(manifest.preamble.svn, 7);
+        let mcu_ime = manifest.image_metadata_col.image_metadata_list
+            [..manifest.image_metadata_col.entry_count as usize]
+            .iter()
+            .find(|entry| entry.fw_id == MCU_RT_IDENTIFIER)
+            .unwrap();
+        assert_eq!(
+            mcu_runtime_svn_from_flags(mcu_ime.flags),
+            mcu_svn.unwrap_or(0)
+        );
     }
 
     #[test]

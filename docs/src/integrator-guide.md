@@ -188,19 +188,20 @@ decisions that must be made before enabling the feature.
 
 ### SVN ownership model
 
-MCU Runtime does not define a separate runtime SVN. Its running SVN is the SoC
-manifest SVN that Caliptra Core authenticates and binds into the MCU Runtime DPE
-context. The fuse-backed floor for this value is
-`CPTRA_CORE_SOC_MANIFEST_SVN`; Caliptra Core enforces it, but MCU ROM performs
-the OTP burn because Caliptra Core cannot write its own fuses.
+On 2.2 (`CALIPTRA_HW_REV=latest`), MCU Runtime carries an independent SVN
+(`0..=128`) in the MCU Runtime image metadata entry (`flags[23:16]`), enforced
+by Caliptra Core against the decoded `MCU_RUNTIME_SVN` OTP floor forwarded in
+`FUSE_SOC_MANIFEST_SVN[1]` and bound into the MCU Runtime DPE context. MCU ROM
+decodes the existing OTP counters and forwards the SoC, MCU Runtime, and owner
+floors as independent numeric values in `FUSE_SOC_MANIFEST_SVN[0]`, `[1]`, and
+`[2]`, leaving word `[3]` zero. Caliptra Runtime firmware SVN remains a
+separate bitmap.
 
-On 2.2 (`CALIPTRA_HW_REV=latest`), MCU ROM decodes the existing OTP counters
-and forwards the SoC and owner floors as independent numeric values in
-`FUSE_SOC_MANIFEST_SVN[0]` and `[2]`. Words `[1]` and `[3]` remain zero:
-this change does not enable an independent MCU Runtime floor. Caliptra
-Runtime firmware SVN remains a separate bitmap. The 2.1 bitmap/strap handoff
-is unchanged. See [Core register handoff on 2.2](svn.md#core-register-handoff-on-22)
-for the register allocation and activation rules.
+On 2.1, MCU Runtime reuses the SoC manifest SVN (`CPTRA_CORE_SOC_MANIFEST_SVN`)
+that Caliptra Core authenticates and binds into the MCU Runtime DPE context,
+and the bitmap/strap handoff is unchanged. See
+[Core register handoff on 2.2](svn.md#core-register-handoff-on-22) for the
+register allocation and activation rules.
 
 The 2.2 ROM also provisions named SOC_IFC configuration before
 `CPTRA_FUSE_WR_DONE`: `SS_OTP_FC_STATUS_CFG` carries the OTP status offset and
@@ -218,7 +219,7 @@ request floors for:
 |---|---|---|
 | `min_svn` | `MCU_COMPONENT_SVN_MANIFEST_MIN_SVN` | Anti-rollback for the manifest header itself. |
 | `caliptra_runtime_min_svn` | `CPTRA_CORE_RUNTIME_SVN` | Caliptra Runtime floor. ROM checks this against `FW_INFO.fw_svn` before burning. |
-| `soc_manifest_min_svn` | `CPTRA_CORE_SOC_MANIFEST_SVN` | SoC manifest / MCU Runtime floor. |
+| `soc_manifest_min_svn` | `CPTRA_CORE_SOC_MANIFEST_SVN` | SoC manifest floor (also MCU Runtime floor on 2.1). |
 | Per-entry `min_svn` | `SOC_IMAGE_MIN_SVN[i]` | Optional per-component SoC image floor. |
 
 ROM performs all anti-rollback and range checks described in the SVN
@@ -293,7 +294,7 @@ When adding storage for MCU-owned SVN fuses, integrators should:
 
 ### Field update workflow
 
-The preferred field workflow for SoC manifest / MCU Runtime SVN increments is a
+The preferred field workflow for SoC manifest (and 2.1 MCU Runtime) SVN increments is a
 signed firmware update containing an authenticated MCU Component SVN Manifest
 with the desired `soc_manifest_min_svn`. MCU ROM burns the requested floor in
 the firmware-boot reset path, or in the hitless-update reset path, after

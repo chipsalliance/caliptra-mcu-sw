@@ -16,6 +16,7 @@ pub enum Capability {
     MboxTargetDone,
     MboxStatusCompletion,
     NumericSvnFloors,
+    McuRtSvnFuse,
     NamedSocIfcConfig,
     DedicatedItrngConfig,
     VendorPkHashLockMasks,
@@ -33,6 +34,7 @@ impl Capability {
         Self::MboxTargetDone,
         Self::MboxStatusCompletion,
         Self::NumericSvnFloors,
+        Self::McuRtSvnFuse,
         Self::NamedSocIfcConfig,
         Self::DedicatedItrngConfig,
         Self::VendorPkHashLockMasks,
@@ -50,6 +52,7 @@ impl Capability {
             Self::MboxTargetDone => "mbox-target-done",
             Self::MboxStatusCompletion => "mbox-status-completion",
             Self::NumericSvnFloors => "numeric-svn-floors",
+            Self::McuRtSvnFuse => "mcu-rt-svn-fuse",
             Self::NamedSocIfcConfig => "named-soc-ifc-config",
             Self::DedicatedItrngConfig => "dedicated-itrng-config",
             Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
@@ -80,6 +83,7 @@ impl HardwareRevision {
                 Capability::OwnerPkHashRegisters,
                 Capability::MboxStatusCompletion,
                 Capability::NumericSvnFloors,
+                Capability::McuRtSvnFuse,
                 Capability::NamedSocIfcConfig,
                 Capability::DedicatedItrngConfig,
                 Capability::VendorPkHashLockMasks,
@@ -229,6 +233,7 @@ mod tests {
                 OwnerPkHashRegisters,
                 MboxStatusCompletion,
                 NumericSvnFloors,
+                McuRtSvnFuse,
                 NamedSocIfcConfig,
                 DedicatedItrngConfig,
                 VendorPkHashLockMasks,
@@ -250,6 +255,10 @@ mod tests {
             );
             assert_eq!(
                 revision.supports(NumericSvnFloors),
+                revision == HardwareRevision::Latest
+            );
+            assert_eq!(
+                revision.supports(McuRtSvnFuse),
                 revision == HardwareRevision::Latest
             );
             assert_eq!(

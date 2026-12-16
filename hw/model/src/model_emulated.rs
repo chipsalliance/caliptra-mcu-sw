@@ -1088,6 +1088,7 @@ impl SocManager for &mut ModelEmulated {
     }
 
     const SOC_IFC_ADDR: u32 = 0x3003_0000;
+    #[cfg(hw_rev = "2.1")]
     const SOC_IFC_TRNG_ADDR: u32 = 0x3003_0000;
     const SOC_MBOX_ADDR: u32 = 0x3002_0000;
 

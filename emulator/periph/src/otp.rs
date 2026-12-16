@@ -53,6 +53,7 @@ pub struct OtpArgs {
     pub vendor_pk_hash: Option<[u8; 48]>,
     pub vendor_pqc_type: Option<FwVerificationPqcKeyType>,
     pub soc_manifest_svn: Option<u8>,
+    pub mcu_runtime_svn: Option<u8>,
     pub soc_manifest_max_svn: Option<u8>,
     pub vendor_hashes_prod_partition: Option<Vec<u8>>,
     pub vendor_test_partition: Option<Vec<u8>>,
@@ -188,6 +189,28 @@ impl Otp {
                 let svn_bitmap = Self::svn_to_bitmap(soc_manifest_svn as u32);
                 let start = fuses::OTP_CPTRA_CORE_SOC_MANIFEST_SVN.byte_offset;
                 partitions[start..start + svn_bitmap.len()].copy_from_slice(&svn_bitmap);
+            }
+            if let Some(mcu_runtime_svn) = args.mcu_runtime_svn {
+                #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+                {
+                    if mcu_runtime_svn > 128 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("MCU runtime SVN {} exceeds maximum 128", mcu_runtime_svn),
+                        ));
+                    }
+                    let svn_bitmap = Self::svn_to_bitmap(mcu_runtime_svn as u32);
+                    let start = fuses::OTP_MCU_RUNTIME_SVN.byte_offset;
+                    partitions[start..start + svn_bitmap.len()].copy_from_slice(&svn_bitmap);
+                }
+                #[cfg(not(hw_capability = "mcu-rt-svn-fuse"))]
+                {
+                    let _ = mcu_runtime_svn;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "MCU runtime SVN fuse is not supported on this hardware revision",
+                    ));
+                }
             }
 
             if let Some(vendor_hashes_prod_partition) = args.vendor_hashes_prod_partition {
@@ -1394,5 +1417,51 @@ mod test {
         let read_hi = otp.read_dai_rdata_rf_direct_access_rdata_1();
         assert_eq!(read_lo, plaintext_lo, "DAI read lo should return plaintext");
         assert_eq!(read_hi, plaintext_hi, "DAI read hi should return plaintext");
+    }
+
+    #[test]
+    fn test_mcu_runtime_svn_otp_provisioning() {
+        let clock = Clock::new();
+        #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+        {
+            let otp = Otp::new(
+                &clock,
+                OtpArgs {
+                    mcu_runtime_svn: Some(37),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let start = fuses::OTP_MCU_RUNTIME_SVN.byte_offset;
+            let len = fuses::OTP_MCU_RUNTIME_SVN.byte_size;
+            assert_eq!(
+                &otp.partitions.borrow()[start..start + len],
+                &Otp::svn_to_bitmap(37)
+            );
+
+            let err = Otp::new(
+                &clock,
+                OtpArgs {
+                    mcu_runtime_svn: Some(129),
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("SVN > 128 should fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        #[cfg(not(hw_capability = "mcu-rt-svn-fuse"))]
+        {
+            let err = Otp::new(
+                &clock,
+                OtpArgs {
+                    mcu_runtime_svn: Some(1),
+                    ..Default::default()
+                },
+            )
+            .err()
+            .expect("MCU runtime SVN should be unsupported on 2.1");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 }

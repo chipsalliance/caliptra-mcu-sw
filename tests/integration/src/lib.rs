@@ -1103,6 +1103,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
     ) -> i32 {
@@ -1120,6 +1121,7 @@ mod test {
             caliptra_builder,
             hw_revision,
             fuse_soc_manifest_svn,
+            fuse_mcu_runtime_svn,
             fuse_soc_manifest_max_svn,
             fuse_vendor_test_partition,
         );
@@ -1142,6 +1144,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
     ) -> Command {
@@ -1338,6 +1341,13 @@ mod test {
                 emulator_args.extend([
                     "--fuse-soc-manifest-svn".to_string(),
                     soc_manifest_svn.to_string(),
+                ]);
+            }
+
+            if let Some(mcu_runtime_svn) = fuse_mcu_runtime_svn {
+                emulator_args.extend([
+                    "--fuse-mcu-runtime-svn".to_string(),
+                    mcu_runtime_svn.to_string(),
                 ]);
             }
 
@@ -1569,6 +1579,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
         primary_flash_file: Option<tempfile::NamedTempFile>,
@@ -1592,6 +1603,7 @@ mod test {
             caliptra_builder,
             hw_revision,
             fuse_soc_manifest_svn,
+            fuse_mcu_runtime_svn,
             fuse_soc_manifest_max_svn,
             fuse_vendor_test_partition,
         );
@@ -1732,6 +1744,7 @@ mod test {
             secondary_flash_path,
             Some(caliptra_builder),
             Some("2.1.0".to_string()),
+            None,
             None,
             None,
             None,
@@ -1919,6 +1932,7 @@ mod test {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(0, test);
 
@@ -2058,6 +2072,7 @@ mod test {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(0, test);
 
@@ -2087,6 +2102,7 @@ mod test {
             None,
             None,
             caliptra_builder,
+            None,
             None,
             None,
             None,
@@ -2137,6 +2153,7 @@ mod test {
             i3c_port,
             true,
             DeviceLifecycle::Production,
+            None,
             None,
             None,
             None,
