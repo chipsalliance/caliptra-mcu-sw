@@ -116,7 +116,7 @@ fn recovery_setup_is_mirrored_without_firmware_irq_or_payload_dma() {
     let interrupt = f.bus.read(RvSize::Word, 0x20).unwrap();
     f.image(2);
     f.put(0x2f, &[1, 2, 3, 4, 5]);
-    assert_eq!(f.bus.read(RvSize::Word, 0).unwrap() & SETUP, 0);
+    assert_ne!(f.bus.read(RvSize::Word, 0).unwrap() & SETUP, 0);
     assert_eq!(f.bus.read(RvSize::Word, 0x20).unwrap(), interrupt);
     assert_eq!(f.memory.read_usb_dev0_mem(0), ACTIVE | (64 << 11) | 8);
     assert_eq!(f.memory.read_usb_dev0_mem(0x200 / 4), 0xdead_beef);

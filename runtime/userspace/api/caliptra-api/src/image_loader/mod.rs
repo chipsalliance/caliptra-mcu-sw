@@ -356,7 +356,9 @@ impl PayloadStream for PldmMailboxPayloadStream<'_> {
     }
 }
 
-fn convert_dma_cptra_addr_to_mcu_addr(
+/// Checks that `image_size` bytes at `caliptra_axi_addr` lie inside a range the platform allows,
+/// then translates the address for the MCU DMA controller.
+pub(crate) fn convert_dma_cptra_addr_to_mcu_addr(
     dma_mapping: &impl DMAMapping,
     caliptra_axi_addr: u64,
     image_size: u32,

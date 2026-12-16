@@ -712,6 +712,16 @@ fn emu_make_peripheral_trait(
             fn poll(&mut self) {}
             fn warm_reset(&mut self) {}
             fn update_reset(&mut self) {}
+            /// Checked before a read at `addr` (relative to the block) is decoded, so a peripheral
+            /// can fail accesses that hardware filters out.
+            fn filter_read(&mut self, _addr: caliptra_emu_types::RvAddr) -> Result<(), caliptra_emu_bus::BusError> {
+                Ok(())
+            }
+            /// Checked before a write at `addr` (relative to the block) is decoded, so a peripheral
+            /// can fail accesses that hardware filters out.
+            fn filter_write(&mut self, _addr: caliptra_emu_types::RvAddr) -> Result<(), caliptra_emu_bus::BusError> {
+                Ok(())
+            }
             fn generated(&mut self) -> Option<&mut #generated_struct> {
                 None
             }
@@ -1005,6 +1015,7 @@ fn emu_make_peripheral_bus_impl(block: RegisterBlock) -> Result<TokenStream> {
                 if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
                     return Err(caliptra_emu_bus::BusError::LoadAddrMisaligned);
                 }
+                self.periph.filter_read(addr)?;
                 match addr {
                     #read_tokens
                     _ => Err(caliptra_emu_bus::BusError::LoadAccessFault),
@@ -1014,6 +1025,7 @@ fn emu_make_peripheral_bus_impl(block: RegisterBlock) -> Result<TokenStream> {
                 if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
                     return Err(caliptra_emu_bus::BusError::StoreAddrMisaligned);
                 }
+                self.periph.filter_write(addr)?;
                 match addr {
                     #write_tokens
                     _ => Err(caliptra_emu_bus::BusError::StoreAccessFault),

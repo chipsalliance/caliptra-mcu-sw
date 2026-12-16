@@ -18,6 +18,22 @@ pub trait I3cPeripheral {
     fn poll(&mut self) {}
     fn warm_reset(&mut self) {}
     fn update_reset(&mut self) {}
+    /// Checked before a read at `addr` (relative to the block) is decoded, so a peripheral
+    /// can fail accesses that hardware filters out.
+    fn filter_read(
+        &mut self,
+        _addr: caliptra_emu_types::RvAddr,
+    ) -> Result<(), caliptra_emu_bus::BusError> {
+        Ok(())
+    }
+    /// Checked before a write at `addr` (relative to the block) is decoded, so a peripheral
+    /// can fail accesses that hardware filters out.
+    fn filter_write(
+        &mut self,
+        _addr: caliptra_emu_types::RvAddr,
+    ) -> Result<(), caliptra_emu_bus::BusError> {
+        Ok(())
+    }
     fn generated(&mut self) -> Option<&mut I3cGenerated> {
         None
     }
@@ -7166,6 +7182,7 @@ impl caliptra_emu_bus::Bus for I3cBus {
         if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
             return Err(caliptra_emu_bus::BusError::LoadAddrMisaligned);
         }
+        self.periph.filter_read(addr)?;
         match addr {
             0x400..0x800 => Ok(self.periph.read_dat((addr as usize - 0x400) / 4)),
             0x800..0x1000 => Ok(self.periph.read_dct((addr as usize - 0x800) / 4)),
@@ -7689,6 +7706,7 @@ impl caliptra_emu_bus::Bus for I3cBus {
         if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
             return Err(caliptra_emu_bus::BusError::StoreAddrMisaligned);
         }
+        self.periph.filter_write(addr)?;
         match addr {
             0x400..0x800 => {
                 self.periph.write_dat(val, (addr as usize - 0x400) / 4);

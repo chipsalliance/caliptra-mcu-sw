@@ -39,9 +39,32 @@ mod riscv;
 #[cfg(target_arch = "riscv32")]
 mod flash;
 
+/// Address of the ROM patch blob, which stands in for the OTP read on silicon: the 4 KiB right
+/// after the staging SRAM window in `FPGA_MEMORY_MAP`. The window is configured 4 KiB short of the
+/// physical staging SRAM so that nothing else uses this area.
+#[cfg(all(target_arch = "riscv32", hw_capability = "rom-patching"))]
+const ROM_PATCH_BLOB_ADDR: usize = caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.staging_sram_offset
+    as usize
+    + caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.staging_sram_size as usize;
+/// Size of the ROM patch blob area. The ROM reads only the size the blob's Start Header declares.
+#[cfg(all(target_arch = "riscv32", hw_capability = "rom-patching"))]
+const ROM_PATCH_BLOB_SIZE: usize = 4096;
+
 #[cfg(target_arch = "riscv32")]
 #[no_mangle]
+#[cfg_attr(hw_capability = "rom-patching", link_section = ".text.nonpatchable")]
 pub extern "C" fn main() {
+    // Populate the ROM patch SRAM from the blob, or probe a patch an earlier pass wrote, and arm
+    // the redirects, on every pass before any patchable ROM code runs.
+    #[cfg(hw_capability = "rom-patching")]
+    {
+        // SAFETY: the blob area is `ROM_PATCH_BLOB_SIZE` bytes of staging SRAM, reserved for the
+        // blob and not written while the ROM reads it.
+        let blob = unsafe {
+            core::slice::from_raw_parts(ROM_PATCH_BLOB_ADDR as *const u8, ROM_PATCH_BLOB_SIZE)
+        };
+        caliptra_mcu_rom_common::rom_patch::populate_probe_and_arm(blob);
+    }
     riscv::rom_entry();
 }
 
