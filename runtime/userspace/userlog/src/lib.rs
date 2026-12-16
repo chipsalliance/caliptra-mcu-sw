@@ -28,4 +28,4 @@ mod ring;
 #[cfg(feature = "defmt-transport")]
 pub use drain::drain_task;
 #[cfg(feature = "defmt-transport")]
-pub use logger::dropped;
+pub use logger::{dropped, flush_on_exit};

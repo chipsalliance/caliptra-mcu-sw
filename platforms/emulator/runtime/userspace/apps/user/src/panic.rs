@@ -18,7 +18,10 @@ fn panic_handler(info: &core::panic::PanicInfo) -> ! {
     #[cfg(feature = "userspace-log")]
     {
         defmt::error!("panic: {}", defmt::Display2Format(info));
-        defmt::flush();
+        // SAFETY: this handler terminates the process without resuming the executor.
+        unsafe { caliptra_mcu_userlog::flush_on_exit() };
+        #[cfg(feature = "test-defmt-logging-panic")]
+        crate::defmt_test::report_panic_frames();
     }
 
     // Cheap debug-channel signal; works even when the console is disabled.

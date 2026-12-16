@@ -36,6 +36,8 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-log-ram-usermode",
     "test-log-ram-linear",
     "test-defmt-logging-mailbox",
+    "test-defmt-logging-panic",
+    "test-defmt-logging-panic-ram",
     "test-defmt-logging-release",
     "test-defmt-logging-vdm",
     "test-defmt-logging-vdm-ram",

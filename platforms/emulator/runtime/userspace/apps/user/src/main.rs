@@ -38,6 +38,7 @@ mod cert_store;
 #[cfg(any(
     feature = "test-defmt-logging-mailbox",
     feature = "test-defmt-logging-release",
+    feature = "test-defmt-logging-panic",
     feature = "test-defmt-logging-vdm"
 ))]
 mod defmt_test;
@@ -291,6 +292,9 @@ pub(crate) async fn async_main() {
         feature = "test-defmt-logging-vdm"
     ))]
     defmt_test::emit_test_frames();
+
+    #[cfg(feature = "test-defmt-logging-panic")]
+    defmt_test::trigger_panic_with_suspended_append();
 
     loop {
         EXECUTOR.get().poll();
