@@ -1557,22 +1557,7 @@ impl BootFlow for ColdBoot {
         mci.set_flow_checkpoint(McuRomBootStatus::WatchdogConfigured.into());
 
         caliptra_mcu_romtime::println!("[mcu-rom] Initializing I3C");
-        if straps.active_i3c == 1 {
-            caliptra_mcu_romtime::println!("[mcu-rom] Initializing I3C1 (active)");
-            i3c1.configure(crate::I3cConfig {
-                static_addr: straps.i3c1_static_addr,
-                recovery_enabled: !direct_usb,
-                dcr: crate::i3c::MCTP_DCR,
-                timings: params.i3c1_timings.unwrap_or_default(),
-            });
-        } else {
-            i3c.configure(crate::I3cConfig {
-                static_addr: straps.i3c_static_addr,
-                recovery_enabled: !direct_usb,
-                dcr: crate::i3c::MCTP_DCR,
-                timings: params.i3c_timings.unwrap_or_default(),
-            });
-        }
+        crate::i3c::configure_active(i3c, i3c1, straps, &params, !direct_usb);
         mci.set_flow_checkpoint(McuRomBootStatus::I3cInitialized.into());
 
         caliptra_mcu_romtime::println!(

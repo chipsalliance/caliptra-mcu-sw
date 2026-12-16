@@ -10,6 +10,7 @@ pub const DEFAULT: HardwareRevision = HardwareRevision::Latest;
 pub enum Capability {
     UsbSupport,
     RecoveryInterfaceSelect,
+    MciBootFsmError,
     OwnerPkHashMailbox,
     OwnerPkHashRegisters,
     MboxTargetDone,
@@ -26,6 +27,7 @@ impl Capability {
     pub const ALL: &'static [Self] = &[
         Self::UsbSupport,
         Self::RecoveryInterfaceSelect,
+        Self::MciBootFsmError,
         Self::OwnerPkHashMailbox,
         Self::OwnerPkHashRegisters,
         Self::MboxTargetDone,
@@ -42,6 +44,7 @@ impl Capability {
         match self {
             Self::UsbSupport => "usb-support",
             Self::RecoveryInterfaceSelect => "recovery-interface-select",
+            Self::MciBootFsmError => "mci-boot-fsm-error",
             Self::OwnerPkHashMailbox => "owner-pk-hash-mailbox",
             Self::OwnerPkHashRegisters => "owner-pk-hash-registers",
             Self::MboxTargetDone => "mbox-target-done",
@@ -73,6 +76,7 @@ impl HardwareRevision {
             Self::Latest => &[
                 Capability::UsbSupport,
                 Capability::RecoveryInterfaceSelect,
+                Capability::MciBootFsmError,
                 Capability::OwnerPkHashRegisters,
                 Capability::MboxStatusCompletion,
                 Capability::NumericSvnFloors,
@@ -221,6 +225,7 @@ mod tests {
             &[
                 UsbSupport,
                 RecoveryInterfaceSelect,
+                MciBootFsmError,
                 OwnerPkHashRegisters,
                 MboxStatusCompletion,
                 NumericSvnFloors,
@@ -231,6 +236,10 @@ mod tests {
             ]
         );
         for revision in [HardwareRevision::V2_1, HardwareRevision::Latest] {
+            assert_eq!(
+                revision.supports(MciBootFsmError),
+                revision == HardwareRevision::Latest
+            );
             assert_ne!(
                 revision.supports(OwnerPkHashMailbox),
                 revision.supports(OwnerPkHashRegisters)

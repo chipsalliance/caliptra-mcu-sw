@@ -7,9 +7,13 @@
 use crate::{fatal_error, rom::Soc, RecoveryInterface, RomParameters};
 use caliptra_mcu_error::{McuError, McuResult};
 use caliptra_mcu_ocp::protocol::device_status::DeviceStatusValue;
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+use caliptra_mcu_ocp::protocol::device_status::{ProtocolError, RecoveryReasonCode};
 use caliptra_mcu_ocp::protocol::recovery_status::DeviceRecoveryStatus;
 use caliptra_mcu_registers_generated::usb_combo::{bits, regs::UsbCombo};
 use caliptra_mcu_romtime::{Mci, StaticRef};
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+use caliptra_mcu_usb_common::UsbError;
 use caliptra_mcu_usb_common::{LpcipUsbDriver, UsbParams, UsbPoll};
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
@@ -209,6 +213,54 @@ pub(crate) fn finish(registers: StaticRef<UsbCombo>, open: bool) {
     }
 }
 
+/// Populate the USB OCP Recovery CSRs with a boot failure status and reason code.
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+#[inline]
+fn publish_boot_failure(registers: StaticRef<UsbCombo>, reason: RecoveryReasonCode) {
+    registers
+        .recovery_prot_cap_2
+        .modify(bits::ProtCap2::AgentCapsDeviceStatus::SET);
+    registers.recovery_device_status_0.write(
+        bits::DeviceStatus0::DevStatus.val(DeviceStatusValue::BootFailure as u32)
+            + bits::DeviceStatus0::ProtError.val(ProtocolError::NoError as u32)
+            + bits::DeviceStatus0::RecReasonCode.val(u32::from(reason.to_u16())),
+    );
+    registers
+        .recovery_recovery_status
+        .write(bits::RecoveryStatus::DevRecStatus.val(DeviceRecoveryStatus::Failed as u32));
+}
+
+/// Publish a boot failure over the USB OCP Recovery interface and service
+/// status-only EP0 reads until cold power-good reset or a driver error.
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+#[inline(always)]
+pub(crate) fn report_boot_failure(params: UsbParams, reason: RecoveryReasonCode) {
+    let registers = params.registers;
+    publish_boot_failure(registers, reason);
+    let mut driver = LpcipUsbDriver::new(params);
+    driver.enter_status_only();
+    loop {
+        match driver.initialize() {
+            Ok(()) => {
+                while driver.poll().is_ok() {}
+                return;
+            }
+            Err(UsbError::VbusTimeout) => {
+                // Wait for VBUS before retrying initialization so a late-attaching
+                // host can still enumerate and read the failure status.
+                while !registers
+                    .dev0_csr_devcmdstat
+                    .is_set(bits::DevcmdstatT::VbusDebounced)
+                {}
+            }
+            Err(error) => {
+                caliptra_mcu_romtime::println!("[mcu-rom-usb] initialization failed: {:?}", error);
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -384,5 +436,22 @@ mod tests {
         finish(registers, false);
         assert_eq!(registers.recovery_recovery_status.get(), 3);
         assert_eq!(registers.recovery_device_status_0.get(), 1);
+    }
+
+    #[cfg(hw_capability = "mci-boot-fsm-error")]
+    #[test]
+    fn publish_boot_failure_populates_ocp_status_and_device_status_cap() {
+        let registers = params().usb.unwrap().registers;
+        registers.recovery_prot_cap_2.set(0x000a_0101);
+        registers.recovery_device_status_0.set(0x0000_0402);
+
+        publish_boot_failure(registers, RecoveryReasonCode::GenericHardwareError);
+
+        assert_eq!(registers.recovery_prot_cap_2.get(), 0x001a_0101);
+        assert_eq!(registers.recovery_device_status_0.get(), 0x0001_000e);
+        assert_eq!(
+            registers.recovery_recovery_status.get(),
+            DeviceRecoveryStatus::Failed as u32
+        );
     }
 }
