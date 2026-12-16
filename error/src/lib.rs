@@ -749,6 +749,16 @@ impl McuError {
             "ROM patch replacement is past the written patch functions"
         ),
         (
+            ROM_PATCH_INCOMPLETE,
+            0x8_000E,
+            "ROM patch SRAM holds a partial patch; only a cold reset recovers"
+        ),
+        (
+            ROM_PATCH_EXCEPTION,
+            0x8_000F,
+            "Exception inside the ROM patch machinery"
+        ),
+        (
             ROM_SOC_MCU_MBOX0_AXI_USER_LOCK_VERIFY_FAILED,
             0x5_0018,
             "MCU mailbox 0 AXI user lock verification failed after locking"

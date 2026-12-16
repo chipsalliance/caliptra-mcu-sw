@@ -40,6 +40,20 @@ use zerocopy::{transmute, FromBytes, IntoBytes};
 
 const DEFAULT_PQC_KEY_TYPE: FwVerificationPqcKeyType = FwVerificationPqcKeyType::LMS;
 
+/// The largest MCU runtime image the default FPGA configuration stages.
+const FPGA_MAX_MCU_FW_SIZE: u64 = 0x3EC00;
+
+/// The default FPGA MCU staging address: the end of the external staging SRAM window, less
+/// `FPGA_MAX_MCU_FW_SIZE`. The window excludes the ROM patch blob at the end of the SRAM, so a
+/// staged image cannot overwrite it.
+const FPGA_MCU_STAGING_ADDR: u64 = {
+    let map = &caliptra_mcu_config_fpga::FPGA_MEMORY_MAP;
+    let start = map.staging_sram_offset as u64;
+    let end = start + map.staging_sram_size as u64;
+    assert!(end - start >= FPGA_MAX_MCU_FW_SIZE);
+    end - FPGA_MAX_MCU_FW_SIZE
+};
+
 /// Default SHA-384 test vendor authorization-key digest, derived from
 /// label "caliptra-mcu-test-vendor-authorization-keys".
 /// The original SoC Manifest authorizes this vendor key under Vendor+Owner
@@ -717,13 +731,8 @@ impl CaliptraBuilder {
             // Default MCU image configuration with valid addresses and exec_bit
             // exec_bit must be >= 2 (bits 0 and 1 are reserved by Caliptra)
             let (staging_addr, load_addr) = if self.fpga {
-                // FPGA: use external staging SRAM
-                let staging_memory_map: u64 = 0xB00C_0000;
-                let staging_memory_size: u64 = 0x0004_0000; // 256 KB
-                let max_mcu_fw_size: u64 = 0x3EC00;
-                let staging = staging_memory_map + staging_memory_size - max_mcu_fw_size;
                 let load = caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.sram_offset as u64;
-                (staging, load)
+                (FPGA_MCU_STAGING_ADDR, load)
             } else {
                 // Emulator: staging uses Caliptra's External Test SRAM (0x8000_0000)
                 // which is shared with the MCU's External SRAM (0xB00C_0000) via events.

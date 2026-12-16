@@ -42,6 +42,8 @@ fn rom_build_inner(
     };
     let rom_size = rom_size_for_platform(platform.as_deref().unwrap_or("emulator"));
     let rom_binary = common.release_dir().map(|t| t.join(format!("{rom}.bin")))?;
+    // The bundler leaves the ROM ELF under the target name, and the next ROM build overwrites it.
+    let bundler_elf = common.release_dir().map(|t| t.join(&target_name))?;
     let build_cmd = Commands::Build {
         common,
         ld: LdArgs::default(),
@@ -56,6 +58,9 @@ fn rom_build_inner(
 
     caliptra_mcu_firmware_bundler::execute(build_cmd)?;
     assert!(rom_binary.exists(), "{rom_binary:?} does not exist");
+    // Keep this build's ELF next to the `.bin`, as `<rom>.elf`, for tools that need its symbols and
+    // sections (e.g. to build a ROM patch for exactly this ROM).
+    std::fs::copy(&bundler_elf, rom_binary.with_extension("elf"))?;
     append_rom_digest(&rom_binary, rom_size)?;
     write_legacy_rom_alias(&rom_binary)?;
     crate::write_hardware_provenance(&rom_binary)?;

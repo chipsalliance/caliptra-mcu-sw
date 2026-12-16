@@ -2,9 +2,13 @@
 
 use crate::mcu_mbox0::McuMailbox0Internal;
 use crate::reset_reason::ResetReasonEmulator;
+#[cfg(hw_rev = "latest")]
+use caliptra_emu_bus::BusError;
 use caliptra_emu_bus::{ActionHandle, BusMmio, Clock, ReadWriteRegister, Timer, TimerAction};
 use caliptra_emu_cpu::Irq;
 use caliptra_emu_periph::SocToCaliptraBus;
+#[cfg(hw_rev = "latest")]
+use caliptra_emu_types::RvAddr;
 use caliptra_emu_types::RvData;
 use caliptra_mcu_emulator_registers_generated::mci::{MciGenerated, MciPeripheral};
 use caliptra_mcu_registers_generated::mci::bits::{
@@ -39,6 +43,16 @@ fn compute_mci_irq_level(
     let notif0_pending = notif_global_en && (notif0_intr & notif0_en) != 0;
 
     error0_pending || notif0_pending
+}
+
+/// Returns the word index of a patch SRAM address, or `None` for an address outside it.
+/// `addr` is relative to the MCI block.
+#[cfg(hw_rev = "latest")]
+fn rom_patch_sram_index(addr: RvAddr) -> Option<usize> {
+    const MCU_ROM_PATCH_SRAM: core::ops::Range<RvAddr> = 0x20_0000..0x40_0000;
+    MCU_ROM_PATCH_SRAM
+        .contains(&addr)
+        .then(|| (addr - MCU_ROM_PATCH_SRAM.start) as usize / 4)
 }
 
 /// Clamp a timer period to below i64::MAX to avoid overflow in the timer scheduler.
@@ -82,6 +96,16 @@ pub struct Mci {
 
     /// Shared flag: Caliptra CPU is held until MCU ROM writes CPTRA_BOOT_GO
     cptra_boot_go: Rc<Cell<bool>>,
+
+    /// The MCU ROM Patch SRAM write pointer: the index of the next word to write.
+    ///
+    /// Models the RTL (`mci_mcu_rom_patch_ctrl`): words are written in order from index 0, only
+    /// words below the pointer are readable, and `HW_FLOW_STATUS.mcu_rom_patch_active` is set while
+    /// the pointer is non-zero. The pointer clears only on a cold reset (`mci_pwrgood`), so
+    /// `warm_reset` leaves it alone. Lifecycle and Caliptra-reset gating of writes, and the
+    /// release of an unused patch SRAM as data memory to MCU RT FW, are not modelled.
+    #[cfg(hw_rev = "latest")]
+    rom_patch_sram_write_ptr: usize,
 }
 
 impl Mci {
@@ -135,6 +159,9 @@ impl Mci {
             soc_regs,
 
             cptra_boot_go,
+
+            #[cfg(hw_rev = "latest")]
+            rom_patch_sram_write_ptr: 0,
         }
     }
 
@@ -267,6 +294,48 @@ impl MciPeripheral for Mci {
 
     fn generated(&mut self) -> Option<&mut MciGenerated> {
         Some(&mut self.generated)
+    }
+
+    /// Fails reads of patch SRAM words at or above the write pointer.
+    #[cfg(hw_rev = "latest")]
+    fn filter_read(&mut self, addr: RvAddr) -> Result<(), BusError> {
+        match rom_patch_sram_index(addr) {
+            Some(index) if index >= self.rom_patch_sram_write_ptr => Err(BusError::LoadAccessFault),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails patch SRAM writes to any word but the one at the write pointer.
+    #[cfg(hw_rev = "latest")]
+    fn filter_write(&mut self, addr: RvAddr) -> Result<(), BusError> {
+        match rom_patch_sram_index(addr) {
+            Some(index) if index != self.rom_patch_sram_write_ptr => {
+                Err(BusError::StoreAccessFault)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Stores the word at the write pointer (`filter_write` rejects any other), then advances it.
+    #[cfg(hw_rev = "latest")]
+    fn write_mcu_rom_patch_sram(&mut self, val: RvData, index: usize) {
+        debug_assert_eq!(index, self.rom_patch_sram_write_ptr);
+        self.generated.write_mcu_rom_patch_sram(val, index);
+        self.rom_patch_sram_write_ptr += 1;
+    }
+
+    /// Reports `mcu_rom_patch_active` as set once the patch SRAM has taken a write.
+    #[cfg(hw_rev = "latest")]
+    fn read_mci_reg_hw_flow_status(
+        &mut self,
+    ) -> ReadWriteRegister<u32, caliptra_mcu_registers_generated::mci::bits::HwFlowStatus::Register>
+    {
+        use caliptra_mcu_registers_generated::mci::bits::HwFlowStatus;
+        let reg = self.generated.read_mci_reg_hw_flow_status();
+        let active = self.rom_patch_sram_write_ptr != 0;
+        reg.reg
+            .modify(HwFlowStatus::McuRomPatchActive.val(u32::from(active)));
+        reg
     }
 
     fn write_mci_reg_cptra_boot_go(
@@ -1682,6 +1751,73 @@ mod tests {
             1 => actions.drain().next(),
             _ => panic!("More than one action scheduled; unexpected"),
         }
+    }
+
+    #[cfg(hw_rev = "latest")]
+    #[test]
+    fn test_mcu_rom_patch_active_flag() {
+        const HW_FLOW_STATUS_OFFSET: u32 = 0x34;
+        const MCU_ROM_PATCH_SRAM_OFFSET: u32 = 0x20_0000;
+        const MCU_ROM_PATCH_ACTIVE: u32 = 1 << 4;
+        let clock = Clock::new();
+        let ext = caliptra_emu_periph::mci::Mci::new(vec![]);
+        let pic = caliptra_emu_cpu::Pic::new();
+        let mci = Mci::new(
+            &clock,
+            ext,
+            Rc::new(RefCell::new(pic.register_irq(1))),
+            None,
+            None,
+            None,
+            [0, 0],
+            false,
+            Rc::new(Cell::new(true)),
+        );
+        let mut bus = MciBus {
+            periph: Box::new(mci),
+        };
+        let flow = |bus: &mut MciBus| bus.read(RvSize::Word, HW_FLOW_STATUS_OFFSET).unwrap();
+
+        // Clear at power-up, and no word is readable.
+        assert_eq!(flow(&mut bus) & MCU_ROM_PATCH_ACTIVE, 0);
+        assert_eq!(
+            bus.read(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET),
+            Err(BusError::LoadAccessFault)
+        );
+
+        // Words are written in order from the base.
+        assert_eq!(
+            bus.write(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET + 4, 0),
+            Err(BusError::StoreAccessFault)
+        );
+        assert_eq!(flow(&mut bus) & MCU_ROM_PATCH_ACTIVE, 0);
+
+        // The first write sets it, and the word reads back.
+        bus.write(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET, 0x1234_5678)
+            .unwrap();
+        assert_eq!(
+            bus.read(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET).unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(flow(&mut bus) & MCU_ROM_PATCH_ACTIVE, MCU_ROM_PATCH_ACTIVE);
+
+        // Words at or above the write pointer are not readable.
+        assert_eq!(
+            bus.read(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET + 4),
+            Err(BusError::LoadAccessFault)
+        );
+
+        // A warm reset keeps it: only a cold reset clears the write pointer.
+        bus.periph.warm_reset();
+        assert_eq!(flow(&mut bus) & MCU_ROM_PATCH_ACTIVE, MCU_ROM_PATCH_ACTIVE);
+        assert_eq!(
+            bus.read(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET).unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(
+            bus.read(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET + 4),
+            Err(BusError::LoadAccessFault)
+        );
     }
 
     #[test]
