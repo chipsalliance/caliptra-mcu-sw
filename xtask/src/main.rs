@@ -21,6 +21,7 @@ mod format;
 mod fpga;
 mod fuses;
 mod header;
+mod openbmc;
 mod owner_manifest;
 mod pldm_fw_pkg;
 mod precheckin;
@@ -72,6 +73,15 @@ enum Commands {
         )]
         external_bmc: bool,
 
+        /// Boot with OpenBMC's recovery tool as the external BMC. Builds the
+        /// tool first; see `openbmc-build`
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with_all = ["external_bmc", "streaming_boot", "flash_image"]
+        )]
+        openbmc: bool,
+
         /// Features to build runtime with
         #[arg(long)]
         features: Vec<String>,
@@ -117,6 +127,10 @@ enum Commands {
         #[arg(long, value_parser=maybe_hex::<u32>)]
         dccm_size: Option<u32>,
     },
+    /// Fetch OpenBMC's OCP recovery tool and build it for the host, with
+    /// support for the emulator's I3C socket. Needs git and a C++23 compiler
+    /// (g++ 14, or the one in CXX)
+    OpenbmcBuild,
     /// Build Runtime image
     RuntimeBuild {
         /// Features to build runtime with
@@ -677,6 +691,7 @@ fn main() {
             })
         }
         Commands::Runtime { .. } => runtime::runtime_run(cli.xtask),
+        Commands::OpenbmcBuild => openbmc::build().map(|tool| println!("{}", tool.display())),
         Commands::RuntimeBuild {
             features,
             output,
