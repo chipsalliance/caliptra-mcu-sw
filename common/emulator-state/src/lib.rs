@@ -7,10 +7,11 @@
 //! (`caliptra-mcu-pldm-ua`) can depend on it without creating a Cargo
 //! dependency cycle.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Tick-notify quantum. Producers (emulator step loops) call
 /// `update_ticks()` every `TICK_NOTIFY_TICKS` cycles to wake consumers.
@@ -54,6 +55,33 @@ pub struct EmulatorState {
     pub tick_cond: Condvar,
     spdm_responder_ready: AtomicU8,
     pldm_ready: AtomicBool,
+    /// Threads started by `spawn_with_emulator_state` that have not finished.
+    spawned: Mutex<SpawnedThreads>,
+    spawned_cond: Condvar,
+}
+
+#[derive(Default)]
+struct SpawnedThreads {
+    live: Vec<(u64, &'static Location<'static>)>,
+}
+
+/// Source of thread ids. They are unique across instances, so a thread of one instance is
+/// never mistaken for a thread of another.
+static NEXT_SPAWN_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Removes a thread from its instance's list of live threads when the thread ends,
+/// also when it ends by a panic.
+struct SpawnedThreadGuard {
+    state: Arc<EmulatorState>,
+    id: u64,
+}
+
+impl Drop for SpawnedThreadGuard {
+    fn drop(&mut self) {
+        let mut spawned = self.state.spawned.lock().unwrap_or_else(|e| e.into_inner());
+        spawned.live.retain(|(id, _)| *id != self.id);
+        self.state.spawned_cond.notify_all();
+    }
 }
 
 impl EmulatorState {
@@ -66,6 +94,55 @@ impl EmulatorState {
             tick_cond: Condvar::new(),
             spdm_responder_ready: AtomicU8::new(0),
             pldm_ready: AtomicBool::new(false),
+            spawned: Mutex::new(SpawnedThreads::default()),
+            spawned_cond: Condvar::new(),
+        }
+    }
+
+    /// Clears the running flag and wakes threads that sleep in the tick functions.
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        // A sleeper checks the flag while it holds the lock, so it either sees the cleared
+        // flag or is already waiting when this notification is sent.
+        let _lock = self.tick_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.tick_cond.notify_all();
+    }
+
+    /// Blocks until the next tick notification or `stop()`, for at most one second.
+    /// Returns at once if the instance is stopped.
+    fn wait_for_tick(&self) {
+        let lock = self.tick_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.running.load(Ordering::Relaxed) {
+            let _ = self.tick_cond.wait_timeout(lock, Duration::from_secs(1));
+        }
+    }
+
+    /// Waits until every thread started by `spawn_with_emulator_state` for this instance
+    /// has finished, or until `timeout` has passed. The calling thread is not waited for.
+    ///
+    /// Returns the spawn locations of the threads that are still running; an empty list
+    /// means all of them finished. This does not ask the threads to stop: call `stop()`
+    /// first for threads that poll the running flag.
+    pub fn wait_for_spawned_threads(&self, timeout: Duration) -> Vec<&'static Location<'static>> {
+        let own_id = CURRENT_SPAWN_ID.with(|id| id.get());
+        let deadline = Instant::now() + timeout;
+        let mut spawned = self.spawned.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let others: Vec<_> = spawned
+                .live
+                .iter()
+                .filter(|(id, _)| Some(*id) != own_id)
+                .map(|(_, location)| *location)
+                .collect();
+            let now = Instant::now();
+            if others.is_empty() || now >= deadline {
+                return others;
+            }
+            spawned = self
+                .spawned_cond
+                .wait_timeout(spawned, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -141,6 +218,8 @@ impl Default for EmulatorState {
 
 thread_local! {
     static CURRENT_EMULATOR_STATE: RefCell<Option<Arc<EmulatorState>>> = const { RefCell::new(None) };
+    /// Identifies the current thread in its instance's list of live threads.
+    static CURRENT_SPAWN_ID: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Set the per-instance emulator state for the current thread. Call this at
@@ -176,7 +255,21 @@ where
          emulator state. Call init_emulator_state(...) on this thread first \
          (typically inside Emulator::from_args or McuHwModel::new_unbooted).",
     );
+    let location = Location::caller();
+    let id = NEXT_SPAWN_ID.fetch_add(1, Ordering::Relaxed);
+    state
+        .spawned
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .live
+        .push((id, location));
+    let guard = SpawnedThreadGuard {
+        state: state.clone(),
+        id,
+    };
     std::thread::spawn(move || {
+        let _guard = guard;
+        CURRENT_SPAWN_ID.with(|current| current.set(Some(id)));
         init_emulator_state(state);
         f()
     })
@@ -217,8 +310,7 @@ pub fn wait_for_runtime_start() {
 pub fn wait_for_spdm_responder_ready(transport: SpdmResponderTransport) {
     with_state(|state| {
         while state.running.load(Ordering::Relaxed) && !state.is_spdm_responder_ready(transport) {
-            let lock = state.tick_lock.lock().unwrap();
-            let _ = state.tick_cond.wait_timeout(lock, Duration::from_secs(1));
+            state.wait_for_tick();
         }
     });
 }
@@ -239,8 +331,7 @@ pub fn wait_for_pldm_ready(max_ticks: u64) -> bool {
             if now.saturating_sub(start) >= max_ticks {
                 return false;
             }
-            let lock = state.tick_lock.lock().unwrap();
-            let _ = state.tick_cond.wait_timeout(lock, Duration::from_secs(1));
+            state.wait_for_tick();
         }
         false
     })
@@ -259,8 +350,7 @@ pub fn sleep_emulator_ticks(ticks: u32) {
             if now - start >= wait {
                 break;
             }
-            let lock = state.tick_lock.lock().unwrap();
-            let _ = state.tick_cond.wait_timeout(lock, Duration::from_secs(1));
+            state.wait_for_tick();
         }
     });
 }
@@ -275,8 +365,7 @@ pub fn wait_emulator_ticks(ticks: u64) -> bool {
             if now.saturating_sub(start) >= ticks {
                 return true;
             }
-            let lock = state.tick_lock.lock().unwrap();
-            let _ = state.tick_cond.wait_timeout(lock, Duration::from_secs(1));
+            state.wait_for_tick();
         }
         false
     })
@@ -294,7 +383,7 @@ pub fn is_emulator_running() -> bool {
 
 /// Signal the current thread's emulator to stop.
 pub fn stop_emulator() {
-    with_state(|state| state.running.store(false, Ordering::Relaxed));
+    with_state(|state| state.stop());
 }
 
 /// Set the emulator running flag. Typically called with `true` to reset state
@@ -375,6 +464,50 @@ mod tests {
         state.set_spdm_responder_ready(SpdmResponderTransport::Mctp, false);
         assert!(!state.is_spdm_responder_ready(SpdmResponderTransport::Mctp));
         assert!(state.is_spdm_responder_ready(SpdmResponderTransport::Doe));
+    }
+
+    #[test]
+    fn wait_for_spawned_threads_returns_when_threads_finish() {
+        let state = EmulatorState::new_arc();
+        init_emulator_state(state.clone());
+        let handle = spawn_with_emulator_state(|| {
+            while is_emulator_running() {
+                sleep_emulator_ticks(1_000);
+            }
+        });
+        let still_running = state.wait_for_spawned_threads(Duration::from_millis(20));
+        assert_eq!(still_running.len(), 1);
+        assert!(still_running[0].file().ends_with("lib.rs"));
+
+        state.stop();
+        assert!(state
+            .wait_for_spawned_threads(Duration::from_secs(10))
+            .is_empty());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_spawned_threads_counts_a_panicked_thread_as_finished() {
+        let state = EmulatorState::new_arc();
+        init_emulator_state(state.clone());
+        let handle = spawn_with_emulator_state(|| panic!("expected panic"));
+        assert!(handle.join().is_err());
+        assert!(state
+            .wait_for_spawned_threads(Duration::from_secs(10))
+            .is_empty());
+    }
+
+    #[test]
+    fn wait_for_spawned_threads_skips_the_calling_thread() {
+        let state = EmulatorState::new_arc();
+        init_emulator_state(state.clone());
+        let handle = spawn_with_emulator_state(|| {
+            get_emulator_state()
+                .unwrap()
+                .wait_for_spawned_threads(Duration::from_secs(10))
+                .len()
+        });
+        assert_eq!(handle.join().unwrap(), 0);
     }
 
     #[test]
