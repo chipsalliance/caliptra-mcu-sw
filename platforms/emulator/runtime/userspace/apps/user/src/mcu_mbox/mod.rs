@@ -23,8 +23,7 @@ const fn slot_bytes(len: usize) -> usize {
     len.div_ceil(BITMAP_SLOT_SIZE) * BITMAP_SLOT_SIZE
 }
 
-/// Peak pool use for paths that exist regardless of `attested-csr`, including
-/// the bitmap slot.
+/// Peak pool use across enabled handlers, including the bitmap slot.
 ///
 /// The pool is used as one contiguous prefix: the receive buffer is allocated
 /// at `size_of::<McuMailboxReq>()`, shrunk to the request length, then the
@@ -33,7 +32,9 @@ const fn slot_bytes(len: usize) -> usize {
 /// * The `McuMailboxReq` allocation made before the request is shrunk.
 /// * `MC_GET_ATTESTATION` (OCP EAT, ML-DSA-87): the request, an evidence-sized
 ///   response, and the DPE ML-DSA-87 sign response. This is the largest
-///   path when `attested-csr` is off (12,416 B).
+///   path without PCR quotes or attested CSRs (12,416 B). PCR quotes also
+///   retain the trailing mailbox public key in the response.
+/// * `MC_EXPORT_ATTESTED_CSR`: the request and a response staging the CSR.
 /// * `ocp-lock`: `MC_GET_OCP_LOCK_ENDORSEMENT_CERT` /
 ///   `MC_GET_OCP_LOCK_EPOCH_KEY_REPORT`: the request, the in-place-sign
 ///   response buffer, and the ECDSA signer's mailbox buffer (12,224 B). The
@@ -41,14 +42,13 @@ const fn slot_bytes(len: usize) -> usize {
 ///   nothing more.
 /// * `MC_DPE_SIGNER_CONTEXT_CERT`: the request, a response sized for a
 ///   `DPE_MAX_LEAF_CERT_SIZE` leaf certificate staged in place, and the DPE
-///   `DeriveContext` request (≈10.6 KiB). Included so a change to the leaf
-///   certificate bound is caught by the asserts below.
+///   `DeriveContext` request (≈10.6 KiB).
 /// * `MC_DPE_SIGNER_CONTEXT_SIGN`: the shrunk request (up to 4,108 B) and a
 ///   response sized for `SignWithExportedMldsaResp` staged in place (≈11.3 KiB).
 ///
 /// All remaining commands peak below these.
 #[cfg(feature = "mcu-mbox-service")]
-const BASE_MCU_MBOX_SCRATCH_REQUIRED: usize = {
+const MCU_MBOX_SCRATCH_REQUIRED: usize = {
     use caliptra_mcu_common_commands::CaliptraCmdHandler;
     use caliptra_mcu_mbox_common::messages::{
         GetAttestationReq, MailboxRespHeaderVarSize, McuMailboxReq, McuMailboxResp,
@@ -74,6 +74,15 @@ const BASE_MCU_MBOX_SCRATCH_REQUIRED: usize = {
         ))
         + slot_bytes(mcu_caliptra_api::DPE_MLDSA87_SIGN_SCRATCH_PEAK);
     let required = max_usize(initial_req, get_attestation);
+
+    #[cfg(feature = "attested-csr")]
+    let required = {
+        use caliptra_mcu_mbox_common::messages::{ExportAttestedCsrReq, ExportAttestedCsrResp};
+        let attested_csr = BITMAP_SLOT_SIZE
+            + slot_bytes(core::mem::size_of::<ExportAttestedCsrReq>())
+            + slot_bytes(core::mem::size_of::<ExportAttestedCsrResp>());
+        max_usize(required, attested_csr)
+    };
 
     #[cfg(feature = "allow-mcu-signer-cert")]
     let required = {
@@ -127,38 +136,9 @@ const BASE_MCU_MBOX_SCRATCH_REQUIRED: usize = {
     required
 };
 
-/// `MC_EXPORT_ATTESTED_CSR` stages up to 12.8 KiB of CSR in one response, so
-/// the pool must hold the bitmap slot, the shrunk request, and that response.
-#[cfg(all(feature = "mcu-mbox-service", feature = "attested-csr"))]
-const MCU_MBOX_SCRATCH_SIZE: usize = {
-    use caliptra_mcu_mbox_common::messages::{ExportAttestedCsrReq, ExportAttestedCsrResp};
-    let declared = 13 * 1024;
-    let attested_csr = BITMAP_SLOT_SIZE
-        + slot_bytes(core::mem::size_of::<ExportAttestedCsrReq>())
-        + slot_bytes(core::mem::size_of::<ExportAttestedCsrResp>());
-    assert!(
-        declared >= attested_csr,
-        "MCU_MBOX_SCRATCH_SIZE cannot hold an MC_EXPORT_ATTESTED_CSR request and response"
-    );
-    assert!(
-        declared >= BASE_MCU_MBOX_SCRATCH_REQUIRED,
-        "MCU_MBOX_SCRATCH_SIZE cannot hold the MC_GET_ATTESTATION / request-receive peak"
-    );
-    declared
-};
-
-/// Without `attested-csr`, `MC_GET_ATTESTATION` with ML-DSA-87 signing is the
-/// peak (12,416 B with the default evidence configuration). 12.5 KiB leaves
-/// six spare slots.
-#[cfg(all(feature = "mcu-mbox-service", not(feature = "attested-csr")))]
-const MCU_MBOX_SCRATCH_SIZE: usize = {
-    let declared = 12 * 1024 + 512;
-    assert!(
-        declared >= BASE_MCU_MBOX_SCRATCH_REQUIRED,
-        "MCU_MBOX_SCRATCH_SIZE cannot hold the MC_GET_ATTESTATION / request-receive peak"
-    );
-    declared
-};
+/// Round the calculated peak to half-KiB granularity for allocator headroom.
+#[cfg(feature = "mcu-mbox-service")]
+const MCU_MBOX_SCRATCH_SIZE: usize = MCU_MBOX_SCRATCH_REQUIRED.next_multiple_of(512);
 
 #[cfg(feature = "mcu-mbox-service")]
 #[repr(C, align(64))]

@@ -40,34 +40,13 @@ use embassy_executor::Spawner;
 /// Scratch-backed limit for large messages retained in full.
 ///
 /// It contributes to `MaxSPDMmsgSize` only when buffered large requests are
-/// enabled. Raising it requires larger scratch pools.
-#[cfg(feature = "attested-csr")]
-const MAX_BUFFERED_SPDM_MSG_SIZE: usize = {
-    let declared = 14 * 1024;
-    assert!(
-        declared
-            >= caliptra_mcu_spdm_vdm_handler::iana::ocp::caliptra_vdm::large_response_capacity::<
-                crate::caliptra_cmd_handler::CaliptraCmdBackend,
-            >(),
-        "SPDM scratch capacity is smaller than the largest buffered VDM response; raise \
-         MAX_BUFFERED_SPDM_MSG_SIZE and both responder scratch pools"
-    );
-    declared
-};
-
-#[cfg(not(feature = "attested-csr"))]
-const MAX_BUFFERED_SPDM_MSG_SIZE: usize = {
-    let declared = 8 * 1024;
-    assert!(
-        declared
-            >= caliptra_mcu_spdm_vdm_handler::iana::ocp::caliptra_vdm::large_response_capacity::<
-                crate::caliptra_cmd_handler::CaliptraCmdBackend,
-            >(),
-        "SPDM scratch capacity is smaller than the largest buffered VDM response; raise \
-         MAX_BUFFERED_SPDM_MSG_SIZE and both responder scratch pools"
-    );
-    declared
-};
+/// enabled. Derive it from the enabled backend's largest response, rounded
+/// to KiB. The pool assertions below check the concurrent allocation peak.
+const MAX_BUFFERED_SPDM_MSG_SIZE: usize =
+    caliptra_mcu_spdm_vdm_handler::iana::ocp::caliptra_vdm::large_response_capacity::<
+        crate::caliptra_cmd_handler::CaliptraCmdBackend,
+    >()
+    .next_multiple_of(1024);
 
 /// Endpoint-wide logical request limit advertised as `MaxSPDMmsgSize`.
 ///

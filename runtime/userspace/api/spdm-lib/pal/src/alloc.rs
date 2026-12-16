@@ -110,7 +110,7 @@ mod tests {
     }
 
     /// Validates the *shipping* emulator configuration: an 18 KiB pool must be
-    /// able to hand out the declared 8 KiB buffered large-message allocation
+    /// able to hand out a buffered allocation large enough for a full PCR quote
     /// while the session working set is live, after sustained request churn,
     /// and accommodate the concurrent ML-DSA-87 signing working set.
     ///
@@ -120,7 +120,7 @@ mod tests {
     ///
     /// Mirrors `platforms/emulator/.../spdm/mod.rs`:
     ///   * pool            = `SPDM_SCRATCH_SIZE`              = 18 KiB
-    ///   * large buffer    = `MAX_BUFFERED_SPDM_MSG_SIZE`      =  8 KiB
+    ///   * large buffer    = full PCR quote rounded to KiB    =  9 KiB
     ///   * session set     = `SESSION_WORKING_SET`            = ~2.3 KiB live throughout
     ///   * inline response = `MAX_TRANSPORT_MTU`              =  1 KiB, concurrent with
     ///     the large buffer
@@ -131,7 +131,8 @@ mod tests {
     #[test]
     fn buffered_large_message_capacity_is_allocatable_from_shipping_pool() {
         const POOL: usize = 18 * 1024;
-        const MAX_BUFFERED_SPDM_MSG_SIZE: usize = 8 * 1024;
+        const MAX_BUFFERED_SPDM_MSG_SIZE: usize =
+            mcu_caliptra_api::PCR_QUOTE_MAX_BUF_LEN.next_multiple_of(1024);
         const MAX_TRANSPORT_MTU: usize = 1024;
 
         // DPE ML-DSA-87 signing, split into its two non-overlapping phases.
