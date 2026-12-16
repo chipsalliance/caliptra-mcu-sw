@@ -105,12 +105,17 @@ impl HekSeedState {
 }
 
 /// `HEK_State` and `Remaining_HEK_Sanitizations` for the report, from the slots as they are now
-/// (`list`) and the state the device booted with (`boot_state`, from the ROM handoff).
+/// (`list`) and the HEK the device booted with (`boot_state`, `boot_slot`, from the ROM handoff).
 ///
 /// The OTP can change while the device runs (a HEK is programmed or sanitized), so the slots are the
-/// source of truth. The boot state only says which HEK is in use: a slot that differs from it is not
-/// in use until the next reset, which is a pending reset.
-fn summarize_hek_slots(boot_state: &HekSeedState, list: &[HekSeedState]) -> (HekSeedState, u16) {
+/// source of truth. The boot state only says which HEK is in use: anything that differs from it,
+/// another slot being programmed or the booted one being sanitized, is not in use until the next
+/// reset, which is a pending reset.
+fn summarize_hek_slots(
+    boot_state: &HekSeedState,
+    boot_slot: usize,
+    list: &[HekSeedState],
+) -> (HekSeedState, u16) {
     if *boot_state == HekSeedState::Permanent {
         // All slots are consumed.
         return (HekSeedState::Permanent, 0);
@@ -119,21 +124,16 @@ fn summarize_hek_slots(boot_state: &HekSeedState, list: &[HekSeedState]) -> (Hek
         .iter()
         .filter(|&state| *state == HekSeedState::Unused)
         .count() as u16;
-    let live = if list.contains(&HekSeedState::Programmed) {
-        HekSeedState::Programmed
-    } else if list.contains(&HekSeedState::Sanitized) {
-        HekSeedState::Sanitized
-    } else {
-        HekSeedState::Unused
-    };
-    let state = match (boot_state, live) {
-        // A HEK was programmed after the device booted without one in use.
-        (HekSeedState::Unused | HekSeedState::Sanitized, HekSeedState::Programmed) => {
-            HekSeedState::ProgrammedPendingReset
-        }
+    let programmed_slot = list.iter().position(|s| *s == HekSeedState::Programmed);
+    let state = match (boot_state, programmed_slot) {
+        // The HEK the device booted with is still the programmed one.
+        (HekSeedState::Programmed, Some(slot)) if slot == boot_slot => HekSeedState::Programmed,
+        // A HEK was programmed after boot, or in a slot other than the one in use.
+        (_, Some(_)) => HekSeedState::ProgrammedPendingReset,
         // The HEK the device booted with was sanitized.
-        (HekSeedState::Programmed, HekSeedState::Sanitized) => HekSeedState::SanitizedPendingReset,
-        (_, live) => live,
+        (HekSeedState::Programmed, None) => HekSeedState::SanitizedPendingReset,
+        (_, None) if list.contains(&HekSeedState::Sanitized) => HekSeedState::Sanitized,
+        (_, None) => HekSeedState::Unused,
     };
     (state, remaining)
 }
@@ -654,9 +654,13 @@ impl<'a> OcpLock<'a> {
         .map_err(|_| CaliptraApiError::Syscall(ErrorCode::Fail))?;
 
         let otp_driver = Otp::<caliptra_mcu_libsyscall_caliptra::DefaultSyscalls>::new();
+        // The slot the device booted with (0-based); the handoff has no slot when none was programmed.
+        let (_, boot_slot) = otp_driver
+            .get_hek_metadata()
+            .map_err(CaliptraApiError::Syscall)?;
         let hek_state_list = self.init_hek_state_list(&otp_driver)?;
         let (hek_state, remaining_hek_sanitizations) =
-            summarize_hek_slots(&boot_state, &hek_state_list);
+            summarize_hek_slots(&boot_state, boot_slot as usize, &hek_state_list);
 
         let ekp_allowed = self.config.ekp_mode_active();
 
@@ -856,20 +860,20 @@ mod hek_report_tests {
 
     #[test]
     fn nothing_programmed_reports_unused_with_every_slot_remaining() {
-        assert_eq!(summarize_hek_slots(&Unused, &all(Unused)), (Unused, 8));
+        assert_eq!(summarize_hek_slots(&Unused, 0, &all(Unused)), (Unused, 8));
     }
 
     #[test]
     fn one_programmed_slot_leaves_the_maximum_minus_one() {
         let mut list = all(Unused);
         list[0] = Programmed;
-        assert_eq!(summarize_hek_slots(&Programmed, &list), (Programmed, 7));
+        assert_eq!(summarize_hek_slots(&Programmed, 0, &list), (Programmed, 7));
     }
 
     #[test]
     fn all_slots_sanitized_reports_sanitized_with_none_remaining() {
         assert_eq!(
-            summarize_hek_slots(&Unused, &all(Sanitized)),
+            summarize_hek_slots(&Unused, 0, &all(Sanitized)),
             (Sanitized, 0)
         );
     }
@@ -879,14 +883,14 @@ mod hek_report_tests {
         let mut list = all(Unused);
         list[0] = Programmed;
         assert_eq!(
-            summarize_hek_slots(&Unused, &list),
+            summarize_hek_slots(&Unused, 0, &list),
             (ProgrammedPendingReset, 7)
         );
         // The device booted with every slot sanitized, then one was programmed.
         let mut after_sanitize = all(Sanitized);
         after_sanitize[7] = Programmed;
         assert_eq!(
-            summarize_hek_slots(&Unused, &after_sanitize),
+            summarize_hek_slots(&Unused, 0, &after_sanitize),
             (ProgrammedPendingReset, 0)
         );
     }
@@ -896,7 +900,7 @@ mod hek_report_tests {
         let mut list = all(Unused);
         list[0] = Sanitized;
         assert_eq!(
-            summarize_hek_slots(&Programmed, &list),
+            summarize_hek_slots(&Programmed, 0, &list),
             (SanitizedPendingReset, 7)
         );
     }
@@ -905,6 +909,26 @@ mod hek_report_tests {
     fn a_permanent_hek_has_no_slot_remaining() {
         let mut list = all(Unused);
         list[0] = Programmed;
-        assert_eq!(summarize_hek_slots(&Permanent, &list), (Permanent, 0));
+        assert_eq!(summarize_hek_slots(&Permanent, 0, &list), (Permanent, 0));
+    }
+
+    #[test]
+    fn a_hek_in_another_slot_than_the_booted_one_is_pending_reset() {
+        // Booted with slot 1 in use; it was sanitized and slot 2 programmed before any reset.
+        let mut list = all(Unused);
+        list[0] = Sanitized;
+        list[1] = Sanitized;
+        list[2] = Programmed;
+        assert_eq!(
+            summarize_hek_slots(&Programmed, 1, &list),
+            (ProgrammedPendingReset, 5)
+        );
+        // The same slot is simply in use.
+        let mut in_use = all(Unused);
+        in_use[1] = Programmed;
+        assert_eq!(
+            summarize_hek_slots(&Programmed, 1, &in_use),
+            (Programmed, 7)
+        );
     }
 }
