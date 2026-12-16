@@ -98,6 +98,7 @@ pub struct ModelEmulated {
     otp_partitions: Rc<RefCell<Vec<u8>>>,
     otp_dai_log: Option<Rc<RefCell<Vec<String>>>>,
     mci_regs: Rc<RefCell<caliptra_emu_periph::mci::MciRegs>>,
+    mci_hw_error_fatal: Rc<Cell<u32>>,
     mcu_mailbox0: caliptra_mcu_emulator_periph::McuMailbox0Internal,
     mcu_mailbox1: caliptra_mcu_emulator_periph::McuMailbox0Internal,
     mcu_mbox_axi_user: u32,
@@ -451,6 +452,7 @@ impl McuHwModel for ModelEmulated {
             Rc::new(Cell::new(true)),
         );
         mci.set_fips_zeroization_cmd(fips_zeroization_cmd);
+        let mci_hw_error_fatal = mci.hw_error_fatal_handle();
 
         let usb_periph = caliptra_mcu_emulator_periph::UsbDevPeriph::new();
         let usb_host_controller = usb_periph.host_controller();
@@ -644,6 +646,7 @@ impl McuHwModel for ModelEmulated {
             otp_partitions,
             otp_dai_log,
             mci_regs,
+            mci_hw_error_fatal,
             mcu_mailbox0,
             mcu_mailbox1,
             mcu_mbox_axi_user: DEFAULT_MCU_MBOX_AXI_PAUSER,
@@ -852,6 +855,12 @@ impl McuHwModel for ModelEmulated {
             let current = u32::from(reg.read());
             reg.write(|_| (current | mask).into());
         }
+        Ok(())
+    }
+
+    fn inject_mci_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        self.mci_hw_error_fatal
+            .set(self.mci_hw_error_fatal.get() | mask);
         Ok(())
     }
 

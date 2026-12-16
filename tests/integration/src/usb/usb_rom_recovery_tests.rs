@@ -500,3 +500,202 @@ fn test_lpcip_usb_common_rom_reports_interrupted_fifo_batch() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+#[test]
+fn test_lpcip_usb_common_rom_reports_mci_boot_fsm_error_on_warm_reset() -> Result<()> {
+    use caliptra_mcu_ocp::protocol::{
+        device_status::{DeviceStatusValue, ProtocolError, RecoveryReasonCode},
+        recovery_status::DeviceRecoveryStatus,
+    };
+    use caliptra_mcu_registers_generated::mci::{
+        bits::{HwErrorFatal, ResetReason, WdtTimer1En},
+        regs::Mci as MciRegs,
+    };
+    use std::mem::offset_of;
+
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut transport = Transport::new()?;
+
+    // Latch sticky MCI HW_ERROR_FATAL.fsm_error and trigger warm reset with VBUS absent
+    // initially so driver.initialize() hits VbusTimeout before the host attaches.
+    transport
+        .model
+        .inject_mci_hw_fatal_error(HwErrorFatal::FsmError::SET.value)?;
+    let _ = transport.model.output().take(usize::MAX);
+    transport.model.warm_reset();
+    transport.model.lpcip_usb_host_controller.set_vbus(false);
+
+    let banner_deadline = Instant::now() + Duration::from_secs(10);
+    while !transport
+        .model
+        .output()
+        .peek()
+        .contains("[mcu-rom] MCI boot FSM error")
+    {
+        transport.step(1000)?;
+        ensure!(
+            Instant::now() < banner_deadline,
+            "ROM did not report MCI boot FSM error after warm reset:\n{}",
+            transport.model.output().peek()
+        );
+    }
+    // Exceed emulator poll_limit (10_000 polls) with VBUS off to exercise VbusTimeout.
+    transport.step(200_000)?;
+    assert!(
+        !transport.model.lpcip_usb_host_controller.connected(),
+        "USB must remain disconnected while VBUS is absent"
+    );
+
+    // Late VBUS attachment must still let ROM connect and serve failure status.
+    transport.model.lpcip_usb_host_controller.set_vbus(true);
+
+    let connect_deadline = Instant::now() + Duration::from_secs(10);
+    while !transport.model.lpcip_usb_host_controller.connected() {
+        transport.step(1000)?;
+        ensure!(
+            Instant::now() < connect_deadline,
+            "USB ROM did not connect after warm reset with fsm_error:\n{}",
+            transport.model.output().peek()
+        );
+    }
+
+    // Re-enumerate EP0 after warm reset.
+    transport
+        .model
+        .lpcip_usb_host_controller
+        .bus_reset(LpcipUsbSpeed::High)?;
+    transport.step(1000)?;
+    transport.address = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    transport
+        .model
+        .lpcip_usb_host_controller
+        .host_setup(0, &[0x80, 6, 0, 1, 0, 0, 18, 0])?;
+    let descriptor = transport.input(deadline)?;
+    assert_eq!(descriptor.len(), 18);
+    transport.output(&[], deadline)?;
+    transport.step(1000)?;
+    transport
+        .model
+        .lpcip_usb_host_controller
+        .host_setup(0, &[0, 5, 7, 0, 0, 0, 0, 0])?;
+    assert!(transport.input(deadline)?.is_empty());
+    transport.step(1000)?;
+    transport.address = 7;
+    transport
+        .model
+        .lpcip_usb_host_controller
+        .host_setup(7, &[0, 9, 1, 0, 0, 0, 0, 0])?;
+    assert!(transport.input(deadline)?.is_empty());
+    transport.step(1000)?;
+
+    // Read OCP Recovery v1.1 PROT_CAP, DEVICE_STATUS, and RECOVERY_STATUS over EP0.
+    let mut response = [0u8; CONTROL_MAX_BYTES];
+    let prot_cap_len = transport.read(
+        RecoveryCommand::ProtCap,
+        &mut response,
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(prot_cap_len, 15, "OCP PROT_CAP length");
+    assert_eq!(&response[..8], b"OCP RECV", "PROT_CAP magic");
+    assert_eq!(response[8..10], [1, 1], "PROT_CAP version 1.1");
+    assert_ne!(
+        u16::from_le_bytes([response[10], response[11]]) & (1 << 4),
+        0,
+        "PROT_CAP must advertise DEVICE_STATUS capability"
+    );
+
+    let status_len = transport.read(
+        RecoveryCommand::DeviceStatus,
+        &mut response,
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(status_len, 7, "OCP DEVICE_STATUS length");
+    assert_eq!(
+        response[0],
+        DeviceStatusValue::BootFailure as u8,
+        "DEVICE_STATUS must report BootFailure (0x0E)"
+    );
+    assert_eq!(
+        response[1],
+        ProtocolError::NoError as u8,
+        "DEVICE_STATUS protocol error must be NoError (0x00)"
+    );
+    assert_eq!(
+        u16::from_le_bytes([response[2], response[3]]),
+        RecoveryReasonCode::GenericHardwareError.to_u16(),
+        "DEVICE_STATUS recovery reason must be GenericHardwareError (0x0001)"
+    );
+
+    let rec_status_len = transport.read(
+        RecoveryCommand::RecoveryStatus,
+        &mut response,
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(rec_status_len, 2, "OCP RECOVERY_STATUS length");
+    assert_eq!(
+        response[0] & 0x0f,
+        DeviceRecoveryStatus::Failed as u8,
+        "RECOVERY_STATUS must report Failed (0x0C)"
+    );
+
+    // Status-only mode must reject host writes (recovery activation).
+    assert!(
+        transport
+            .write(
+                RecoveryCommand::RecoveryCtrl,
+                &[0, 0, 0x0f],
+                Duration::from_secs(2),
+            )
+            .is_err(),
+        "status-only mode must reject recovery activation"
+    );
+    // EP0 must continue servicing status reads after rejecting a write.
+    transport.read(
+        RecoveryCommand::RecoveryStatus,
+        &mut response,
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(response[0] & 0x0f, DeviceRecoveryStatus::Failed as u8);
+
+    let uart = transport.model.output().peek().to_owned();
+    assert!(
+        uart.contains("[mcu-rom] MCI boot FSM error"),
+        "expected MCI boot FSM error banner in UART:\n{uart}"
+    );
+
+    assert_ne!(
+        transport.mci_read(offset_of!(MciRegs, mci_reg_reset_reason) as u32)?
+            & ResetReason::WarmReset::SET.value,
+        0,
+        "RESET_REASON.WARM_RESET must be set"
+    );
+    assert_eq!(
+        transport.mci_read(offset_of!(MciRegs, mci_reg_wdt_timer1_en) as u32)?
+            & WdtTimer1En::Timer1En::SET.value,
+        0,
+        "MCU watchdog must be disabled in status-only USB loop"
+    );
+    assert_ne!(
+        transport.mci_read(offset_of!(MciRegs, mci_reg_hw_error_fatal) as u32)?
+            & HwErrorFatal::FsmError::SET.value,
+        0,
+        "ROM must leave sticky HW_ERROR_FATAL.fsm_error set until cold reset"
+    );
+    assert_eq!(
+        transport.mci_read(offset_of!(MciRegs, mci_reg_fw_error_fatal) as u32)?,
+        0,
+        "ROM must not write FW_ERROR_FATAL"
+    );
+    assert_eq!(
+        transport.mci_read(offset_of!(MciRegs, mci_reg_cptra_boot_go) as u32)?,
+        0,
+        "ROM must not release Caliptra Core via CPTRA_BOOT_GO"
+    );
+    let milestones = transport.model.mci_boot_milestones();
+    assert!(!milestones.contains(McuBootMilestones::WARM_RESET_FLOW_COMPLETE));
+    assert!(!milestones.contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE));
+    assert!(transport.activated.is_empty());
+    Ok(())
+}
