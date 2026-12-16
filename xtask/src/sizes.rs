@@ -87,6 +87,7 @@ fn collect_rows(variants: &[RomVariant]) -> Result<Vec<Row>> {
         rom_build(&CaliptraBuildArgs {
             platform: variant.platform,
             features: variant.features,
+            rom_cfgs: variant.rom_cfgs(),
             ..Default::default()
         })
         .with_context(|| format!("building ROM variant {display}"))?;

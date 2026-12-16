@@ -1021,6 +1021,7 @@ dependencies = [
  "caliptra-mcu-flash-image",
  "caliptra-mcu-hw-revision",
  "caliptra-mcu-pldm-fw-pkg",
+ "caliptra-mcu-rom-patch",
  "caliptra-mcu-tbf-header",
  "cargo_metadata",
  "cfg-if",
@@ -1030,6 +1031,7 @@ dependencies = [
  "openssl",
  "p384",
  "rayon",
+ "rustc-demangle",
  "semver",
  "serde",
  "serde_json",
@@ -1165,6 +1167,7 @@ name = "caliptra-mcu-config-emulator"
 version = "0.1.0"
 dependencies = [
  "caliptra-mcu-config",
+ "caliptra-mcu-rom-patch",
  "zerocopy",
 ]
 
@@ -1173,6 +1176,7 @@ name = "caliptra-mcu-config-fpga"
 version = "0.1.0"
 dependencies = [
  "caliptra-mcu-config",
+ "caliptra-mcu-rom-patch",
 ]
 
 [[package]]
@@ -1509,6 +1513,7 @@ dependencies = [
  "caliptra-mcu-tbf-header",
  "clap 4.5.51",
  "elf",
+ "gimli",
  "serde",
  "subst",
  "tempfile",
@@ -2721,7 +2726,6 @@ dependencies = [
  "crc",
  "defmt-decoder",
  "ecdsa",
- "elf",
  "fips204",
  "hex",
  "hkdf",
@@ -6602,6 +6606,12 @@ dependencies = [
  "libc",
  "libusb1-sys",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"

@@ -309,7 +309,24 @@ mod test {
     }
 
     pub(crate) fn compile_rom(feature: &str) -> PathBuf {
-        let requested_feature = feature;
+        let output = build_rom(feature, &[], false);
+        if feature.is_empty() {
+            let stable_output = target_binary(&format!("mcu_rom_default_{}.bin", platform()));
+            std::fs::copy(&output, &stable_output).expect("Failed to copy default MCU ROM");
+            stable_output
+        } else {
+            output
+        }
+    }
+
+    /// Compile the ROM with the given features and `--cfg` options for ROM patching: pinned
+    /// `noinline` whatever its features, so that a patch can be built for it. The ROM's ELF is
+    /// next to the returned binary, as `<rom>.elf`.
+    pub(crate) fn compile_patchable_rom(feature: &str, cfgs: &[&str]) -> PathBuf {
+        build_rom(feature, cfgs, true)
+    }
+
+    fn build_rom(feature: &str, cfgs: &[&str], patchable: bool) -> PathBuf {
         let feature = if TEST_HW_REVISION == "2.1.0" {
             if feature.is_empty() {
                 "hw-2-1".to_string()
@@ -326,17 +343,13 @@ mod test {
         let output: PathBuf = caliptra_mcu_builder::rom_build(&CaliptraBuildArgs {
             platform: Some(platform()),
             features: Some(&feature),
+            rom_cfgs: cfgs.iter().map(|cfg| cfg.to_string()).collect(),
+            rom_patchable: patchable,
             ..Default::default()
         })
         .expect("ROM build failed");
         assert!(output.exists());
-        if requested_feature.is_empty() {
-            let stable_output = target_binary(&format!("mcu_rom_default_{}.bin", platform()));
-            std::fs::copy(&output, &stable_output).expect("Failed to copy default MCU ROM");
-            stable_output
-        } else {
-            output
-        }
+        output
     }
 
     pub fn compile_runtime(feature: Option<&str>, example_app: bool) -> PathBuf {

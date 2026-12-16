@@ -29,7 +29,9 @@ SECTIONS
         NONPATCHABLE_TEXT_START = .;
         *(.text.nonpatchable .text.nonpatchable.*)
         PATCHABLE_TEXT_START = .;
-        *(.text*)
+        /* The firmware bundler fills this in: sorted by name for a ROM built
+           for ROM patching (firmware-bundler/src/rom_patching/). */
+        $PATCHABLE_TEXT_INPUT
         PATCHABLE_TEXT_END = .;
         *(.rodata*)
         . = ALIGN(4);
@@ -40,12 +42,15 @@ SECTIONS
     /* Replacement functions run from the MCI ROM Patch SRAM. The section is
        linked at its patch SRAM address and kept in the ELF (PROGBITS) so the
        patch builder can read its bytes; the ROM objcopy removes it from the
-       ROM image. It is empty unless a build tags code into it. */
+       ROM image. It is empty unless a build tags code into it. It is padded
+       to 8 bytes: VeeR fetches aligned 64-bit groups, and the patch SRAM
+       rejects reads of unwritten words. */
     .patch_funcs :
     {
         *(.patch_funcs)
         KEEP(*(.patch_funcs.keep))
         *(.patch_funcs.*)
+        . = ALIGN(8);
     } > PATCH_FUNCS
 
     .stack (NOLOAD):
@@ -114,3 +119,7 @@ STACK_ORIGIN = ORIGIN(RAM);
 /* Non-patchable code is only linked in by ROM patching, which also needs the
    `.patch_funcs` window. */
 ASSERT(PATCHABLE_TEXT_START == NONPATCHABLE_TEXT_START || PATCH_FUNCS_LENGTH > 0, "ROM patching code needs a .patch_funcs window: set rom_patch_funcs in the platform manifest")
+
+/* The 8-byte padding of .patch_funcs keeps whole 64-bit fetch groups only if
+   the section starts 8-byte aligned. */
+ASSERT(PATCH_FUNCS_START % 8 == 0, "rom_patch_funcs in the platform manifest must start 8-byte aligned")

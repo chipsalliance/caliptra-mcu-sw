@@ -11,11 +11,13 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
+use caliptra_mcu_hw_revision::HardwareRevision;
 use caliptra_mcu_tbf_header::TbfHeader;
 
 use crate::{
     args::{Common, LdArgs},
     manifest::{Binary, Manifest, Memory, RuntimeMemory, RuntimeVariant},
+    rom_patching,
     tbf::create_tbf_header,
     TOCK_ALIGNMENT,
 };
@@ -140,7 +142,10 @@ impl<'a> LdGeneration<'a> {
             Some(user_base) => &String::from_utf8(std::fs::read(user_base)?)?,
             None => BASE_ROM_LD_CONTENTS,
         };
-        let base_rom = content_aware_write(BASE_ROM_LD_PREFIX, rom_contents, &linker_dir)?;
+        let revision = HardwareRevision::from_env().map_err(anyhow::Error::msg)?;
+        let rom_patching = rom_patching::enabled(revision, &manifest.platform);
+        let rom_contents = rom_patching::rom_layout(rom_contents, rom_patching)?;
+        let base_rom = content_aware_write(BASE_ROM_LD_PREFIX, &rom_contents, &linker_dir)?;
 
         let kernel_contents = match &ld.kernel_ld_base {
             Some(user_base) => &String::from_utf8(std::fs::read(user_base)?)?,
@@ -704,14 +709,20 @@ fn content_aware_write(prefix: &str, content: &str, linker_dir: &Path) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::manifest::{App, Platform, Runtime};
+    use caliptra_mcu_hw_revision::Capability;
     use tempfile::TempDir;
 
     /// Create a platform with configurable memory sizes.
     /// All memory regions start at offset 0x0, 0x10000, and 0x20000 respectively.
-    fn test_platform(rom_size: u64, itcm_size: u64, ram_size: u64, dccm_size: u64) -> Platform {
+    pub(crate) fn test_platform(
+        rom_size: u64,
+        itcm_size: u64,
+        ram_size: u64,
+        dccm_size: u64,
+    ) -> Platform {
         Platform {
             name: "test".to_string(),
             tuple: "riscv32imc-unknown-none-elf".to_string(),
@@ -1172,6 +1183,59 @@ mod tests {
         let content = std::fs::read_to_string(script.linker_script).unwrap();
         assert!(content.contains("PATCH_FUNCS_START = 0x21200048;"));
         assert!(content.contains("PATCH_FUNCS_LENGTH = 0x400;"));
+    }
+
+    #[test]
+    fn rom_layout_sorts_patchable_text_only_with_rom_patching() {
+        // The base ROM layout written for `platform`.
+        let layout = |platform: Platform| {
+            let temp = TempDir::new().unwrap();
+            let manifest = test_manifest(
+                platform,
+                Some(test_binary("rom", 0x100, 0x100)),
+                RuntimeVariant::Kernel(test_binary("kernel", 0x100, 0x100)),
+                vec![],
+            );
+            generate_rom(&manifest, &test_common(&temp), &test_ld_args()).unwrap();
+            let linker_dir = temp
+                .path()
+                .join("target/riscv32imc-unknown-none-elf/linker-scripts");
+            std::fs::read_dir(linker_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().contains(BASE_ROM_LD_PREFIX))
+                .map(|path| std::fs::read_to_string(path).unwrap())
+                .unwrap()
+        };
+        let mut with_window = test_platform(0x1000, 0x1000, 0x1000, 0x1000);
+        with_window.rom_patch_funcs = Some(Memory {
+            offset: 0x2120_0048,
+            size: 0x400,
+        });
+        let revision = HardwareRevision::from_env().unwrap();
+        let sorted = revision.supports(Capability::RomPatching);
+        assert_eq!(
+            layout(with_window),
+            rom_patching::rom_layout(BASE_ROM_LD_CONTENTS, sorted).unwrap()
+        );
+        // Without a `.patch_funcs` window the ROM is not built for ROM patching.
+        assert_eq!(
+            layout(test_platform(0x1000, 0x1000, 0x1000, 0x1000)),
+            rom_patching::rom_layout(BASE_ROM_LD_CONTENTS, false).unwrap()
+        );
+
+        // The patchable input rule is the only line that depends on ROM patching.
+        let unsorted = rom_patching::rom_layout(BASE_ROM_LD_CONTENTS, false).unwrap();
+        let sorted = rom_patching::rom_layout(BASE_ROM_LD_CONTENTS, true).unwrap();
+        let changed: Vec<_> = unsorted
+            .lines()
+            .zip(sorted.lines())
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| (a.trim(), b.trim()))
+            .collect();
+        assert_eq!(changed, [("*(.text*)", "*(SORT_BY_NAME(.text*))")]);
+        assert_eq!(unsorted.lines().count(), sorted.lines().count());
+        assert!(!unsorted.contains('$'));
     }
 
     #[test]

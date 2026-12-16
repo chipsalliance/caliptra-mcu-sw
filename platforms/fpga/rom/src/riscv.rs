@@ -319,7 +319,9 @@ pub extern "C" fn rom_entry() -> ! {
         0,
         primary_flash_ctrl.capacity(),
     )
-    .expect("Failed to create flash partition");
+    .unwrap_or_else(|_| {
+        caliptra_mcu_rom_common::fatal_error(FpgaError::InitFlashPartitionDriver.into())
+    });
 
     // This token is fixed in the FPGA RTL and is specified in LE order.
     let unlock_token: LifecycleToken = 0xF12A5911421748A2ADFC9693EF1FADEAu128.to_le_bytes().into();
@@ -666,5 +668,15 @@ fn exit_rom(addr: u32) -> ! {
                 in("a3") addr,
                 options(noreturn),
         }
+    }
+}
+
+enum FpgaError {
+    InitFlashPartitionDriver,
+}
+
+impl From<FpgaError> for caliptra_mcu_error::McuError {
+    fn from(err: FpgaError) -> Self {
+        Self::new_vendor(err as u32)
     }
 }

@@ -119,14 +119,16 @@ pub const ROM_ONLY_TEST_FEATURES: &[&str] = &[
 pub const LATEST_ROM_ONLY_TEST_FEATURES: &[&str] =
     &["test-lpcip-usb-enumeration", "test-lpcip-usb-ocp-recovery"];
 
-// `test-rom-patch-demo` and `test-rom-exception` are listed so that precheckin builds,
-// size-checks, lints and panic-checks each variant. The integration tests do not use these
-// builds: they compile their own copy from source, because they need the matching `.elf`.
-pub const LATEST_EMULATOR_ROM_ONLY_TEST_FEATURES: &[&str] = &[
-    "test-lpcip-usb-host",
-    "test-rom-patch-demo",
-    "test-rom-exception",
-];
+// `test-rom-exception` is listed so that precheckin builds, size-checks, lints and panic-checks
+// it. The ROM patching integration tests do not use this build: they compile their own copy from
+// source, because they need the matching `.elf`.
+pub const LATEST_EMULATOR_ROM_ONLY_TEST_FEATURES: &[&str] =
+    &["test-lpcip-usb-host", "test-rom-exception"];
+
+/// `--cfg` options of the emulator ROM that precheckin builds, size-checks, lints and panic-checks
+/// on hardware with ROM patching: the ROM patching demo (a cfg, not a feature: see the patch
+/// builder).
+pub const ROM_PATCHING_EMULATOR_ROM_TEST_CFGS: &[&str] = &["rom_patch_demo"];
 
 pub const LATEST_FPGA_ROM_ONLY_TEST_FEATURES: &[&str] = &["htg940"];
 
@@ -169,19 +171,42 @@ pub struct RomVariant {
     /// Feature list passed to `--features`. `None` builds with no extra
     /// features (the crate's default feature set).
     pub features: Option<&'static str>,
+    /// A `--cfg` option passed to `--cfg` (the ROM's rustflags), if any.
+    pub cfg: Option<&'static str>,
 }
 
 impl RomVariant {
     pub const fn new(platform: Option<&'static str>, features: Option<&'static str>) -> Self {
-        Self { platform, features }
+        Self {
+            platform,
+            features,
+            cfg: None,
+        }
+    }
+
+    /// This variant built with the `--cfg` option `cfg`.
+    pub const fn with_cfg(self, cfg: &'static str) -> Self {
+        Self {
+            cfg: Some(cfg),
+            ..self
+        }
+    }
+
+    /// The `--cfg` options to build the variant with.
+    pub fn rom_cfgs(&self) -> Vec<String> {
+        self.cfg.iter().map(|cfg| cfg.to_string()).collect()
     }
 
     /// Pretty display name suitable for tables, logs, and error messages.
     pub fn display(&self) -> String {
         let platform = self.platform.unwrap_or("emulator");
-        match self.features {
+        let name = match self.features {
             Some(f) if !f.is_empty() => format!("{platform} [{f}]"),
             _ => format!("{platform} (default)"),
+        };
+        match self.cfg {
+            Some(cfg) => format!("{name} --cfg {cfg}"),
+            None => name,
         }
     }
 }
@@ -233,6 +258,11 @@ pub fn default_rom_variants(
             variants.push(RomVariant::new(platform, Some(feature)));
         }
     }
+    if revision.supports(Capability::RomPatching) {
+        for cfg in ROM_PATCHING_EMULATOR_ROM_TEST_CFGS {
+            variants.push(RomVariant::new(None, None).with_cfg(cfg));
+        }
+    }
     variants
 }
 
@@ -274,7 +304,11 @@ pub fn parse_variants(s: &str) -> Result<Vec<RomVariant>, String> {
         } else {
             Some(features_normalized.leak())
         };
-        out.push(RomVariant { platform, features });
+        out.push(RomVariant {
+            platform,
+            features,
+            cfg: None,
+        });
     }
     if out.is_empty() {
         return Err(format!("no variants parsed from {s:?}"));
@@ -319,6 +353,16 @@ mod tests {
         assert!(!latest.contains(&RomVariant::new(Some("fpga"), Some("test-lpcip-usb-host"))));
         assert!(latest.contains(&RomVariant::new(Some("fpga"), Some("htg940"))));
         assert!(!latest.contains(&RomVariant::new(None, Some("htg940"))));
+    }
+
+    #[test]
+    fn rom_patching_demo_is_checked_only_with_rom_patching() {
+        let demo = RomVariant::new(None, None).with_cfg("rom_patch_demo");
+        assert!(default_rom_variants(HardwareRevision::Latest).contains(&demo));
+        assert!(!default_rom_variants(HardwareRevision::V2_1).contains(&demo));
+        assert_eq!(demo.display(), "emulator (default) --cfg rom_patch_demo");
+        assert_eq!(demo.rom_cfgs(), ["rom_patch_demo"]);
+        assert!(RomVariant::new(None, None).rom_cfgs().is_empty());
     }
 
     #[test]
