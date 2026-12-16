@@ -13,15 +13,45 @@ use smallvec::SmallVec;
 /// forever in the panic/shutdown path.
 const MAX_APPEND_SYNC_YIELDS: u32 = 64;
 
-type LoggingSlots = SmallVec<[(u32, u32); 4]>;
+#[derive(Clone, Copy, PartialEq)]
+enum AppendState {
+    Idle,
+    Pending,
+    Completed,
+    Abandoned,
+}
+
+struct SlotState {
+    key: (u32, u32),
+    append: AppendState,
+}
+
+type LoggingSlots = SmallVec<[SlotState; 4]>;
 
 // Inline slots leave small app heaps available for subscription futures.
 static LOGGING_SLOTS: Mutex<CriticalSectionRawMutex, RefCell<LoggingSlots>> =
     Mutex::new(RefCell::new(LoggingSlots::new_const()));
 
+fn set_append_state(driver_num: u32, state: AppendState) {
+    LOGGING_SLOTS.lock(|slots| {
+        if let Some(slot) = slots
+            .borrow_mut()
+            .iter_mut()
+            .find(|slot| slot.key == (driver_num, subscribe::APPEND_DONE))
+        {
+            slot.append = state;
+        }
+    });
+}
+
+fn append_completed(driver_num: u32) {
+    set_append_state(driver_num, AppendState::Completed);
+}
+
 struct LoggingSlot<S: Syscalls> {
     driver_num: u32,
     upcall: u32,
+    tracked: bool,
     _syscalls: PhantomData<S>,
 }
 
@@ -29,16 +59,52 @@ impl<S: Syscalls> LoggingSlot<S> {
     fn acquire(driver_num: u32, upcall: u32) -> Result<Self, ErrorCode> {
         LOGGING_SLOTS.lock(|slots| {
             let mut slots = slots.borrow_mut();
-            if slots.contains(&(driver_num, upcall)) {
+            if slots.iter().any(|slot| slot.key == (driver_num, upcall)) {
                 return Err(ErrorCode::Busy);
             }
             slots.try_reserve(1).map_err(|_| ErrorCode::NoMem)?;
-            slots.push((driver_num, upcall));
+            slots.push(SlotState {
+                key: (driver_num, upcall),
+                append: AppendState::Idle,
+            });
             Ok(())
         })?;
         Ok(Self {
             driver_num,
             upcall,
+            tracked: true,
+            _syscalls: PhantomData,
+        })
+    }
+
+    fn for_exit(driver_num: u32) -> Result<Self, ErrorCode> {
+        let upcall = subscribe::APPEND_DONE;
+        let mut yields = 0;
+        loop {
+            let state = LOGGING_SLOTS.lock(|slots| {
+                slots
+                    .borrow()
+                    .iter()
+                    .find(|slot| slot.key == (driver_num, upcall))
+                    .map(|slot| slot.append)
+            });
+            match state {
+                None => return Self::acquire(driver_num, upcall),
+                Some(AppendState::Idle | AppendState::Completed) => break,
+                Some(AppendState::Abandoned) => return Err(ErrorCode::Busy),
+                Some(AppendState::Pending) => {
+                    if yields >= MAX_APPEND_SYNC_YIELDS {
+                        return Err(ErrorCode::Busy);
+                    }
+                    yields += 1;
+                    S::yield_wait();
+                }
+            }
+        }
+        Ok(Self {
+            driver_num,
+            upcall,
+            tracked: false,
             _syscalls: PhantomData,
         })
     }
@@ -54,9 +120,17 @@ impl<S: Syscalls> Drop for LoggingSlot<S> {
         }
         // Keep ownership until both the subscription and allowed buffer are released.
         LOGGING_SLOTS.lock(|slots| {
-            slots
-                .borrow_mut()
-                .retain(|slot| *slot != (self.driver_num, self.upcall));
+            let mut slots = slots.borrow_mut();
+            let key = (self.driver_num, self.upcall);
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.key == key) {
+                // Unregistering a timed-out append does not complete its write.
+                if slot.append == AppendState::Pending {
+                    slot.append = AppendState::Abandoned;
+                }
+            }
+            if self.tracked {
+                slots.retain(|slot| slot.key != key || slot.append == AppendState::Abandoned);
+            }
         });
     }
 }
@@ -124,12 +198,15 @@ impl<S: Syscalls> LoggingSyscall<S> {
                 ro_allow::APPEND,
                 entry,
             );
+            sub.registration_result()?;
+            sub.set_completion_hook(self.driver_num, append_completed);
             if let Err(e) = S::command(self.driver_num, logging_cmd::APPEND, entry.len() as u32, 0)
                 .to_result::<(), ErrorCode>()
             {
                 sub.cancel();
                 Err(e)?;
             }
+            set_append_state(self.driver_num, AppendState::Pending);
             Ok(TockSubscribe::subscribe_finish(sub))
         })?
         .await;
@@ -145,14 +222,37 @@ impl<S: Syscalls> LoggingSyscall<S> {
     /// A fully unresponsive capsule (no upcall at all) still blocks in
     /// `yield_wait` and relies on the platform watchdog.
     pub fn append_entry_sync(&self, entry: &[u8]) -> Result<(), ErrorCode> {
+        let slot = LoggingSlot::<S>::acquire(self.driver_num, subscribe::APPEND_DONE)?;
+        self.append_entry_sync_with_slot(entry, slot)
+    }
+
+    /// Appends synchronously during terminal panic/shutdown handling, bypassing
+    /// ownership retained by suspended tasks after their original callback runs.
+    /// Waiting uses the same upcall limit and watchdog policy as normal sync append.
+    /// Driver errors still propagate.
+    ///
+    /// # Safety
+    ///
+    /// No suspended logging operation may resume after this call. The caller
+    /// must terminate the process rather than return to normal execution.
+    pub unsafe fn append_entry_sync_on_exit(&self, entry: &[u8]) -> Result<(), ErrorCode> {
+        self.append_entry_sync_with_slot(entry, LoggingSlot::<S>::for_exit(self.driver_num)?)
+    }
+
+    fn append_entry_sync_with_slot(
+        &self,
+        entry: &[u8],
+        slot: LoggingSlot<S>,
+    ) -> Result<(), ErrorCode> {
         let done = Cell::new(false);
         let err = Cell::new(0u32);
-        let listener = AppendDoneListener(&done, &err);
+        let listener = AppendDoneListener(&done, &err, self.driver_num);
 
         {
-            let _registration = AppendRegistration::<S>::new(self.driver_num, entry, &listener)?;
+            let _registration = AppendRegistration::<S>::new(slot, entry, &listener)?;
             S::command(self.driver_num, logging_cmd::APPEND, entry.len() as u32, 0)
                 .to_result::<(), ErrorCode>()?;
+            set_append_state(self.driver_num, AppendState::Pending);
             let mut yields = 0;
             while !done.get() {
                 if yields >= MAX_APPEND_SYNC_YIELDS {
@@ -248,7 +348,7 @@ fn upcall_err_to_result(err: u32) -> Result<(), ErrorCode> {
 
 /// Captures the append-done upcall for [`LoggingSyscall::append_entry_sync`].
 /// The append-done upcall arguments are `(length, records_lost, error)`.
-struct AppendDoneListener<'a>(&'a Cell<bool>, &'a Cell<u32>);
+struct AppendDoneListener<'a>(&'a Cell<bool>, &'a Cell<u32>, u32);
 
 struct AppendRegistration<'a, S: Syscalls> {
     _slot: LoggingSlot<S>,
@@ -258,14 +358,15 @@ struct AppendRegistration<'a, S: Syscalls> {
 
 impl<'a, S: Syscalls> AppendRegistration<'a, S> {
     fn new(
-        driver_num: u32,
+        slot: LoggingSlot<S>,
         entry: &'a [u8],
         listener: &'a AppendDoneListener<'a>,
     ) -> Result<Self, ErrorCode> {
         use caliptra_mcu_libtock_platform::{allow_ro, return_variant, syscall_class};
+        let driver_num = slot.driver_num;
         // The guard retains both borrows and unregisters before either can expire.
         let registration = Self {
-            _slot: LoggingSlot::acquire(driver_num, subscribe::APPEND_DONE)?,
+            _slot: slot,
             _entry: entry,
             _listener: listener,
         };
@@ -311,6 +412,7 @@ extern "C" fn append_done(
     let listener = unsafe { &*data };
     listener.1.set(error);
     listener.0.set(true);
+    append_completed(listener.2);
 }
 
 // -----------------------------------------------------------------------------

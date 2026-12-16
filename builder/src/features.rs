@@ -34,6 +34,7 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-log-flash-usermode",
     "test-logging-driver",
     "test-defmt-logging-mailbox",
+    "test-defmt-logging-panic",
     "test-defmt-logging-release",
     "test-defmt-logging-vdm",
     "test-mctp-ctrl-cmds",
