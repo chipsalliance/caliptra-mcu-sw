@@ -12,6 +12,7 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
         hw_revision,
         trace,
         i3c_port,
+        external_bmc,
         features,
         no_stdin,
         caliptra_rom,
@@ -186,6 +187,13 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
     let port = format!("{}", i3c_port.unwrap_or(0));
     if i3c_port.is_some() {
         cargo_run_args.extend(["--i3c-port", &port]);
+    }
+    if external_bmc {
+        cargo_run_args.push("--external-bmc");
+        println!("Images for the external BMC to send, in order:");
+        for image in [&caliptra_firmware, &soc_manifest, &tock_binary] {
+            println!("  {}", image.display());
+        }
     }
     if trace {
         cargo_run_args.extend(["-t", "-l", PROJECT_ROOT.to_str().unwrap()]);

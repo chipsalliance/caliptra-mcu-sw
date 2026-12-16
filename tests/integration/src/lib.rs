@@ -20,6 +20,8 @@ mod test_defmt_logging_vdm;
 mod test_dot;
 mod test_dpe_handle_store;
 mod test_exception_handler;
+#[cfg(not(feature = "fpga_realtime"))]
+mod test_external_bmc;
 mod test_external_otp;
 mod test_firmware_update;
 mod test_fpga_flash_ctrl;
@@ -104,6 +106,9 @@ mod test {
         pub otp_memory: Option<Vec<u8>>,
         pub caliptra_soc_axi_user: Option<u32>,
         pub flash_boot: bool,
+        /// Leave recovery to a Recovery Agent on the I3C socket. Emulator only;
+        /// needs `i3c_port`, and `rom_only` so that the test can run the agent.
+        pub external_bmc: bool,
         /// Seed the primary flash with the built firmware bundle without
         /// requesting ROM flash boot. This lets runtime tests boot through the
         /// normal recovery path while user-app flash loaders read SoC images
@@ -163,6 +168,7 @@ mod test {
                 otp_memory: None,
                 caliptra_soc_axi_user: None,
                 flash_boot: false,
+                external_bmc: false,
                 seed_primary_flash_image: false,
                 force_fuse_owner_pk_hash: false,
                 rom_feature: None,
@@ -616,16 +622,10 @@ mod test {
         }
     }
 
-    pub fn start_runtime_hw_model(params: TestParams) -> DefaultHwModel {
-        let TestBinaries {
-            vendor_pk_hash_u8,
-            caliptra_rom,
-            caliptra_fw,
-            mcu_rom,
-            soc_manifest,
-            mcu_runtime,
-            flash_image,
-        } = match FirmwareBinaries::from_env() {
+    /// Firmware that [`start_runtime_hw_model`] boots for `params`, before it
+    /// applies the `custom_*` overrides.
+    pub fn runtime_test_binaries(params: &TestParams) -> TestBinaries {
+        match FirmwareBinaries::from_env() {
             Ok(binaries)
                 if params.firmware_prefix.is_none()
                     && params.custom_mcu_runtime.is_none()
@@ -643,9 +643,21 @@ mod test {
             }
             _ => {
                 println!("Could not find prebuilt firmware binaries, building firmware...");
-                build_test_binaries(&params)
+                build_test_binaries(params)
             }
-        };
+        }
+    }
+
+    pub fn start_runtime_hw_model(params: TestParams) -> DefaultHwModel {
+        let TestBinaries {
+            vendor_pk_hash_u8,
+            caliptra_rom,
+            caliptra_fw,
+            mcu_rom,
+            soc_manifest,
+            mcu_runtime,
+            flash_image,
+        } = runtime_test_binaries(&params);
 
         // Use custom MCU ROM if provided, otherwise use prebuilt/compiled
         let mcu_rom = if let Some(custom_rom) = params.custom_mcu_rom {
@@ -799,6 +811,7 @@ mod test {
             lifecycle_controller_state: params.lifecycle_controller_state,
             primary_flash_initial_contents,
             flash_boot: params.flash_boot,
+            external_bmc: params.external_bmc,
             force_fuse_owner_pk_hash: params.force_fuse_owner_pk_hash,
             active_i3c1: params.active_i3c1,
             debug_intent: params.debug_intent,

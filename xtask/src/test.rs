@@ -204,6 +204,7 @@ pub(crate) fn test_xtask_runtime() -> Result<()> {
         hw_revision: semver::Version::new(2, 0, 0),
         trace: false,
         i3c_port: None,
+        external_bmc: false,
         features: vec!["test-xtask-runtime".to_string()],
         no_stdin: true,
         caliptra_rom: None,
