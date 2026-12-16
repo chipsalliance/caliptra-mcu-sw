@@ -206,7 +206,7 @@ pub const DPE_P384_SIGNATURE_SIZE: usize = 96;
 
 const TAG_TCI_REQ_LEN: usize = size_of::<TagTciReq>();
 const GET_TAGGED_TCI_REQ_LEN: usize = size_of::<GetTaggedTciReq>();
-/// Bytes of `GetTaggedTciResp` this module consumes, excluding the trailing `svn`.
+/// Bytes of `GetTaggedTciResp` this module consumes. Caliptra's response also carries a trailing `svn` that is not read; the response buffer stops short of it.
 const GET_TAGGED_TCI_RESP_LEN: usize = offset_of!(GetTaggedTciResp, svn);
 const GET_TAGGED_TCI_RESP_CUMULATIVE_OFF: usize = offset_of!(GetTaggedTciResp, tci_cumulative);
 const GET_TAGGED_TCI_RESP_CURRENT_OFF: usize = offset_of!(GetTaggedTciResp, tci_current);
@@ -743,8 +743,9 @@ pub async fn dpe_get_cert_chain_chunk<A: ScratchAlloc>(
     )?;
     let mbox_cmd = profile.invoke_cmd_id();
 
-    // DPE returns the full fixed-size chain array, even for a smaller requested chunk.
-    let rsp_max = INVOKE_DPE_RESP_PREFIX_LEN + size_of::<GetCertificateChainResp>();
+    // Allocate response: outer prefix + DPE response hdr + cert_size
+    // + chain bytes (up to DPE_MAX_CHUNK_SIZE).
+    let rsp_max = INVOKE_DPE_RESP_PREFIX_LEN + GET_CERT_CHAIN_RESP_CHAIN_OFF + DPE_MAX_CHUNK_SIZE;
     let mut rsp = alloc.alloc(rsp_max)?;
     let rsp_len = mbox_execute(mbox_cmd, &req, &mut rsp).await?;
 
@@ -1496,7 +1497,7 @@ pub async fn dpe_tag_tci<A: ScratchAlloc>(
 #[inline(never)]
 pub async fn dpe_get_tagged_tci<A: ScratchAlloc>(alloc: &A, tag: u32) -> McuResult<DpeTaggedTci> {
     let req = build_get_tagged_tci_req(alloc, tag)?;
-    let mut rsp = alloc.alloc(size_of::<GetTaggedTciResp>())?;
+    let mut rsp = alloc.alloc(GET_TAGGED_TCI_RESP_LEN)?;
     let rsp_len = mbox_execute(CMD_DPE_GET_TAGGED_TCI, &req, &mut rsp).await?;
     parse_get_tagged_tci_response(&rsp, rsp_len)
 }
@@ -2490,7 +2491,8 @@ mod tests {
             tci_current: [0x22; DPE_TCI_MEASUREMENT_SIZE],
             svn: 0x0102_0304,
         };
-        let rsp = expected.as_bytes();
+        // Only the bytes ahead of `svn` are requested from the mailbox and read.
+        let rsp = &expected.as_bytes()[..GET_TAGGED_TCI_RESP_LEN];
         assert_eq!(
             parse_get_tagged_tci_response(rsp, rsp.len()).unwrap(),
             DpeTaggedTci {

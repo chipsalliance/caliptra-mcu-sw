@@ -2,12 +2,9 @@
 
 //! This provides the mailbox capsule that calls the underlying mailbox driver to
 //! communicate with Caliptra.
-//!
-//! Response buffers specify capacity; completion reports the actual response length.
-//! Command-specific response lengths are validated by userspace.
 
 use crate::dma::hil::{Dma, DmaRoute, DmaStatus};
-use caliptra_api::mailbox::{MailboxRespHeader, SUBSYSTEM_MAILBOX_SIZE_LIMIT};
+use caliptra_api::mailbox::SUBSYSTEM_MAILBOX_SIZE_LIMIT;
 use caliptra_api::CaliptraApiError;
 use caliptra_mcu_romtime::println;
 use caliptra_mcu_romtime::CaliptraSoC;
@@ -587,8 +584,7 @@ impl<'a, A: Alarm<'a>> Mailbox<'a, A> {
                 if let Ok(rw_buffer) = kernel_data.get_readwrite_processbuffer(rw_allow::RESPONSE) {
                     match rw_buffer.mut_enter(|app_buffer| {
                         self.resp_size.set(app_buffer.len());
-                        self.resp_min_size
-                            .set(core::mem::size_of::<MailboxRespHeader>());
+                        self.resp_min_size.set(app_buffer.len());
                         self.copy_from_mailbox(driver, app_buffer)
                     }) {
                         Err(err) => {
