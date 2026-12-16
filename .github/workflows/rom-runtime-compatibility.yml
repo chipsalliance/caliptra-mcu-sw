@@ -102,6 +102,7 @@ jobs:
     env:
       LABEL: ${{ matrix.label }}
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+      CURRENT_CORE_SHA: ${{ needs.resolve.outputs.core-sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -113,6 +114,9 @@ jobs:
           sudo apt-get update -qy
           sudo apt-get install -qy build-essential libclang-dev llvm pkg-config libssl-dev cmake
           rustup toolchain install "$RUSTUP_TOOLCHAIN" -c rust-src,llvm-tools,rustc-dev -t riscv32imc-unknown-none-elf
+      - name: Select pinned Caliptra 2.1 software for the current runtime
+        if: ${{ matrix.label == 'main-2.1' }}
+        run: CALIPTRA_HW_REV=latest cargo xtask switch-version "$CALIPTRA_HW_REV"
       - name: Build each selected image once without changing historical sources
         shell: bash
         run: |
@@ -225,7 +229,18 @@ jobs:
             cp common/config/src/version.rs output/
             cp common/mcu-mbox/src/messages.rs output/
           fi
-          git diff --exit-code HEAD -- Cargo.lock rust-toolchain.toml
+          git diff --exit-code HEAD -- rust-toolchain.toml
+          if [ "$LABEL" = main-2.1 ]; then
+            actual_core_sha="$(git -C core/caliptra-sw rev-parse HEAD)"
+            if [ "$actual_core_sha" != "$CURRENT_CORE_SHA" ]; then
+              echo "Expected Caliptra 2.1 Core $CURRENT_CORE_SHA, found $actual_core_sha" >&2
+              exit 1
+            fi
+            cmp Cargo.lock core/locks/2.1/workspace.lock
+            cmp caliptra-util-host/Cargo.lock core/locks/2.1/util-host.lock
+          else
+            git diff --exit-code HEAD -- Cargo.lock
+          fi
           git submodule foreach --recursive 'git diff --exit-code HEAD --'
           python3 - <<'PY'
           import hashlib, json, os, pathlib, re
@@ -278,6 +293,8 @@ jobs:
           sudo apt-get install -qy build-essential libclang-dev llvm pkg-config libssl-dev cmake
           rustup toolchain install "$RUSTUP_TOOLCHAIN" -c rust-src,llvm-tools,rustc-dev -t riscv32imc-unknown-none-elf
           curl -LsSf https://get.nexte.st/0.9.118/linux | tar zxf - -C "$HOME/.cargo/bin"
+      - name: Select pinned Caliptra 2.1 software for the test archive
+        run: CALIPTRA_HW_REV=latest cargo xtask switch-version "$CALIPTRA_HW_REV"
       - uses: actions/download-artifact@v8
         with:
           pattern: compatibility-image-*
