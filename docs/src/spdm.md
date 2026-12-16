@@ -188,6 +188,7 @@ See [Secure Session Management](#secure-session-management) for details.
 | `KEY_EXCHANGE` → `KEY_EXCHANGE_RSP` (0xE4)                   | Yes     | No        | No          |
 | `FINISH` → `FINISH_RSP` (0xE5)                               | No      | Yes       | No          |
 | `END_SESSION` → `END_SESSION_ACK` (0xEC)                     | No      | No        | Yes         |
+| `HEARTBEAT` → `HEARTBEAT_ACK` (0xE8)                         | No      | No        | Yes [^hb]   |
 | `VENDOR_DEFINED_REQUEST` → `VENDOR_DEFINED_RESPONSE` (0xFE)  | Yes [^vdm] | Yes    | Yes         |
 | `CHUNK_SEND` → `CHUNK_SEND_ACK` (0x85)                       | Yes     | Yes       | Yes         |
 | `CHUNK_GET` → `CHUNK_RESPONSE` (0x86)                        | Yes     | Yes       | Yes         |
@@ -198,6 +199,11 @@ See [Secure Session Management](#secure-session-management) for details.
 [^vdm]: Only if a VDM backend is registered. PCI-SIG vendor-defined
     messages (IDE_KM, TDISP) are only accepted inside a secure session.
 
+[^hb]: Only with the `spdm-set-heartbeat` feature and when both the requester
+    and the responder set `HBEAT_CAP`; otherwise `UnsupportedRequest` in every
+    context. With the feature, a `HEARTBEAT` outside a session gets
+    `SessionRequired`.
+
 [^setcert]: Only with the `set-certificate` feature. Inside a session,
     `SET_CERTIFICATE` is accepted only when it is carried in `CHUNK_SEND`; a
     direct `SET_CERTIFICATE` request is answered with `UnsupportedRequest`.
@@ -206,8 +212,8 @@ Requests that are not allowed in the current context are rejected:
 
 - `FINISH` and `END_SESSION` outside a session: `SessionRequired`.
 - Other requests in a session's wrong state: `UnexpectedRequest`.
-- All other request codes, for example `PSK_EXCHANGE`, `HEARTBEAT`,
-  `KEY_UPDATE`, `GET_CSR` and encapsulated requests: `UnsupportedRequest`.
+- All other request codes, for example `PSK_EXCHANGE`, `KEY_UPDATE`,
+  `GET_CSR` and encapsulated requests: `UnsupportedRequest`.
 
 ### Run Loop
 `run()` processes one request at a time and never returns unless the

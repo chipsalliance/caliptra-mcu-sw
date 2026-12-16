@@ -38,6 +38,7 @@ version defines it.
 | `ENCRYPT_CAP` (6)             | Yes        | Only if the transport supports secured messages [^sm]                     |
 | `MAC_CAP` (7)                 | Yes        | Only if the transport supports secured messages [^sm]                     |
 | `KEY_EX_CAP` (9)              | Yes        | Only if the transport supports secured messages [^sm]                     |
+| `HBEAT_CAP` (13)              | Optional   | `spdm-set-heartbeat` feature, `HeartbeatPeriod` 3 s [^hb]                 |
 | `CHUNK_CAP` (17)              | Yes        | Only if the PAL can buffer at least one transport MTU                     |
 | `ALIAS_CERT_CAP` (18)         | Yes        |                                                                           |
 | `SET_CERT_CAP` (19)           | Optional   | `set-certificate` feature                                                 |
@@ -46,10 +47,16 @@ version defines it.
 | `LARGE_RESP_CAP` (31)         | Yes        | SPDM 1.4 only                                                             |
 
 All other flags are not advertised. These include `CACHE_CAP`,
-`MEAS_FRESH_CAP`, `MUT_AUTH_CAP`, `PSK_CAP`, `ENCAP_CAP`, `HBEAT_CAP`,
+`MEAS_FRESH_CAP`, `MUT_AUTH_CAP`, `PSK_CAP`, `ENCAP_CAP`,
 `KEY_UPD_CAP`, `HANDSHAKE_IN_THE_CLEAR_CAP`, `PUB_KEY_ID_CAP`, `CSR_CAP`,
 `CERT_INSTALL_RESET_CAP`, `EP_INFO_CAP`, `MEL_CAP`, `EVENT_CAP`,
 `SET_KEY_PAIR_INFO_CAP` and `SET_KEY_PAIR_RESET_CAP`.
+
+[^hb]: The `spdm-set-heartbeat` user-app feature is off by default. When it is
+    on, `KEY_EXCHANGE_RSP` carries a `HeartbeatPeriod` of 3 s if the requester
+    also sets `HBEAT_CAP`. The responder then ends an established session
+    after two periods (6 s) without a successfully decrypted request in it.
+    Without the feature, `HeartbeatPeriod` is 0.
 
 Other `CAPABILITIES` fields:
 
@@ -95,8 +102,10 @@ are not supported.
   requester (`MUT_AUTH_CAP`, encapsulated requests).
 - **No pre-shared keys**: sessions are only created with `KEY_EXCHANGE`,
   not `PSK_EXCHANGE`.
-- **No `HEARTBEAT` or `KEY_UPDATE`**: session keys are not updated during a
-  session.
+- **No `KEY_UPDATE`**: session keys are not updated during a session.
+- **`HEARTBEAT` is optional**: it is answered only with the
+  `spdm-set-heartbeat` feature (off by default); see
+  [Supported Requests](./spdm.md#supported-requests).
 - **`FINISH` is always encrypted**: `HANDSHAKE_IN_THE_CLEAR_CAP` is not
   supported.
 - **Secure sessions only over DOE**: see
