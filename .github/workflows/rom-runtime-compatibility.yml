@@ -227,6 +227,16 @@ jobs:
               cp "target/riscv32imc-unknown-none-elf/release/$mode.bin" output/
             done
             cp common/config/src/version.rs output/
+            rustc --edition=2021 --cfg "hw_rev=\"$CALIPTRA_HW_REV\"" -o target/compat-runtime-version - <<'RS'
+          #[path = "common/config/src/version.rs"]
+          mod version;
+
+          fn main() {
+              let packed = version::get_mcu_runtime_version();
+              println!("{}.{}.{}", packed >> 24, (packed >> 16) & 0xff, packed & 0xffff);
+          }
+          RS
+            target/compat-runtime-version > output/runtime-version.txt
             cp common/mcu-mbox/src/messages.rs output/
           fi
           git diff --exit-code HEAD -- rust-toolchain.toml
@@ -259,8 +269,8 @@ jobs:
           elif not os.environ["LABEL"].startswith("core"):
               data["embedded_configuration"] = {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
                   for pattern in ["*attestation_manifest.toml", "*soc_image_descriptors.toml"] for f in p.glob(pattern)}
-              text = (p/"version.rs").read_text()
-              data["version"] = ".".join(re.search(rf"MCU_RUNTIME_VERSION_{n}: u32 = (\d+);", text)[1] for n in ["MAJOR","MINOR","PATCH"])
+              data["version"] = (p/"runtime-version.txt").read_text().strip()
+              assert re.fullmatch(r"\d+\.\d+\.\d+", data["version"]), "Invalid runtime version"
               text = (p/"messages.rs").read_text()
               data["command_ids"] = {n: int(v.replace("_",""), 0) for n,v in re.findall(r"pub const (MC_\w+): Self = Self\((0x[0-9a-fA-F_]+|\d+)\);", text)}
               assert data["command_ids"], "No selected command IDs"

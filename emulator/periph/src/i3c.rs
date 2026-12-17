@@ -329,6 +329,10 @@ impl I3c {
             polls_remaining,
         });
         self.tti_ibi_buffer.drain(..padded_len);
+        // A newly queued IBI must not wait for the slow idle poll.
+        if polls_remaining.is_some() {
+            self.timer.schedule_poll_in(1);
+        }
     }
 
     fn complete_pending_ibi(&mut self) {
@@ -1287,6 +1291,33 @@ mod tests {
             read_back.iter().map(|&(word, _)| word).collect::<Vec<_>>(),
             image
         );
+    }
+
+    #[test]
+    fn queued_ibi_wakes_idle_peripheral() {
+        let clock = Clock::new();
+        let pic = Pic::new();
+        let mut controller = I3cController::default();
+        let mut i3c = I3c::new(
+            &clock,
+            &mut controller,
+            pic.register_irq(2),
+            Version::new(2, 0, 0),
+            Arc::new(Mutex::new(())),
+        );
+        i3c.i3c_target
+            .set_address(DynamicI3cAddress::new(8).unwrap());
+
+        let mut descriptor = IbiDescriptor(0xae << 24);
+        descriptor.set_data_length(2);
+        i3c.write_i3c_ec_tti_tti_ibi_port(descriptor.0);
+        i3c.write_i3c_ec_tti_tti_ibi_port(0x4400);
+        assert!(i3c.ibi_status.is_none());
+        assert!(clock
+            .increment(1)
+            .contains(&caliptra_emu_bus::TimerAction::Poll));
+        i3c.poll();
+        assert_eq!(i3c.ibi_status.as_ref().unwrap().reg.get(), 0);
     }
 
     #[test]

@@ -12,6 +12,8 @@ The [workflow](../../../../.github/workflows/rom-runtime-compatibility.yml):
 1. Builds historical images with their original toolchains, lockfiles and
    submodules. Resolves `main-2.1` once per run and uses the reviewed 2.1 Core
    pin and lockfiles for the current runtime and test archive builds.
+   The expected runtime version is compiled from each runtime's source with
+   the same 2.1 hardware selection as the image.
 2. Uses Caliptra 2.1 hardware, repository test keys and the Core ROM from
    `b99535ded32492d6c23bbc56f95e787a1e275b59`. Core firmware ships with the
    MCU runtime, so each runtime uses the Core firmware it pins: `557fd1a` for

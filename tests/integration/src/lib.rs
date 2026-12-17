@@ -48,7 +48,7 @@ mod test_owner_stable_key;
 mod test_pldm_fw_update;
 mod test_pmp_rom_patching;
 mod test_raw_lifecycle_boot;
-#[cfg(all(test, not(feature = "fpga_realtime")))]
+#[cfg(all(test, not(feature = "fpga_realtime"), not(target_arch = "wasm32")))]
 mod test_rom_runtime_compatibility;
 mod test_soc_boot;
 mod test_svn_manifest;
