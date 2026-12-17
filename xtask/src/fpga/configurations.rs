@@ -271,7 +271,10 @@ impl<'a> ActionHandler<'a> for Subsystem {
 
         let bundle = std::env::var("CPTRA_FIRMWARE_BUNDLE")
             .unwrap_or_else(|_| "$HOME/all-fw.zip".to_string());
-        let prelude = format!("CPTRA_FIRMWARE_BUNDLE={bundle}");
+        let mut prelude = format!("CPTRA_FIRMWARE_BUNDLE={bundle}");
+        if let Some(tool) = &args.recovery_tool {
+            prelude += &format!(" CPTRA_OCP_RECOVERY_TOOL={tool}");
+        }
         run_test_suite(
             "caliptra-mcu-sw",
             &prelude,

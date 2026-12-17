@@ -188,13 +188,8 @@ The CRC uses the standard CRC-8/SMBUS algorithm (polynomial `0x07`, init `0x00`)
 ## Recovery Target
 
 The I3C core has a second target, the virtual target, which gives a Recovery
-Agent (the BMC) access to the OCP Recovery registers. The emulator models it at
-address `0x09`; the MCTP target is at `0x08`.
-
-On the FPGA, the hardware model's built-in BMC sends the images to the virtual
-target in I3C transfers. An external agent cannot do this yet, because the FPGA
-model ignores the address of a command from the I3C socket and sends it to the
-MCTP target.
+Agent (the BMC) access to the OCP Recovery registers. It is at address `0x09` in
+the emulator and `0x3b` on the FPGA; the MCTP target is at `0x08` in both.
 
 The messages use the I3C framing of the OCP Recovery commands, with the same
 CRC-8 as MCTP:
@@ -208,6 +203,16 @@ CRC-8 as MCTP:
 A private read without a valid command read before it returns no data and
 `err_status = 5` (NACK). Errors in a command are reported in the protocol error
 byte of `DEVICE_STATUS` until the next command. Writes get no response.
+
+The recovery FIFO of the I3C core holds 256 bytes. An agent has to:
+
+- Read `INDIRECT_FIFO_STATUS` and write only as much as fits. The core
+  acknowledges a write to a full FIFO and drops the data. The emulated FIFO
+  accepts a whole image, so this only shows on the FPGA.
+- Pad each image to a multiple of 256 bytes. Until the image is activated, the
+  core signals Caliptra only when the FIFO is full.
+- Finish the recovery within 800 million cycles (40 seconds on the FPGA), or the
+  MCU ROM's watchdog restarts the MCU.
 
 The emulator connects the registers to Caliptra when it runs with
 `--external-bmc`, which disables the built-in BMC:
@@ -234,7 +239,7 @@ which is OpenBMC's `phosphor-bmc-code-mgmt` with:
 
 - the [`libocp` series proposed to OpenBMC](https://gerrit.openbmc.org/q/topic:ocp-fw-recovery)
 - FIFO support for it, based on ASPEED's patches
-- a transport for the emulator's I3C socket
+- a transport for the I3C socket of the emulator and the FPGA
 
 Each run fetches the head of the branch into `target/openbmc/src`. It needs
 `git` and a compiler with C++23 support: g++ 14 or later, or the one in `CXX`.
@@ -247,9 +252,20 @@ cargo xtask openbmc-build
 target/openbmc/ocp-recovery-tool --emulator-port 65500 GetDeviceStatus
 ```
 
-The emulated recovery FIFO accepts a whole image, so this does not exercise the
-tool's flow control. The I3C socket serves one client at a time; MCTP clients
-can connect after the recovery.
+The I3C socket serves one client at a time; MCTP clients can connect after the
+recovery.
+
+To boot the FPGA with the tool, [build the firmware and the tests for
+it](./fpga.md), then run:
+
+```bash
+cargo xtask-fpga fpga test --target-host $SSH-FPGA-NAME --openbmc --test-output
+```
+
+This cross-compiles the tool, copies it to the FPGA, and runs
+`test_boot_from_external_bmc` with the tool as the BMC. It needs
+`aarch64-linux-gnu-g++` 14 or later, or the compiler in `CXX`. Without
+`--openbmc`, the test uses a Recovery Agent of its own.
 
 ## Typical Flows
 

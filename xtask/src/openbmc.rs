@@ -1,6 +1,6 @@
 // Licensed under the Apache-2.0 license
 
-//! Runs OpenBMC's `ocp-recovery-tool` as the BMC of the emulator.
+//! Runs OpenBMC's `ocp-recovery-tool` as the BMC of the emulator or the FPGA.
 
 use anyhow::{bail, Context, Result};
 use caliptra_mcu_builder::PROJECT_ROOT;
@@ -10,16 +10,22 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 /// Branch of phosphor-bmc-code-mgmt with libocp, the recovery tool and its
-/// transport for the emulator.
+/// transport for the I3C socket.
 const REPO: &str = "https://github.com/swenson/openbmc";
 const BRANCH: &str = "caliptra-ocp-recovery";
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Fetch and compile the recovery tool for the host. Returns its path.
+/// Fetch the recovery tool and compile it for the host. Returns its path.
+pub(crate) fn build() -> Result<PathBuf> {
+    build_with("ocp-recovery-tool", "g++", &[])
+}
+
+/// Fetch the recovery tool and compile it as `name` with the compiler in `CXX`,
+/// or else `compiler`. Returns its path.
 ///
 /// Uses the last fetched sources if the fetch fails.
-pub(crate) fn build() -> Result<PathBuf> {
+pub(crate) fn build_with(name: &str, compiler: &str, flags: &[&str]) -> Result<PathBuf> {
     let dir = PROJECT_ROOT.join("target").join("openbmc");
     let src = dir.join("src");
     fetch(&src)?;
@@ -33,10 +39,11 @@ pub(crate) fn build() -> Result<PathBuf> {
         }
     }
 
-    let tool = dir.join("ocp-recovery-tool");
-    let compiler = std::env::var("CXX").unwrap_or_else(|_| "g++".into());
+    let tool = dir.join(name);
+    let compiler = std::env::var("CXX").unwrap_or_else(|_| compiler.into());
     println!("Building {}", tool.display());
     run(Command::new(compiler)
+        .args(flags)
         .args(["-std=c++23", "-O2", "-Wall", "-I"])
         .arg(libocp.join("include"))
         .arg("-isystem")

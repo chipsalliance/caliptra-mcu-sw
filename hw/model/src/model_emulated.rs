@@ -10,7 +10,7 @@ use crate::McuHwModel;
 use crate::McuManager;
 use crate::DEFAULT_LIFECYCLE_RAW_TOKENS;
 use anyhow::bail;
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use caliptra_api::SocManager;
 use caliptra_emu_bus::Bus;
 use caliptra_emu_bus::BusError;
@@ -128,16 +128,7 @@ impl McuHwModel for ModelEmulated {
     where
         Self: Sized,
     {
-        if params.external_bmc {
-            ensure!(
-                params.i3c_port.is_some(),
-                "an external BMC needs an I3C port"
-            );
-            ensure!(
-                !params.flash_boot,
-                "an external BMC cannot be used with flash boot"
-            );
-        }
+        params.check_external_bmc()?;
 
         let hw_version = emulator_hw_revision(&params);
         // Install per-instance emulator state on this thread BEFORE any
