@@ -12,8 +12,9 @@ use configurations::Configuration;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use utils::{
-    check_fpga_dependencies, check_host_dependencies, check_ssh_access, resolve_target_host,
-    run_command, run_command_with_output,
+    check_container_dependency, check_fpga_dependencies, check_nextest_dependency,
+    check_rsync_dependency, check_ssh_access, resolve_target_host, run_command,
+    run_command_with_output,
 };
 
 mod configurations;
@@ -259,7 +260,6 @@ fn is_module_loaded(module: &str, target_host: Option<&str>) -> Result<bool> {
 }
 
 pub(crate) fn fpga_entry(args: &Fpga) -> Result<()> {
-    check_host_dependencies()?;
     match args {
         Fpga::Build {
             configuration,
@@ -275,6 +275,9 @@ pub(crate) fn fpga_entry(args: &Fpga) -> Result<()> {
         } => {
             println!("Building FPGA firmware");
             let resolved_target = resolve_target_host(target_host.as_deref());
+            if resolved_target.is_some() {
+                check_rsync_dependency()?;
+            }
             let config =
                 get_and_validate_configuration(*configuration, resolved_target.as_deref())?;
             config
@@ -297,8 +300,12 @@ pub(crate) fn fpga_entry(args: &Fpga) -> Result<()> {
             package_filter,
             usb,
         } => {
+            check_container_dependency()?;
             println!("Building FPGA tests");
             let resolved_target = resolve_target_host(target_host.as_deref());
+            if resolved_target.is_some() {
+                check_rsync_dependency()?;
+            }
             let config =
                 get_and_validate_configuration(*configuration, resolved_target.as_deref())?;
             config
@@ -319,6 +326,9 @@ pub(crate) fn fpga_entry(args: &Fpga) -> Result<()> {
 
             let resolved_target = resolve_target_host(target_host.as_deref());
             let target_host = resolved_target.as_deref();
+            if target_host.is_some() {
+                check_rsync_dependency()?;
+            }
             check_ssh_access(target_host)?;
             check_fpga_dependencies(target_host)?;
 
@@ -359,6 +369,10 @@ pub(crate) fn fpga_entry(args: &Fpga) -> Result<()> {
             println!("Running test suite on FPGA");
             let resolved_target = resolve_target_host(target_host.as_deref());
             let target_host = resolved_target.as_deref();
+            if target_host.is_some() {
+                check_rsync_dependency()?;
+            }
+            check_nextest_dependency(target_host)?;
             is_module_loaded("io_module", target_host)?;
 
             // Clear old test logs

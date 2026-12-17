@@ -24,11 +24,22 @@ fn main() {
             .trim()
             .to_owned()
     };
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     for name in ["HEAD", "refs", "packed-refs"] {
         let path = root.join(git(&["rev-parse", "--git-path", name]));
-        println!("cargo:rerun-if-changed={}", path.display());
+        let watched = path.canonicalize().unwrap_or(path);
+        println!("cargo:rerun-if-changed={}", watched.display());
     }
-    println!("cargo:rerun-if-changed={}", root.join(".git").display());
+    let git_file = root.join(".git");
+    println!(
+        "cargo:rerun-if-changed={}",
+        git_file.canonicalize().unwrap_or(git_file).display()
+    );
+    let versions = manifest_dir.join("../core/versions.toml");
+    println!(
+        "cargo:rerun-if-changed={}",
+        versions.canonicalize().unwrap_or(versions).display()
+    );
     println!(
         "cargo:rustc-env=CALIPTRA_SW_REVISION={}",
         git(&["rev-parse", "HEAD"])
