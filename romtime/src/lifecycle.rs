@@ -172,13 +172,9 @@ impl Lifecycle {
         let token_95_64 = ((token >> 64) & 0xFFFF_FFFF) as u32;
         let token_127_96 = ((token >> 96) & 0xFFFF_FFFF) as u32;
 
-        crate::println!("[mcu-rom-lcc] Writing tokens: 0x{:08x}", token_31_0);
         self.registers.transition_token_0.set(token_31_0);
-        crate::println!("[mcu-rom-lcc] Writing tokens: 0x{:08x}", token_63_32);
         self.registers.transition_token_1.set(token_63_32);
-        crate::println!("[mcu-rom-lcc] Writing tokens: 0x{:08x}", token_95_64);
         self.registers.transition_token_2.set(token_95_64);
-        crate::println!("[mcu-rom-lcc] Writing tokens: 0x{:08x}", token_127_96);
         self.registers.transition_token_3.set(token_127_96);
 
         // Step 3: Trigger the Transition Command

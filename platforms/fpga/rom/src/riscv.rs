@@ -12,7 +12,7 @@ Abstract:
 
 --*/
 
-use crate::flash::flash_drv::{FpgaFlashCtrl, PRIMARY_FLASH_CTRL_BASE, SECONDARY_FLASH_CTRL_BASE};
+use crate::flash::flash_drv::{FlashController, FpgaFlashCtrl};
 use crate::io::{print_to_console, EXITER, FATAL_ERROR_HANDLER, FPGA_WRITER};
 
 // `ROM_RESET_MTVEC` is the mtvec value at reset, used by start.s. It is defined
@@ -309,7 +309,7 @@ pub extern "C" fn rom_entry() -> ! {
     }
 
     // Initialize the primary flash controller
-    let primary_flash_ctrl = FpgaFlashCtrl::initialize_flash_ctrl(PRIMARY_FLASH_CTRL_BASE);
+    let primary_flash_ctrl = FpgaFlashCtrl::initialize_flash_ctrl(FlashController::Primary);
 
     // Create a flash partition covering the entire flash
     // The partition starts at offset 0 and uses the full flash capacity
@@ -384,7 +384,7 @@ pub extern "C" fn rom_entry() -> ! {
     let hooks = LoggingRomHooks;
 
     // DOT flash is backed by the secondary flash controller.
-    let secondary_flash_ctrl = FpgaFlashCtrl::initialize_flash_ctrl(SECONDARY_FLASH_CTRL_BASE);
+    let secondary_flash_ctrl = FpgaFlashCtrl::initialize_flash_ctrl(FlashController::Secondary);
     let dot_flash: &dyn caliptra_mcu_rom_common::hil::FlashStorage = &secondary_flash_ctrl;
 
     use caliptra_mcu_rom_common::recovery::flash::FlashImageProvider;

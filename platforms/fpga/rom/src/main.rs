@@ -13,7 +13,7 @@ Abstract:
 --*/
 
 #![cfg_attr(target_arch = "riscv32", no_std)]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 #[cfg(all(feature = "htg940", not(hw_rev = "latest")))]
 compile_error!("HTG-940 USB recovery requires CALIPTRA_HW_REV=latest");
@@ -36,7 +36,7 @@ mod io;
 #[cfg(target_arch = "riscv32")]
 mod riscv;
 
-#[cfg(target_arch = "riscv32")]
+#[cfg(any(target_arch = "riscv32", test))]
 mod flash;
 
 /// Address of the ROM patch blob, which stands in for the OTP read on silicon: the 4 KiB right
@@ -68,7 +68,7 @@ pub extern "C" fn main() {
     riscv::rom_entry();
 }
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(all(not(target_arch = "riscv32"), not(test)))]
 #[no_mangle]
 pub extern "C" fn main() {
     // no-op on x86 just to keep the build clean
