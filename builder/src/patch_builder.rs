@@ -70,8 +70,12 @@ pub struct RomPatch {
     pub redirects: Vec<PatchedFunction>,
     /// The functions in `.patch_funcs` that are not copies, written with the rest.
     pub helpers: Vec<PatchHelper>,
-    /// The size of `.patch_funcs` in the modified ROM, which the blob writes in full.
+    /// The bytes the blob writes to the `.patch_funcs` window: [`Self::patch_funcs_padding`], then
+    /// all of `.patch_funcs` in the modified ROM.
     pub patch_funcs_size: u32,
+    /// The zero bytes before `.patch_funcs`, which the linker starts past `PATCH_FUNCS_START` when
+    /// an input section needs more alignment.
+    pub patch_funcs_padding: u32,
     /// The size of the `.patch_funcs` window.
     pub patch_funcs_capacity: u32,
 }
@@ -111,6 +115,13 @@ impl fmt::Display for RomPatch {
             self.patch_funcs_size,
             self.patch_funcs_capacity
         )?;
+        if self.patch_funcs_padding > 0 {
+            writeln!(
+                f,
+                "  {} bytes of alignment padding before .patch_funcs",
+                self.patch_funcs_padding
+            )?;
+        }
         for r in &self.redirects {
             writeln!(
                 f,
@@ -140,11 +151,24 @@ fn build(baseline: &RomElf, modified: &RomElf) -> Result<RomPatch> {
     let funcs = modified
         .section(PATCH_FUNCS)
         .with_context(|| format!("the modified ROM has no {PATCH_FUNCS} section"))?;
+    // The blob writes the window from its start, `PATCH_FUNCS_START`, where the section starts
+    // unless an input section needs more alignment: zeros fill the gap, so each byte of the
+    // section lands at its linked address. A zero halfword is an illegal instruction.
+    let funcs_start = regions.patch_sram_base + PATCH_FUNCS_OFFSET as u32;
+    let padding = funcs.addr.checked_sub(funcs_start).with_context(|| {
+        format!(
+            "the modified ROM's {PATCH_FUNCS} starts at {:#x}, before PATCH_FUNCS_START \
+             {funcs_start:#x}",
+            funcs.addr
+        )
+    })?;
+    let mut image = vec![0; padding as usize];
+    image.extend_from_slice(&funcs.data);
     ensure!(
-        funcs.data.len().is_multiple_of(PATCH_FUNCS_ALIGN),
-        "{PATCH_FUNCS} is {} bytes, not padded to {PATCH_FUNCS_ALIGN}: VeeR fetches aligned 64-bit \
-         groups, and the patch SRAM rejects reads of unwritten words",
-        funcs.data.len()
+        image.len().is_multiple_of(PATCH_FUNCS_ALIGN),
+        "{PATCH_FUNCS} ends at {:#x}, not padded to {PATCH_FUNCS_ALIGN} bytes: VeeR fetches \
+         aligned 64-bit groups, and the patch SRAM rejects reads of unwritten words",
+        funcs_start as usize + image.len()
     );
 
     let (patched, helpers) = pair(baseline, modified, &regions)?;
@@ -160,18 +184,19 @@ fn build(baseline: &RomElf, modified: &RomElf) -> Result<RomPatch> {
             replacement: p.replacement_addr,
         })
         .collect();
-    let blob = encode(&regions, &redirects, &funcs.data)?;
+    let blob = encode(&regions, &redirects, &image)?;
     ensure!(
         blob.len() <= BLOB_AREA_SIZE,
         "the blob is {} bytes, more than the {BLOB_AREA_SIZE}-byte blob area",
         blob.len()
     );
-    verify(&blob, &regions, &redirects, &funcs.data)?;
+    verify(&blob, &regions, &redirects, &image)?;
     Ok(RomPatch {
         blob,
         redirects: patched,
         helpers,
-        patch_funcs_size: funcs.size,
+        patch_funcs_size: image.len() as u32,
+        patch_funcs_padding: padding,
         patch_funcs_capacity: regions.patch_funcs_capacity,
     })
 }
@@ -588,7 +613,8 @@ fn keep_findings(rom: &RomElf, funcs: &[&Symbol]) -> Vec<String> {
 }
 
 /// Encodes a patch: a Start Header, one Redirect per entry of `redirects`, Write Patch Function
-/// operations of at most 255 words that write `patch_funcs` from offset 0, and an End Header.
+/// operations of at most 255 words that write `patch_funcs` (the bytes of the `.patch_funcs`
+/// window, from `PATCH_FUNCS_START`) from offset 0, and an End Header.
 fn encode(regions: &Regions, redirects: &[Redirect], patch_funcs: &[u8]) -> Result<Vec<u8>> {
     let funcs_base = regions.patch_sram_base + PATCH_FUNCS_OFFSET as u32;
     let word_offset = |what: &str, addr: u32, base: u32| -> Result<u16> {
@@ -1136,7 +1162,48 @@ mod tests {
             format!("{:#}", build(&base, &modi).unwrap_err())
         };
         assert!(with_size(4096).contains("more than the 4096-byte blob area"));
-        assert!(with_size(20).contains(".patch_funcs is 20 bytes, not padded to 8"));
+        assert!(with_size(20).contains(&format!(
+            ".patch_funcs ends at {:#x}, not padded to 8",
+            FUNCS + 20
+        )));
+    }
+
+    #[test]
+    fn writes_patch_funcs_at_its_linked_offset() {
+        let base = baseline();
+        // A 16-byte-aligned input section: the linker starts `.patch_funcs` 8 bytes into the
+        // window, and every symbol in it moves with it.
+        let mut modi = modified(&base, &[copy_of("f0")]);
+        patch_funcs(&mut modi).addr = FUNCS + 8;
+        for s in modi.symbols.iter_mut() {
+            if s.section.as_deref() == Some(PATCH_FUNCS) {
+                s.value += 8;
+            }
+        }
+        let data = modi.section(PATCH_FUNCS).unwrap().data.clone();
+        let patch = build(&base, &modi).unwrap();
+        assert_eq!(patch.redirects[0].replacement_addr, FUNCS + 8);
+        assert_eq!((patch.patch_funcs_size, patch.patch_funcs_padding), (24, 8));
+        let words: Vec<u32> = patch
+            .blob
+            .chunks(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        // Start Header; the Redirect, to word 2 of the window; one Write of 6 words at word 0:
+        // two zero words, then the section; End Header.
+        assert_eq!(&words[1..3], [0xb1, 0x0002_0010]);
+        assert_eq!(words[3], 0x0000_06b2);
+        assert_eq!(&words[4..6], [0, 0]);
+        assert_eq!(patch.blob[24..40], data[..]);
+        assert!(patch
+            .to_string()
+            .contains("\n  8 bytes of alignment padding before .patch_funcs\n"));
+
+        // A section before the window cannot be written.
+        let mut modi = modified(&base, &[copy_of("f0")]);
+        patch_funcs(&mut modi).addr = FUNCS - 8;
+        assert!(format!("{:#}", build(&base, &modi).unwrap_err())
+            .contains("starts at 0x21200040, before PATCH_FUNCS_START 0x21200048"));
     }
 
     #[test]
