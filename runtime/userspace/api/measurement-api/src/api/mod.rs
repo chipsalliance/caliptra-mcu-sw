@@ -25,6 +25,8 @@ use caliptra_mcu_libsyscall_caliptra::soft_pcr_store::{
 use caliptra_mcu_libsyscall_caliptra::DefaultSyscalls;
 use caliptra_mcu_libtock_platform::Syscalls;
 use core::marker::PhantomData;
+#[cfg(feature = "ocp-lock")]
+use mcu_caliptra_api::ocp_lock::EndorsementIssuer;
 use mcu_caliptra_api::{
     authorize_and_stash as caliptra_authorize, dpe_certify_key_cert_size,
     dpe_certify_key_cert_slice, dpe_certify_key_mldsa87_tr, dpe_certify_key_pubkey,
@@ -66,7 +68,22 @@ pub(crate) struct MeasurementApi<'a, S: Syscalls = DefaultSyscalls> {
     vendor_owner_leaf_fw_id: u32,
     owner_leaf_fw_id: u32,
     state: AttestationState,
+    /// The certificate identity of the default `EXPORT_CDI_TARGET`'s exported CDI, as of its last
+    /// derivation. It is kept in RAM only, so after an MCU hitless update it is gone, while the
+    /// exported CDI handle in DPE handle storage stays, until the next `export_cdi_and_stash`.
+    #[cfg(feature = "ocp-lock")]
+    exported_cdi_issuer: Option<ExportedCdiIssuer>,
     _syscalls: PhantomData<S>,
+}
+
+/// What an OCP LOCK endorsement certificate signed with the exported CDI of `fw_id` has to name
+/// as its issuer: the Subject Name and Subject Key Identifier of the certificate DPE emitted
+/// when it derived that CDI for `profile`.
+#[cfg(feature = "ocp-lock")]
+struct ExportedCdiIssuer {
+    fw_id: u32,
+    profile: DpeProfile,
+    issuer: EndorsementIssuer,
 }
 
 impl<'a, S: Syscalls> MeasurementApi<'a, S> {
@@ -93,6 +110,8 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
             vendor_owner_leaf_fw_id,
             owner_leaf_fw_id: O_AUTH_KEY_ID,
             state: AttestationState::Uninitialized,
+            #[cfg(feature = "ocp-lock")]
+            exported_cdi_issuer: None,
             _syscalls: PhantomData,
         })
     }
@@ -626,6 +645,10 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
     ///
     /// If an exported CDI is already stored for the target, it is automatically revoked in
     /// Caliptra and cleared in DPE handle storage before deriving the new context.
+    ///
+    /// With the `ocp-lock` feature the Subject Name and Subject Key Identifier of the emitted
+    /// certificate are kept for [`Self::exported_cdi_issuer`]. A certificate without them does
+    /// not fail the derivation; it leaves no issuer, and `exported_cdi_issuer` then fails.
     pub async fn export_cdi_and_stash<A: ScratchAlloc>(
         &mut self,
         alloc: &A,
@@ -654,6 +677,17 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                 .clear_exported_cdi(target.fw_id)
                 .map_err(|_| self.enter_error_state(MeasurementApiError::StoreFailed))?;
         }
+        // Only the identity of the default `EXPORT_CDI_TARGET` is kept, the one `CaliptraDpeSigner`
+        // signs with. Deriving another target leaves it alone; deriving this one replaces the
+        // CDI it belonged to, or none.
+        #[cfg(feature = "ocp-lock")]
+        let is_default_target = target.fw_id == self.manifest.export_cdi_target_fw_id();
+        #[cfg(feature = "ocp-lock")]
+        {
+            if is_default_target {
+                self.exported_cdi_issuer = None;
+            }
+        }
 
         let params = DpeDeriveContextParams {
             parent_handle: target.context_handle,
@@ -673,8 +707,59 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
             .write_exported_cdi(target.fw_id, &derived.exported_cdi)
             .map_err(|_| self.enter_error_state(MeasurementApiError::StoreFailed))?;
 
+        // The identity belongs to the handle just stored.
+        #[cfg(feature = "ocp-lock")]
+        {
+            if is_default_target {
+                self.exported_cdi_issuer = cert_out
+                    .get(..derived.cert_size)
+                    .and_then(EndorsementIssuer::from_cert)
+                    .map(|issuer| ExportedCdiIssuer {
+                        fw_id: target.fw_id,
+                        profile,
+                        issuer,
+                    });
+            }
+        }
+
         self.write_attestation_target_handle(target, derived.parent_handle)?;
         Ok(derived.cert_size)
+    }
+
+    /// The identity of the certificate that DPE emitted when the exported CDI of `target_fw_id`
+    /// was derived for `profile`: its Subject Name and Subject Key Identifier. An OCP LOCK
+    /// endorsement certificate signed with that exported CDI names them as its issuer.
+    ///
+    /// Fails with [`MeasurementApiError::ExportedCdiNotDerived`] unless that exported CDI is
+    /// stored and the last [`Self::export_cdi_and_stash`] that derived it, for `profile`, in
+    /// this MCU runtime emitted a certificate with both. That is also the case after an MCU
+    /// hitless update, which keeps the stored handle but not the identity.
+    ///
+    /// `target_fw_id`: pass `None` to use the default `EXPORT_CDI_TARGET` configured in `MCAM`,
+    /// or `Some(fw_id)` to select an explicit `EXPORT_CDI_TARGET` DPE node. Only the identity of
+    /// the default target is kept, so any other target fails.
+    #[cfg(feature = "ocp-lock")]
+    pub fn exported_cdi_issuer(
+        &self,
+        target_fw_id: Option<u32>,
+        profile: DpeProfile,
+    ) -> MeasurementApiResult<EndorsementIssuer> {
+        // A revoked or never derived exported CDI has no identity, whatever was kept.
+        let mut cdi = [0u8; EXPORTED_CDI_SIZE];
+        self.read_exported_cdi(target_fw_id, &mut cdi)?;
+        let fw_id = self.resolve_export_cdi_target_fw_id(target_fw_id)?;
+        self.kept_issuer(fw_id, profile)
+            .ok_or(MeasurementApiError::ExportedCdiNotDerived)
+    }
+
+    /// The identity kept by the last `export_cdi_and_stash`, if it derived the exported CDI of
+    /// `fw_id` for `profile`.
+    #[cfg(feature = "ocp-lock")]
+    fn kept_issuer(&self, fw_id: u32, profile: DpeProfile) -> Option<EndorsementIssuer> {
+        self.exported_cdi_issuer
+            .as_ref()
+            .filter(|kept| kept.fw_id == fw_id && kept.profile == profile)
+            .map(|kept| kept.issuer.clone())
     }
 
     /// Read the stored 32-byte exported CDI handle from DPE handle storage into `cdi_out`.
@@ -1553,6 +1638,47 @@ mod tests {
             api.read_exported_cdi(None, &mut cdi),
             Err(MeasurementApiError::AttestationDisabled)
         );
+    }
+
+    #[cfg(feature = "ocp-lock")]
+    #[test]
+    fn exported_cdi_issuer_fails_when_uninitialized() {
+        let bytes = valid_manifest_with_entries(&[(0x1000, 0)]);
+        let api = MeasurementApi::<DefaultSyscalls>::new(&bytes, &[0x1000]).unwrap();
+        for profile in [DpeProfile::P384Sha384, DpeProfile::Mldsa87] {
+            assert_eq!(
+                api.exported_cdi_issuer(None, profile).err(),
+                Some(MeasurementApiError::AttestationDisabled)
+            );
+        }
+    }
+
+    #[cfg(feature = "ocp-lock")]
+    #[test]
+    fn kept_issuer_is_for_the_derived_target_and_profile_only() {
+        use mcu_caliptra_api::ocp_lock::EndorsementIssuer;
+
+        let bytes = valid_manifest_with_entries(&[(0x1000, 0)]);
+        let mut api = MeasurementApi::<DefaultSyscalls>::new(&bytes, &[0x1000]).unwrap();
+        assert_eq!(api.kept_issuer(0x1000, DpeProfile::P384Sha384), None);
+
+        // The shortest Name that is not empty: `CN=a`.
+        let name = [
+            0x30, 0x0C, 0x31, 0x0A, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x01, b'a',
+        ];
+        let issuer = EndorsementIssuer::new(&name, [0x11; 20]).unwrap();
+        api.exported_cdi_issuer = Some(ExportedCdiIssuer {
+            fw_id: 0x1000,
+            profile: DpeProfile::P384Sha384,
+            issuer: issuer.clone(),
+        });
+        assert_eq!(
+            api.kept_issuer(0x1000, DpeProfile::P384Sha384),
+            Some(issuer)
+        );
+        // The certificate DPE emitted names the key of its own profile, and of that CDI only.
+        assert_eq!(api.kept_issuer(0x1000, DpeProfile::Mldsa87), None);
+        assert_eq!(api.kept_issuer(0x2000, DpeProfile::P384Sha384), None);
     }
 
     #[test]

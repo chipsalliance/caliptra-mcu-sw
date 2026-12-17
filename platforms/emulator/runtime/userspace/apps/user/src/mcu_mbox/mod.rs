@@ -36,9 +36,10 @@ const fn slot_bytes(len: usize) -> usize {
 ///   path when `attested-csr` is off (12,416 B).
 /// * `ocp-lock`: `MC_GET_OCP_LOCK_ENDORSEMENT_CERT` /
 ///   `MC_GET_OCP_LOCK_EPOCH_KEY_REPORT`: the request, the in-place-sign
-///   response buffer, and the ECDSA signer's mailbox buffer (12,224 B). The
-///   ML-DSA-87 signer runs in place in the response buffer and allocates
-///   nothing more.
+///   response buffer, and the ECDSA signer's mailbox buffer (12,224 B), or the
+///   `DeriveContext` request of the signer that derives the exported CDI again,
+///   whichever is larger. The ML-DSA-87 signer runs in place in the response
+///   buffer and allocates nothing more.
 /// * `MC_DPE_SIGNER_CONTEXT_CERT`: the request, a response sized for a
 ///   `DPE_MAX_LEAF_CERT_SIZE` leaf certificate staged in place, and the DPE
 ///   `DeriveContext` request (≈10.6 KiB). Included so a change to the leaf
@@ -117,9 +118,15 @@ const BASE_MCU_MBOX_SCRATCH_REQUIRED: usize = {
                 core::mem::size_of::<MailboxRespHeaderVarSize>()
                     + OCP_LOCK_IN_PLACE_SIGN_RESP_DATA_SIZE,
             )
+            // The signer's mailbox buffer, or the `DeriveContext` request of the signer that
+            // derives the exported CDI again to name its certificate; they are not in use at the
+            // same time, and the derive stages its response in the response buffer above.
             + slot_bytes(max_usize(
-                core::mem::size_of::<SignWithExportedEcdsaReq>(),
-                core::mem::size_of::<SignWithExportedEcdsaResp>(),
+                max_usize(
+                    core::mem::size_of::<SignWithExportedEcdsaReq>(),
+                    core::mem::size_of::<SignWithExportedEcdsaResp>(),
+                ),
+                mcu_caliptra_api::DPE_DERIVE_CONTEXT_EXPORTED_CDI_SCRATCH_PEAK,
             ));
         max_usize(required, ocp_lock_signed)
     };
