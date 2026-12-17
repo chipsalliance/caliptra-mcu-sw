@@ -115,7 +115,7 @@ pub struct ModelEmulated {
     /// (via spawn_with_emulator_state) observe writes from step()/boot().
     state: Arc<EmulatorState>,
     #[cfg(not(target_arch = "wasm32"))]
-    _flash_storage: tempfile::TempDir,
+    flash_storage: tempfile::TempDir,
 }
 
 fn hash_slice(slice: &[u8]) -> u64 {
@@ -656,7 +656,7 @@ impl McuHwModel for ModelEmulated {
             lpcip_usb_hub_host_controller,
             state,
             #[cfg(not(target_arch = "wasm32"))]
-            _flash_storage: flash_storage,
+            flash_storage,
         };
         // Turn tracing on if the trace path was set
         m.tracing_hint(true);
@@ -938,6 +938,11 @@ impl McuHwModel for ModelEmulated {
 }
 
 impl ModelEmulated {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_primary_flash(&self) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.flash_storage.path().join("primary_flash"))
+    }
+
     /// Emulator-only handle for deterministic I3C target fault scenarios.
     pub fn i3c_target(&self) -> caliptra_mcu_emulator_periph::I3cTarget {
         self.i3c_controller
