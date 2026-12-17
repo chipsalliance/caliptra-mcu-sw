@@ -2,9 +2,11 @@
 
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::i3c;
-use caliptra_mcu_registers_generated::i3c::bits::{InterruptStatus, Status, TtiResetControl};
+use caliptra_mcu_registers_generated::i3c::bits::{
+    InterruptEnable, InterruptStatus, Status, TtiResetControl,
+};
 use caliptra_mcu_romtime::StaticRef;
-use tock_registers::interfaces::{Readable, Writeable};
+use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// I3C Mandatory Data Byte for service IBI notifications.
@@ -601,6 +603,12 @@ impl<'a> I3cMailboxHandler<'a> {
     fn send_ibi_with_abort(&self, data: &[u8]) {
         let regs = self.registers;
 
+        // TTI gates INTERRUPT_STATUS.IBI_DONE on INTERRUPT_ENABLE.IBI_DONE_EN;
+        // enable it and clear any stale status before queueing the IBI.
+        regs.tti_interrupt_enable
+            .modify(InterruptEnable::IbiDoneEn::SET);
+        let _ = regs.tti_status.read(Status::LastIbiStatus);
+
         let ibi_desc = ((MDB_SERVICES as u32) << 24) | (data.len() as u32);
         regs.tti_tti_ibi_port.set(ibi_desc);
 
@@ -620,14 +628,19 @@ impl<'a> I3cMailboxHandler<'a> {
             i += 1;
         }
 
+        const IBI_STATUS_SUCCESS: u32 = 0;
         for _ in 0..AWAITING_IBI_POLL_ITERATIONS {
             if regs
                 .tti_interrupt_status
                 .extract()
                 .is_set(InterruptStatus::IbiDone)
             {
-                let _ = regs.tti_status.read(Status::LastIbiStatus);
-                return;
+                // Reading LAST_IBI_STATUS clears IBI_DONE; only return on
+                // IbiSuccess (0) so NACK / arb-loss failures do not leave
+                // a retrying IBI pending in the target FSM.
+                if regs.tti_status.read(Status::LastIbiStatus) == IBI_STATUS_SUCCESS {
+                    return;
+                }
             }
         }
 
