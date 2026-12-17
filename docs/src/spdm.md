@@ -219,7 +219,12 @@ Requests that are not allowed in the current context are rejected:
 `run()` processes one request at a time and never returns unless the
 transport reports a fatal error:
 
-1. Receive a request from the PAL (`recv_request`).
+1. Receive a request from the PAL (`recv_request`). With the
+   `spdm-set-heartbeat` feature and at least one armed session, the receive
+   is raced against a timer for the nearest session deadline (two
+   `HeartbeatPeriod`s in an established session, a 30 s handshake timeout
+   before `FINISH`). When the timer wins, expired sessions are torn down and
+   their keys erased, and the same receive keeps waiting.
 2. Route the request based on its kind (`SpdmPalIoKind`):
    - `Message`: a plain SPDM message, dispatched to the handler for its
      request code.
