@@ -76,6 +76,7 @@ fn generated_root_bus_routes_usb_windows_and_preserves_holes() {
         (0x2000_0804, 0x2050_434f),
         (0x2000_0ffc, 0),
         (0x2000_1030, 0x800),
+        (0x2000_1038, 0),
         (0x2000_103c, 0),
         (0x2000_2004, 0x0200_0000),
     ] {
@@ -85,7 +86,6 @@ fn generated_root_bus_routes_usb_windows_and_preserves_holes() {
         0x2000_0038,
         0x2000_0800,
         0x2000_0904,
-        0x2000_1038,
         0x2000_1400,
         0x2000_2038,
         0x3002_0000,
@@ -101,6 +101,8 @@ fn generated_root_bus_routes_usb_windows_and_preserves_holes() {
             "{address:#x}"
         );
     }
+    bus.write(RvSize::Word, 0x2000_1038, 0x1234_5678).unwrap();
+    assert_eq!(bus.read(RvSize::Word, 0x2000_1038), Ok(0x1234_5678));
 }
 
 #[test]
