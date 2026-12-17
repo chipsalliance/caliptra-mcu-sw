@@ -124,6 +124,8 @@ fn handle_i3c_socket_connection(
 ) {
     let stream = &mut stream;
     stream.set_nonblocking(true).unwrap();
+    // Responses are small, and the client waits for each one.
+    stream.set_nodelay(true).unwrap();
 
     while crate::is_emulator_running() {
         // try reading from TCP socket (non-blocking)

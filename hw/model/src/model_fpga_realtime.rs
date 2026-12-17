@@ -3,20 +3,21 @@
 #![allow(clippy::mut_from_ref)]
 
 use crate::{InitParams, McuHwModel, McuManager};
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use caliptra_api::SocManager;
 use caliptra_emu_bus::{Bus, BusError, BusMmio, Event};
 use caliptra_emu_periph::MailboxRequester;
 use caliptra_emu_types::{RvAddr, RvData, RvSize};
 use caliptra_hw_model::openocd::openocd_jtag_tap::{JtagParams, JtagTap, OpenOcdJtagTap};
 use caliptra_hw_model::{
-    DeviceLifecycle, HwModel, InitParams as CaliptraInitParams, ModelFpgaSubsystem, Output,
+    xi3c, DeviceLifecycle, HwModel, InitParams as CaliptraInitParams, ModelFpgaSubsystem, Output,
     SecurityState, SubsystemInitParams, XI3CWrapper,
 };
 use caliptra_mcu_otp_lifecycle::LifecycleControllerState;
 use caliptra_mcu_romtime::McuBootMilestones;
 use caliptra_mcu_testing_common::i3c::{
     I3cBusCommand, I3cBusResponse, I3cTcriCommand, I3cTcriResponseXfer, ResponseDescriptor,
+    RESPONSE_ERR_NACK,
 };
 use caliptra_mcu_testing_common::{update_ticks, EmulatorState, SpdmResponderTransport};
 use caliptra_registers::i3ccsr::regs::StbyCrDeviceAddrWriteVal;
@@ -49,6 +50,146 @@ const CLIENT_READ_MAX_RETRIES: u32 = 5000;
 
 /// How long the model's teardown waits for the threads spawned with the emulator state.
 const HELPER_THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Address of the I3C core's virtual target, which serves the recovery
+/// registers, if the MCU ROM has enabled it.
+fn recovery_address(controller: &XI3CWrapper) -> Option<u8> {
+    // Safety: only reads a register.
+    let reg = unsafe {
+        controller
+            .i3c_core()
+            .stdby_ctrl_mode()
+            .stby_cr_virt_device_addr()
+            .read()
+    };
+    if reg.virt_dynamic_addr_valid() {
+        Some(reg.virt_dynamic_addr() as u8)
+    } else if reg.virt_static_addr_valid() {
+        Some(reg.virt_static_addr() as u8)
+    } else {
+        None
+    }
+}
+
+/// Carries the transfers of a Recovery Agent on the I3C socket to the recovery
+/// target. Frames pass unchanged, including the agent's PEC.
+struct RecoveryForwarder {
+    controller: XI3CWrapper,
+    responses: mpsc::Sender<I3cBusResponse>,
+    /// The last command read, until the private read that collects the answer.
+    command_read: Option<Vec<u8>>,
+}
+
+impl RecoveryForwarder {
+    /// Size of a command read: the command and the PEC.
+    const COMMAND_READ_LEN: usize = 2;
+    /// Longest answer: the length, 255 bytes and the PEC.
+    const MAX_ANSWER_LEN: u16 = 2 + 255 + 1;
+    const TRANSFER_TIMEOUT: Duration = Duration::from_secs(1);
+
+    fn forward(&mut self, request: I3cBusCommand) {
+        let target_addr = request.addr.into();
+        let frame = request.cmd.data;
+        if !request.cmd.cmd.is_read() {
+            self.command_read = None;
+            if frame.len() == Self::COMMAND_READ_LEN {
+                // The target answers only after a repeated start, so this goes
+                // on the bus together with the read.
+                self.command_read = Some(frame);
+                return;
+            }
+            let controller = self.controller.controller.lock().unwrap();
+            if let Err(err) = self.write(&controller, target_addr, &frame, true) {
+                println!("[hw-model-fpga] Recovery write failed: {err}");
+            }
+            return;
+        }
+
+        let answer = match self.command_read.take() {
+            Some(frame) => self.read(target_addr, &frame),
+            None => Err(anyhow::anyhow!("no command to read")),
+        };
+        let mut resp = ResponseDescriptor::default();
+        resp.set_tid(request.cmd.cmd.tid());
+        let data = answer.unwrap_or_else(|err| {
+            println!("[hw-model-fpga] Recovery read failed: {err}");
+            resp.set_err_status(RESPONSE_ERR_NACK);
+            vec![]
+        });
+        resp.set_data_length(data.len() as u16);
+        // The receiver is gone only when the model is shutting down.
+        let _ = self.responses.send(I3cBusResponse {
+            ibi: None,
+            addr: request.addr,
+            resp: I3cTcriResponseXfer { resp, data },
+        });
+    }
+
+    fn write(
+        &self,
+        controller: &xi3c::Controller,
+        target_addr: u8,
+        frame: &[u8],
+        stop: bool,
+    ) -> Result<()> {
+        let command = xi3c::Command {
+            no_repeated_start: stop.into(),
+            target_addr,
+            ..Default::default()
+        };
+        let result = controller.master_send_polled(&command, frame, frame.len() as u16);
+        if let Err(err) = result {
+            self.resume(controller);
+            bail!("{err:?}");
+        }
+        Ok(())
+    }
+
+    fn read(&self, target_addr: u8, command_read: &[u8]) -> Result<Vec<u8>> {
+        // Held for both transfers, so that no other one separates them.
+        let controller = self.controller.controller.lock().unwrap();
+        self.write(&controller, target_addr, command_read, false)?;
+
+        let command = xi3c::Command {
+            no_repeated_start: 1,
+            target_addr,
+            ..Default::default()
+        };
+        controller
+            .master_recv(&command, Self::MAX_ANSWER_LEN)
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let start = std::time::Instant::now();
+        while controller.resp_fifo_level() == 0 {
+            if start.elapsed() > Self::TRANSFER_TIMEOUT {
+                self.resume(&controller);
+                bail!("timeout");
+            }
+        }
+        // Safety: pops the response that arrived above.
+        let response = unsafe { self.controller.regs() }.resp_status_fifo.get();
+        let error = (response >> 5) & 0xf;
+        let len = (response >> 9) & 0xfff;
+        let data = controller.recv_bytes(None, len as u16);
+        // The target always ends the read before the maximum length.
+        self.resume(&controller);
+        const SHORT_READ: u32 = 5;
+        ensure!(
+            error == 0 || error == SHORT_READ,
+            "controller error {error}"
+        );
+        Ok(data)
+    }
+
+    /// Restart the controller, which stops at a transfer that ends with an
+    /// error.
+    fn resume(&self, controller: &xi3c::Controller) {
+        const RESUME: u32 = 1 << 2;
+        controller.reset_fifos();
+        // Safety: the lock on the controller is held.
+        let cr = unsafe { &self.controller.regs().cr };
+        cr.set(cr.get() | RESUME);
+    }
+}
 
 struct CaliptraMmio {
     ptr: *mut u32,
@@ -134,6 +275,15 @@ impl ModelFpgaRealtime {
         self.base.start_recovery_bmc();
     }
 
+    /// Address on the I3C socket of the target that serves the OCP recovery
+    /// registers.
+    ///
+    /// Panics if the MCU ROM has not configured I3C yet.
+    pub fn i3c_recovery_address(&self) -> u8 {
+        recovery_address(&self.base.i3c_controller().unwrap())
+            .expect("the MCU ROM has not set the address of the recovery target")
+    }
+
     // send a recovery block write request to the I3C target
     pub fn send_i3c_write(&mut self, payload: &[u8]) {
         self.base.i3c_controller().unwrap().write(payload).unwrap();
@@ -202,9 +352,14 @@ impl ModelFpgaRealtime {
         i3c_rx: mpsc::Receiver<I3cBusCommand>,
         controller: XI3CWrapper,
         read_requests: Arc<Mutex<VecDeque<u16>>>,
+        mut recovery: RecoveryForwarder,
     ) {
         while running.load(Ordering::Relaxed) {
             for rx in i3c_rx.try_iter() {
+                if recovery_address(&controller) == Some(rx.addr.into()) {
+                    recovery.forward(rx);
+                    continue;
+                }
                 match rx.cmd.cmd {
                     I3cTcriCommand::Regular(ref cmd) => {
                         if cmd.rnw() == 1 {
@@ -409,9 +564,7 @@ impl McuHwModel for ModelFpgaRealtime {
         Self: Sized,
     {
         println!("ModelFpgaRealtime::new_unbooted");
-        if params.external_bmc {
-            bail!("the FPGA model does not support an external BMC");
-        }
+        params.check_external_bmc()?;
 
         // Install per-instance emulator state on this thread BEFORE any
         // worker thread is spawned below (start_i3c_socket etc. spawn via
@@ -571,13 +724,24 @@ impl McuHwModel for ModelFpgaRealtime {
 
         let i3c_read_requests = Arc::new(Mutex::new(VecDeque::new()));
 
-        let i3c_handle = if let Some(i3c_rx) = i3c_rx {
+        let i3c_handle = if let (Some(i3c_rx), Some(i3c_tx)) = (i3c_rx, i3c_tx.clone()) {
             // start a thread to forward I3C packets from the mpsc receiver to the I3C controller in the FPGA model
             let running = base.realtime_thread_exit_flag.clone();
             let controller = base.i3c_controller().unwrap();
             let read_requests_clone = i3c_read_requests.clone();
+            let recovery = RecoveryForwarder {
+                controller: controller.clone(),
+                responses: i3c_tx,
+                command_read: None,
+            };
             let i3c_handle = std::thread::spawn(move || {
-                Self::forward_i3c_to_controller(running, i3c_rx, controller, read_requests_clone);
+                Self::forward_i3c_to_controller(
+                    running,
+                    i3c_rx,
+                    controller,
+                    read_requests_clone,
+                    recovery,
+                );
             });
             Some(i3c_handle)
         } else {
@@ -598,7 +762,9 @@ impl McuHwModel for ModelFpgaRealtime {
             i3c_client_read_retries: 0,
             i3c_ibi_reads_pending: 0,
             flash_boot: params.flash_boot,
-            caliptra_firmware: Some(params.caliptra_firmware.to_vec()).filter(|f| !f.is_empty()),
+            // Without firmware, boot() leaves the recovery to others.
+            caliptra_firmware: Some(params.caliptra_firmware.to_vec())
+                .filter(|f| !f.is_empty() && !params.external_bmc),
             soc_manifest: Some(params.soc_manifest.to_vec()).filter(|f| !f.is_empty()),
             mcu_firmware: Some(params.mcu_firmware.to_vec()).filter(|f| !f.is_empty()),
             check_booted_to_runtime: params.check_booted_to_runtime,

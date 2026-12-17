@@ -20,7 +20,6 @@ mod test_defmt_logging_vdm;
 mod test_dot;
 mod test_dpe_handle_store;
 mod test_exception_handler;
-#[cfg(not(feature = "fpga_realtime"))]
 mod test_external_bmc;
 mod test_external_otp;
 mod test_firmware_update;
@@ -106,8 +105,8 @@ mod test {
         pub otp_memory: Option<Vec<u8>>,
         pub caliptra_soc_axi_user: Option<u32>,
         pub flash_boot: bool,
-        /// Leave recovery to a Recovery Agent on the I3C socket. Emulator only;
-        /// needs `i3c_port`, and `rom_only` so that the test can run the agent.
+        /// Leave recovery to a Recovery Agent on the I3C socket. Needs
+        /// `i3c_port`, and `rom_only` so that the test can run the agent.
         pub external_bmc: bool,
         /// Seed the primary flash with the built firmware bundle without
         /// requesting ROM flash boot. This lets runtime tests boot through the

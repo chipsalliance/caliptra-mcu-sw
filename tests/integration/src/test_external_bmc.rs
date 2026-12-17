@@ -1,7 +1,7 @@
 // Licensed under the Apache-2.0 license
 
-//! Boots the emulator from images that a Recovery Agent outside the model
-//! sends over the I3C socket.
+//! Boots from images that a Recovery Agent outside the model sends over the I3C
+//! socket.
 
 #[cfg(test)]
 mod test {
@@ -10,7 +10,9 @@ mod test {
     use caliptra_mcu_romtime::McuBootMilestones;
     use caliptra_mcu_testing_common::i3c_socket::BufferedStream;
     use random_port::PortPicker;
+    use std::ffi::OsStr;
     use std::net::TcpStream;
+    use std::process::Command;
     use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -19,6 +21,7 @@ mod test {
     const RECOVERY_CTRL: u8 = 0x26;
     const RECOVERY_STATUS: u8 = 0x27;
     const INDIRECT_FIFO_CTRL: u8 = 0x2d;
+    const INDIRECT_FIFO_STATUS: u8 = 0x2e;
     const INDIRECT_FIFO_DATA: u8 = 0x2f;
 
     const DEVICE_STATUS_READY_FOR_IMAGE: u8 = 3;
@@ -28,6 +31,11 @@ mod test {
     /// This and higher values are failures.
     const RECOVERY_STATUS_FAILED: u8 = 0xc;
     const ACTIVATE: u8 = 0xf;
+    const FIFO_EMPTY: u8 = 1;
+    const FIFO_LEN: usize = 256;
+
+    /// Path of OpenBMC's `ocp-recovery-tool`, to use as the Recovery Agent.
+    const RECOVERY_TOOL_VAR: &str = "CPTRA_OCP_RECOVERY_TOOL";
 
     const STATUS_TIMEOUT: Duration = Duration::from_secs(300);
     const BOOT_TIMEOUT: Duration = Duration::from_secs(900);
@@ -87,10 +95,16 @@ mod test {
                     status[0] == awaiting
                 });
 
-                let dwords = image.len().div_ceil(4) as u32;
+                // The device reads whole FIFOs.
+                let mut image = image.clone();
+                image.resize(image.len().next_multiple_of(FIFO_LEN), 0);
+                let dwords = (image.len() / 4) as u32;
                 let fifo_ctrl = [&[0, 1], &dwords.to_le_bytes()[..]].concat();
                 self.write(INDIRECT_FIFO_CTRL, &fifo_ctrl);
-                for chunk in image.chunks(256) {
+                for chunk in image.chunks(FIFO_LEN) {
+                    self.wait_for(INDIRECT_FIFO_STATUS, "FIFO space", |status| {
+                        status[0] & FIFO_EMPTY != 0
+                    });
                     self.write(INDIRECT_FIFO_DATA, chunk);
                 }
                 self.wait_for(DEVICE_STATUS, "recovery pending", |status| {
@@ -103,6 +117,23 @@ mod test {
                 status[0] & 0xf == RECOVERY_STATUS_SUCCESS
             });
         }
+    }
+
+    fn recover_with_tool(tool: &OsStr, port: u16, address: u8, images: &[Vec<u8>]) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..images.len()).map(|index| dir.path().join(format!("image{index}.bin")));
+        let paths: Vec<_> = paths.collect();
+        for (path, image) in paths.iter().zip(images) {
+            std::fs::write(path, image).unwrap();
+        }
+        let status = Command::new(tool)
+            .args(["--emulator-port", &port.to_string()])
+            .args(["-s", &address.to_string()])
+            .args(["PerformOCPRecovery", "--image"])
+            .args(paths)
+            .status()
+            .unwrap();
+        assert!(status.success(), "the recovery tool failed: {status}");
     }
 
     #[test]
@@ -126,7 +157,13 @@ mod test {
 
         let address = hw.i3c_recovery_address();
         let mut agent = Some(thread::spawn(move || {
-            let stream = BufferedStream::new(TcpStream::connect(("127.0.0.1", port)).unwrap());
+            if let Some(tool) = std::env::var_os(RECOVERY_TOOL_VAR) {
+                recover_with_tool(&tool, port, address, &images);
+                return;
+            }
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_nodelay(true).unwrap();
+            let stream = BufferedStream::new(stream);
             RecoveryAgent { stream, address }.recover(&images);
         }));
 
