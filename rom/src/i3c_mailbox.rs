@@ -2,9 +2,11 @@
 
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::i3c;
-use caliptra_mcu_registers_generated::i3c::bits::{InterruptStatus, Status, TtiResetControl};
+use caliptra_mcu_registers_generated::i3c::bits::{
+    InterruptEnable, InterruptStatus, Status, TtiResetControl,
+};
 use caliptra_mcu_romtime::StaticRef;
-use tock_registers::interfaces::{Readable, Writeable};
+use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// I3C Mandatory Data Byte for service IBI notifications.
@@ -620,15 +622,29 @@ impl<'a> I3cMailboxHandler<'a> {
             i += 1;
         }
 
+        // The core sets the IBI_DONE status only while its enable bit is set.
+        let ibi_done_was_enabled = regs.tti_interrupt_enable.is_set(InterruptEnable::IbiDoneEn);
+        regs.tti_interrupt_enable
+            .modify(InterruptEnable::IbiDoneEn::SET);
+        let mut acknowledged = false;
         for _ in 0..AWAITING_IBI_POLL_ITERATIONS {
             if regs
                 .tti_interrupt_status
                 .extract()
                 .is_set(InterruptStatus::IbiDone)
             {
+                // Reading the last IBI status clears IBI_DONE.
                 let _ = regs.tti_status.read(Status::LastIbiStatus);
-                return;
+                acknowledged = true;
+                break;
             }
+        }
+        if !ibi_done_was_enabled {
+            regs.tti_interrupt_enable
+                .modify(InterruptEnable::IbiDoneEn::CLEAR);
+        }
+        if acknowledged {
+            return;
         }
 
         // IBI was not acknowledged — hold the IBI queue in reset so
