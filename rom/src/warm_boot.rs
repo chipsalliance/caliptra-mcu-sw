@@ -26,8 +26,40 @@ use core::ops::Deref;
 
 pub struct WarmBoot {}
 
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+#[cold]
+fn report_mci_boot_fsm_error(env: &mut RomEnv, params: &mut RomParameters) -> ! {
+    use caliptra_mcu_ocp::protocol::device_status::RecoveryReasonCode;
+
+    caliptra_mcu_romtime::println!("[mcu-rom] MCI boot FSM error");
+    env.mci.disable_wdt();
+
+    let reason = RecoveryReasonCode::GenericHardwareError;
+    match params.recovery_interface {
+        crate::RecoveryInterface::I3c => {
+            // Populate OCP status CSRs before connecting the I3C PHY to the bus.
+            let straps = env.straps.deref();
+            let i3c = if straps.active_i3c == 1 {
+                &env.i3c1
+            } else {
+                &env.i3c
+            };
+            i3c.report_boot_failure(reason);
+            crate::i3c::configure_active(&mut env.i3c, &mut env.i3c1, straps, params, true);
+        }
+        crate::RecoveryInterface::Usb =>
+        {
+            #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+            if let Some(usb) = params.usb.take() {
+                crate::recovery::usb::report_boot_failure(usb, reason);
+            }
+        }
+    }
+    loop {}
+}
+
 impl BootFlow for WarmBoot {
-    fn run(env: &mut RomEnv, params: RomParameters) -> ! {
+    fn run(env: &mut RomEnv, #[allow(unused_mut)] mut params: RomParameters) -> ! {
         crate::call_hook(params.hooks, |h| h.pre_warm_boot());
         env.mci
             .reset_flow_milestones(McuBootMilestones::ROM_STARTED.into());
@@ -35,30 +67,19 @@ impl BootFlow for WarmBoot {
             .set_flow_checkpoint(McuRomBootStatus::WarmResetFlowStarted.into());
         caliptra_mcu_romtime::println!("[mcu-rom] Starting warm boot flow");
 
+        #[cfg(hw_capability = "mci-boot-fsm-error")]
+        if env.mci.hw_error_fatal_fsm_error() {
+            report_mci_boot_fsm_error(env, &mut params);
+        }
+
         // Create local references to minimize code changes
         let mci = &env.mci;
         let soc = &env.soc;
         let straps = env.straps.deref();
 
         caliptra_mcu_romtime::println!("[mcu-rom] Initializing I3C");
-        if straps.active_i3c == 1 {
-            caliptra_mcu_romtime::println!("[mcu-rom] Initializing I3C1 (active)");
-            env.i3c1.configure(crate::I3cConfig {
-                static_addr: straps.i3c1_static_addr,
-                recovery_enabled: false,
-                dcr: crate::i3c::MCTP_DCR,
-                timings: params.i3c1_timings.unwrap_or_default(),
-            });
-            env.i3c1.disable_recovery();
-        } else {
-            env.i3c.configure(crate::I3cConfig {
-                static_addr: straps.i3c_static_addr,
-                recovery_enabled: false,
-                dcr: crate::i3c::MCTP_DCR,
-                timings: params.i3c_timings.unwrap_or_default(),
-            });
-            env.i3c.disable_recovery();
-        }
+        crate::i3c::configure_active(&mut env.i3c, &mut env.i3c1, straps, &params, false)
+            .disable_recovery();
         mci.set_flow_checkpoint(McuRomBootStatus::I3cInitialized.into());
 
         #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]

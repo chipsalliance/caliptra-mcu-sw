@@ -12,8 +12,8 @@ use caliptra_emu_types::RvAddr;
 use caliptra_emu_types::RvData;
 use caliptra_mcu_emulator_registers_generated::mci::{MciGenerated, MciPeripheral};
 use caliptra_mcu_registers_generated::mci::bits::{
-    Error0IntrT, Error0IntrTrigT, Notif0IntrEnT, Notif0IntrT, ResetReason, ResetRequest,
-    SecurityState, WdtStatus, WdtTimer1Ctrl, WdtTimer1En, WdtTimer2Ctrl, WdtTimer2En,
+    Error0IntrT, Error0IntrTrigT, HwErrorFatal, Notif0IntrEnT, Notif0IntrT, ResetReason,
+    ResetRequest, SecurityState, WdtStatus, WdtTimer1Ctrl, WdtTimer1En, WdtTimer2Ctrl, WdtTimer2En,
 };
 use caliptra_registers::soc_ifc::RegisterBlock;
 use std::{
@@ -106,6 +106,9 @@ pub struct Mci {
     /// release of an unused patch SRAM as data memory to MCU RT FW, are not modelled.
     #[cfg(hw_rev = "latest")]
     rom_patch_sram_write_ptr: usize,
+
+    /// Latched MCI HW_ERROR_FATAL register value (`mci_pwrgood` domain, RW1C).
+    hw_error_fatal: Rc<Cell<u32>>,
 }
 
 impl Mci {
@@ -159,14 +162,18 @@ impl Mci {
             soc_regs,
 
             cptra_boot_go,
-
             #[cfg(hw_rev = "latest")]
             rom_patch_sram_write_ptr: 0,
+            hw_error_fatal: Rc::new(Cell::new(0)),
         }
     }
 
     pub fn set_fips_zeroization_cmd(&mut self, cmd: Rc<Cell<bool>>) {
         self.fips_zeroization_cmd = cmd;
+    }
+
+    pub fn hw_error_fatal_handle(&self) -> Rc<Cell<u32>> {
+        self.hw_error_fatal.clone()
     }
 
     #[inline]
@@ -390,6 +397,19 @@ impl MciPeripheral for Mci {
 
     fn write_mci_reg_fw_flow_status(&mut self, val: caliptra_emu_types::RvData) {
         self.ext_mci_regs.regs.borrow_mut().flow_status = val;
+    }
+
+    fn read_mci_reg_hw_error_fatal(&mut self) -> ReadWriteRegister<u32, HwErrorFatal::Register> {
+        ReadWriteRegister::new(self.hw_error_fatal.get())
+    }
+
+    fn write_mci_reg_hw_error_fatal(
+        &mut self,
+        val: ReadWriteRegister<u32, HwErrorFatal::Register>,
+    ) {
+        // RW1C: software writes of 1 clear latched bits and cannot set bits.
+        self.hw_error_fatal
+            .set(self.hw_error_fatal.get() & !val.reg.get());
     }
 
     fn read_mci_reg_wdt_timer1_en(&mut self) -> ReadWriteRegister<u32, WdtTimer1En::Register> {
@@ -1735,6 +1755,41 @@ mod tests {
         assert_eq!(regs.read_mcu_mbox0_csr_mbox_user(), u32::MAX);
         assert_eq!(regs.read_mcu_mbox0_csr_mbox_cmd(), 0);
         assert_eq!(regs.read_mcu_mbox0_csr_mbox_sram(0), 0xdead_beef);
+    }
+
+    #[test]
+    fn test_hw_error_fatal_injection_w1c_and_warm_reset() {
+        let clock = Clock::new();
+        let ext = caliptra_emu_periph::mci::Mci::new(vec![]);
+        let pic = caliptra_emu_cpu::Pic::new();
+        let mut mci = Mci::new(
+            &clock,
+            ext,
+            Rc::new(RefCell::new(pic.register_irq(1))),
+            None,
+            None,
+            None,
+            [0, 0],
+            false,
+            Rc::new(Cell::new(true)),
+        );
+        let hw_error_fatal = mci.hw_error_fatal_handle();
+
+        // Software bus writes cannot set RW1C bits.
+        mci.write_mci_reg_hw_error_fatal(0b1010.into());
+        assert_eq!(mci.read_mci_reg_hw_error_fatal().reg.get(), 0);
+
+        // Fault injection latches bits and survives warm reset (mci_pwrgood domain).
+        hw_error_fatal.set(hw_error_fatal.get() | 0b1010);
+        assert_eq!(mci.read_mci_reg_hw_error_fatal().reg.get(), 0b1010);
+        mci.warm_reset();
+        assert_eq!(mci.read_mci_reg_hw_error_fatal().reg.get(), 0b1010);
+
+        // Software W1C clears only written bits.
+        mci.write_mci_reg_hw_error_fatal(0b0010.into());
+        assert_eq!(mci.read_mci_reg_hw_error_fatal().reg.get(), 0b1000);
+        mci.write_mci_reg_hw_error_fatal(0b1000.into());
+        assert_eq!(mci.read_mci_reg_hw_error_fatal().reg.get(), 0);
     }
 
     pub const CPTRA_WDT_TIMER1_EN_START: u32 = 0xb0;
