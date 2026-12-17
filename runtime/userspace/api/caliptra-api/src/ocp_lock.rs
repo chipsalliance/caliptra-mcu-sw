@@ -26,7 +26,7 @@ use caliptra_ocp_eat::CborEncoder;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use const_oid::db::rfc5912::ECDSA_WITH_SHA_384;
-use der::asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, UintRef};
+use der::asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, UintRef, UtcTime};
 use der::{AnyRef, Sequence, ValueOrd};
 use spki::{AlgorithmIdentifier, SubjectPublicKeyInfo};
 
@@ -260,7 +260,7 @@ pub struct AttributeTypeAndValue<'a> {
 
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct Validity {
-    pub not_before: GeneralizedTime,
+    pub not_before: UtcTime,
     pub not_after: GeneralizedTime,
 }
 

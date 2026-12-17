@@ -635,6 +635,38 @@ fn test_get_ocp_lock_endorsement_cert_cmd() -> Result<()> {
             "Key usage should not allow digital signature"
         );
 
+        // DER (RFC 5280 Appendix B): the keyUsage named bit list omits its trailing zero bits, so
+        // keyEncipherment alone is BIT STRING `03 02 05 20`, not `03 02 00 20`.
+        let key_usage_ext = parsed_cert
+            .tbs_certificate
+            .extensions()
+            .iter()
+            .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_KEY_USAGE)
+            .expect("Key usage extension missing");
+        assert_eq!(
+            key_usage_ext.value,
+            &[0x03, 0x02, 0x05, 0x20],
+            "Key usage extnValue should be the DER named bit list"
+        );
+
+        // RFC 5280 4.1.2.5: validity dates through 2049 are UTCTime (tag 0x17), 2050 or later
+        // GeneralizedTime (tag 0x18). notBefore is 2023-01-01, notAfter 9999-12-31.
+        let validity_der: &[u8] = &[
+            0x30, 0x20, // SEQUENCE
+            0x17, 0x0D, b'2', b'3', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0',
+            b'Z', // notBefore UTCTime 230101000000Z
+            0x18, 0x0F, b'9', b'9', b'9', b'9', b'1', b'2', b'3', b'1', b'2', b'3', b'5', b'9',
+            b'5', b'9', b'Z', // notAfter GeneralizedTime 99991231235959Z
+        ];
+        assert!(
+            parsed_cert
+                .tbs_certificate
+                .as_ref()
+                .windows(validity_der.len())
+                .any(|w| w == validity_der),
+            "Validity should be a UTCTime notBefore and a GeneralizedTime notAfter"
+        );
+
         let hpke_oid = x509_parser::oid_registry::asn1_rs::oid!(2.23.133 .21 .1 .1);
         let hpke_ext = parsed_cert
             .tbs_certificate
