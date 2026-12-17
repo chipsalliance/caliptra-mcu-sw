@@ -163,11 +163,12 @@ enum Commands {
     /// Build a ROM patch: redirect each function of the baseline ROM that the modified ROM has a
     /// copy of (a `fn __rom_patch` nested in it, in `.patch_funcs`)
     RomPatchBuild {
-        /// ELF of the ROM as shipped (`<rom>.elf`, next to the `.bin`)
+        /// ELF of the ROM as shipped (`<rom>.elf`, next to the `.bin`), with its LLVM IR
+        /// `<rom>.ll` next to it
         #[arg(long)]
         baseline: PathBuf,
 
-        /// ELF of the same ROM built with the copies
+        /// ELF of the same ROM built with the copies, with its `<rom>.ll` next to it
         #[arg(long)]
         modified: PathBuf,
 

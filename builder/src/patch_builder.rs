@@ -3,8 +3,10 @@
 //! Host-side MCU ROM patch builder: [`rom_patch_build`] turns the ELF of a ROM as shipped (the
 //! baseline) and the ELF of the same ROM built with copies (the modified ROM) into a patch blob.
 //!
-//! - A copy is `fn __rom_patch`, nested in the body of the function it replaces, with the same
-//!   signature, `#[link_section = ".patch_funcs"]` and `#[inline(never)]`.
+//! - A copy is `fn __rom_patch`, nested in the body of the function it replaces, with
+//!   `#[link_section = ".patch_funcs"]` and `#[inline(never)]`. It takes the arguments the
+//!   original takes after LTO, which can differ from the original's signature: a refusal says
+//!   what to change ([`ir`]). A method's copy takes the receiver as its first argument `self_`.
 //! - Each copy needs its own `#[used]` static in `.patch_funcs.keep` that points at it: LTO drops
 //!   an unreferenced copy silently. Check that the report lists one redirect per copy. A keep
 //!   static holds that one pointer only; the ROM layout bounds them with `PATCH_FUNCS_KEEP_START`
@@ -14,6 +16,8 @@
 //!   features: crate hashes are in every symbol name, and absolute paths are in the ROM. A
 //!   `--cfg` changes neither, so it is how a copy is switched on.
 //! - The platform's addresses come from the baseline's symbols ([`regions`]).
+//! - Each ROM's post-LTO LLVM IR is read from `<rom>.ll`, next to its ELF, where the bundler
+//!   writes it for a pinned ROM. Keep it with a shipped ROM's ELF.
 //!
 //! Pairing:
 //! - The ROM has Rust v0 symbol names, compared demangled without crate hashes ([`demangle`]).
@@ -24,7 +28,7 @@
 //! Refusals, each naming its symbols (an `apply` error code cannot):
 //! - a layout change outside `.patch_funcs` ([`shift_guard`]);
 //! - a generic copy, or no unique workspace original;
-//! - an unfit target, a signature mismatch, two copies of one original ([`pair`]);
+//! - an unfit target, a calling convention mismatch, two copies of one original ([`pair`]);
 //! - copies merged by LLVM, or a keep static that is not one pointer to a function
 //!   ([`keep_findings`]);
 //! - more than [`MAX_REDIRECTS`] redirects, a blob over [`BLOB_AREA_SIZE`], or a `.patch_funcs`
@@ -48,6 +52,10 @@ use caliptra_mcu_rom_patch::{
 };
 use elf::abi::SHF_ALLOC;
 use zerocopy::IntoBytes;
+
+use self::ir::RomIr;
+
+mod ir;
 
 /// The section the copies and their data are linked into.
 const PATCH_FUNCS: &str = ".patch_funcs";
@@ -98,6 +106,8 @@ pub struct PatchedFunction {
     pub replacement_name: String,
     /// The copy's address in `.patch_funcs`.
     pub replacement_addr: u32,
+    /// Facts about the original that callers may rely on and the copy may break.
+    pub warnings: Vec<String>,
 }
 
 /// A function in `.patch_funcs` that no redirect targets.
@@ -135,6 +145,9 @@ impl fmt::Display for RomPatch {
                 "  {} {:#x} -> {} {:#x}",
                 r.target_name, r.target_addr, r.replacement_name, r.replacement_addr
             )?;
+            for warning in &r.warnings {
+                writeln!(f, "    warning: {warning}")?;
+            }
         }
         for h in &self.helpers {
             writeln!(f, "  helper {} {:#x} ({} bytes)", h.name, h.addr, h.size)?;
@@ -144,15 +157,19 @@ impl fmt::Display for RomPatch {
 }
 
 /// Builds the patch that makes the ROM whose ELF is `baseline` run the copies in the ELF
-/// `modified` (see the module doc).
+/// `modified`, with each ROM's LLVM IR next to its ELF (see the module doc).
 pub fn rom_patch_build(baseline: &Path, modified: &Path) -> Result<RomPatch> {
-    let baseline = RomElf::read(baseline).context("baseline ROM")?;
-    let modified = RomElf::read(modified).context("modified ROM")?;
+    let read = |elf: &Path| -> Result<(RomElf, RomIr)> {
+        Ok((RomElf::read(elf)?, RomIr::read(&elf.with_extension("ll"))?))
+    };
+    let baseline = read(baseline).context("baseline ROM")?;
+    let modified = read(modified).context("modified ROM")?;
     build(&baseline, &modified)
 }
 
-/// [`rom_patch_build`] on parsed ELFs.
-fn build(baseline: &RomElf, modified: &RomElf) -> Result<RomPatch> {
+/// [`rom_patch_build`] on parsed ELFs and IR.
+fn build(baseline: &(RomElf, RomIr), modified: &(RomElf, RomIr)) -> Result<RomPatch> {
+    let ((baseline, baseline_ir), (modified, modified_ir)) = (baseline, modified);
     shift_guard(baseline, modified)?;
     let regions = regions(baseline)?;
     let funcs = modified
@@ -171,14 +188,14 @@ fn build(baseline: &RomElf, modified: &RomElf) -> Result<RomPatch> {
     })?;
     let mut image = vec![0; padding as usize];
     image.extend_from_slice(&funcs.data);
+    let funcs_end = funcs_start as usize + image.len();
     ensure!(
-        image.len().is_multiple_of(PATCH_FUNCS_ALIGN),
-        "{PATCH_FUNCS} ends at {:#x}, not padded to {PATCH_FUNCS_ALIGN} bytes: VeeR fetches \
-         aligned 64-bit groups, and the patch SRAM rejects reads of unwritten words",
-        funcs_start as usize + image.len()
+        funcs_end.is_multiple_of(PATCH_FUNCS_ALIGN),
+        "{PATCH_FUNCS} ends at {funcs_end:#x}, not padded to {PATCH_FUNCS_ALIGN} bytes: VeeR \
+         fetches aligned 64-bit groups, and the patch SRAM rejects reads of unwritten words"
     );
 
-    let (patched, helpers) = pair(baseline, modified, &regions)?;
+    let (patched, helpers) = pair(baseline, modified, (baseline_ir, modified_ir), &regions)?;
     ensure!(
         patched.len() <= MAX_REDIRECTS,
         "{} redirects, more than the {MAX_REDIRECTS} the ROM has PMP entries for",
@@ -238,7 +255,12 @@ fn shift_guard(baseline: &RomElf, modified: &RomElf) -> Result<()> {
     }
     fn symbols(rom: &RomElf) -> BTreeMap<&str, Vec<(u32, u32)>> {
         let mut map: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
-        for s in layout_symbols(rom).filter(|s| !s.name.starts_with(['.', '$'])) {
+        // The absolute symbols, and the symbols in `in_layout` sections.
+        let layout = rom.symbols.iter().filter(|s| match &s.section {
+            Some(name) => rom.section(name).is_some_and(in_layout),
+            None => true,
+        });
+        for s in layout.filter(|s| !s.name.starts_with(['.', '$'])) {
             map.entry(&s.name).or_default().push((s.value, s.size));
         }
         map.values_mut().for_each(|v| v.sort_unstable());
@@ -335,14 +357,6 @@ fn in_layout(section: &Section) -> bool {
     section.flags & u64::from(SHF_ALLOC) != 0 && section.name != PATCH_FUNCS
 }
 
-/// The absolute symbols, and the symbols in [`in_layout`] sections.
-fn layout_symbols(rom: &RomElf) -> impl Iterator<Item = &Symbol> {
-    rom.symbols.iter().filter(|s| match &s.section {
-        Some(name) => rom.section(name).is_some_and(in_layout),
-        None => true,
-    })
-}
-
 /// The path of a Rust v0 symbol name (`_R...`), demangled without crate hashes:
 /// `<caliptra_mcu_rom_common::rom::Soc>::run` for an inherent method. `None` for any other name
 /// (`#[no_mangle]`, legacy, assembly), or one that does not demangle cleanly.
@@ -398,12 +412,13 @@ fn functions<'a>(rom: &'a RomElf, section: &str) -> Vec<&'a Symbol> {
 /// - it is shorter than the word a redirect arms;
 /// - another function has its address: the redirect would replace that one too;
 /// - it is also inlined: the inlined copies keep the old code;
-/// - the copy's source signature differs (LTO can still change the machine ABI: only a boot
-///   shows that);
+/// - its calling convention after LTO, from `irs` (baseline, modified), differs from the copy's
+///   ([`ir::compare`]): a redirect leaves the argument registers as the callers set them;
 /// - another copy replaces it: the ROM takes the first redirect that matches.
 fn pair(
     baseline: &RomElf,
     modified: &RomElf,
+    irs: (&RomIr, &RomIr),
     regions: &Regions,
 ) -> Result<(Vec<PatchedFunction>, Vec<PatchHelper>)> {
     let patchable = regions.patchable_start..regions.patchable_end;
@@ -530,16 +545,17 @@ fn pair(
         if baseline.inlined.contains(&original.name) {
             refuse("it is also inlined into callers, which the redirect would miss".to_string());
         }
+        let mut warnings = Vec::new();
         match (
-            baseline.signatures.get(&original.name),
-            modified.signatures.get(&copy.name),
+            irs.0.functions.get(&original.name),
+            irs.1.functions.get(&copy.name),
         ) {
-            (Some(theirs), Some(ours)) if theirs != ours => refuse(format!(
-                "the copy's signature {ours} differs from the original's {theirs}"
-            )),
-            (Some(_), Some(_)) => {}
+            (Some(theirs), Some(ours)) => match ir::compare(theirs, ours) {
+                Ok(found) => warnings = found,
+                Err(why) => refuse(why),
+            },
             (theirs, _) => refuse(format!(
-                "no DWARF signature for the {} to compare",
+                "the {} is not in its ROM's LLVM IR",
                 if theirs.is_none() { "original" } else { "copy" }
             )),
         }
@@ -551,6 +567,7 @@ fn pair(
             target_addr: target,
             replacement_name,
             replacement_addr: copy.value,
+            warnings,
         });
     }
 
@@ -582,9 +599,7 @@ fn keep_findings(rom: &RomElf, funcs: &[&Symbol]) -> Result<Vec<String>> {
                  KEEP(*({PATCH_FUNCS}.keep))"
             )
         })?;
-    let Some(section) = rom.section(PATCH_FUNCS) else {
-        return Ok(Vec::new());
-    };
+    let section = rom.section(PATCH_FUNCS).context(PATCH_FUNCS)?;
     let mut objects: Vec<&Symbol> = rom
         .symbols
         .iter()
@@ -746,7 +761,7 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caliptra_mcu_firmware_bundler::rom_patching::elf::Signature;
+    use ir::IrFunction;
 
     const ROM: u32 = 0x8000_0000;
     const FUNCS: u32 = 0x2120_0048;
@@ -817,7 +832,7 @@ mod tests {
         }
     }
 
-    /// Adds a function with the signature `fn()` if it has a DWARF definition.
+    /// Adds a function, with its DWARF definition if it has one.
     fn add_func(
         rom: &mut RomElf,
         name: &str,
@@ -829,7 +844,6 @@ mod tests {
         let mut s = symbol(name, value, size, SymbolKind::Func, Some(section));
         if let Some(definition) = definition {
             rom.functions.insert(s.name.clone(), definition.clone());
-            rom.signatures.insert(s.name.clone(), Signature::default());
             s.definition = Some(definition);
         }
         rom.symbols.push(s);
@@ -926,10 +940,10 @@ mod tests {
             ("memcpy".to_string(), 0x130, 0x10, None),
             // A `#[no_mangle]` function in patchable code.
             (
-                "rom_entry".to_string(),
+                "cfi_panic_handler".to_string(),
                 0x140,
                 8,
-                emulator(&["riscv"], "rom_entry"),
+                Some(def(&["caliptra_mcu_rom_common"], "cfi_panic_handler")),
             ),
             (
                 FROM.to_string(),
@@ -1024,6 +1038,24 @@ mod tests {
         with_objects(rom, &objects, true)
     }
 
+    /// The LLVM IR of `rom`: every function is a `fn()`.
+    fn ir(rom: &RomElf) -> RomIr {
+        let functions = rom.symbols.iter().filter(|s| s.kind == SymbolKind::Func);
+        RomIr {
+            functions: functions
+                .map(|s| (s.name.clone(), IrFunction::default()))
+                .collect(),
+        }
+    }
+
+    /// [`super::build`], with [`ir`] for each ROM.
+    fn build(baseline: &RomElf, modified: &RomElf) -> Result<RomPatch> {
+        super::build(
+            &(baseline.clone(), ir(baseline)),
+            &(modified.clone(), ir(modified)),
+        )
+    }
+
     fn refusal(base: &RomElf, funcs: &[(String, Option<Definition>)]) -> String {
         format!("{:#}", build(base, &modified(base, funcs)).unwrap_err())
     }
@@ -1036,10 +1068,10 @@ mod tests {
             (symbol.to_string(), Some(def(&path, "__rom_patch")))
         };
         // Nested in a `#[no_mangle]` function: paired by the original's DWARF path.
-        let rom_entry_copy = (
-            nested("_RNvNtCs706KWzqJtpM_25caliptra_mcu_rom_emulator5riscv9rom_entry"),
+        let no_mangle_copy = (
+            nested("_RNvCs706KWzqJtpM_23caliptra_mcu_rom_common17cfi_panic_handler"),
             Some(def(
-                &["caliptra_mcu_rom_emulator", "riscv", "rom_entry"],
+                &["caliptra_mcu_rom_common", "cfi_panic_handler"],
                 "__rom_patch",
             )),
         );
@@ -1048,7 +1080,7 @@ mod tests {
             method_copy(POPULATE_FUSES_COPY, "{impl#0}", "populate_fuses"),
             method_copy(OTHER_POPULATE_FUSES_COPY, "{impl#1}", "populate_fuses"),
             method_copy(FROM_COPY, "{impl#2}", "from"),
-            rom_entry_copy,
+            no_mangle_copy,
         ];
         let patch = build(&base, &modified(&base, &funcs)).unwrap();
         let pairs: Vec<(&str, u32, u32)> = patch
@@ -1076,7 +1108,7 @@ mod tests {
                     FUNCS + 24
                 ),
                 (
-                    "caliptra_mcu_rom_emulator::riscv::rom_entry",
+                    "caliptra_mcu_rom_common::cfi_panic_handler",
                     ROM + 0x140,
                     FUNCS + 32
                 ),
@@ -1150,48 +1182,46 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_copy_with_another_signature() {
+    fn checks_the_calling_convention_after_lto() {
         let base = baseline();
-        let copy = [copy_of("f1")];
-        let signature = |params: &[&str], ret: Option<&str>| Signature {
-            params: params.iter().map(|p| p.to_string()).collect(),
-            ret: ret.map(str::to_string),
+        let modi = modified(&base, &[copy_of("f1")]);
+        let (copy, original) = (nested(&v0("f1")), v0("f1"));
+        let build_with = |original_ir: IrFunction, copy_ir: Option<IrFunction>| {
+            let (mut base_ir, mut modi_ir) = (ir(&base), ir(&modi));
+            base_ir.functions.insert(original.clone(), original_ir);
+            modi_ir.functions.remove(&copy);
+            modi_ir.functions.extend(copy_ir.map(|f| (copy.clone(), f)));
+            super::build(&(base.clone(), base_ir), &(modi.clone(), modi_ir))
+                .map_err(|e| format!("{e:#}"))
         };
-        let build_with = |original: Signature, replacement: Option<Signature>| {
-            let mut base = base.clone();
-            base.signatures.insert(v0("f1"), original);
-            let mut modi = modified(&base, &copy);
-            modi.signatures.remove(&copy[0].0);
-            modi.signatures
-                .extend(replacement.map(|r| (copy[0].0.clone(), r)));
-            build(&base, &modi).map_err(|e| format!("{e:#}"))
+        // LTO removed the return value.
+        let returns = |ret: &str| IrFunction {
+            ret: ret.into(),
+            ..Default::default()
         };
-        let soc = "&caliptra_mcu_rom_common::rom::Soc";
-        let original = signature(&[soc, "u32"], Some("bool"));
-        assert_eq!(
-            original.to_string(),
-            "fn(&caliptra_mcu_rom_common::rom::Soc, u32) -> bool"
-        );
-        build_with(original.clone(), Some(original.clone())).unwrap();
-        for replacement in [
-            signature(&[soc, "u16"], Some("bool")),
-            signature(&[soc, "u32"], None),
-        ] {
-            let err = build_with(original.clone(), Some(replacement.clone())).unwrap_err();
-            assert!(
-                err.contains(&format!(
-                    "caliptra_mcu_rom_common::rom::f1 0x80000050 -> \
-                     caliptra_mcu_rom_common::rom::f1::__rom_patch: the copy's signature \
-                     {replacement} differs from the original's {original}"
-                )),
-                "{err}"
-            );
-        }
-        let err = build_with(original, None).unwrap_err();
+        let err = build_with(returns("void"), Some(returns("i32"))).unwrap_err();
         assert!(
-            err.contains("no DWARF signature for the copy to compare"),
+            err.contains(
+                "caliptra_mcu_rom_common::rom::f1 0x80000050 -> \
+                 caliptra_mcu_rom_common::rom::f1::__rom_patch: after LTO the original returns \
+                 `void` and the copy `i32`"
+            ),
             "{err}"
         );
+        let err = build_with(returns("void"), None).unwrap_err();
+        assert!(
+            err.contains("the copy is not in its ROM's LLVM IR"),
+            "{err}"
+        );
+        // A match, with a fact callers may rely on.
+        let ranged = IrFunction {
+            ret_range: Some("range(i32 0, 8)".into()),
+            ..returns("i32")
+        };
+        let patch = build_with(ranged, Some(returns("i32"))).unwrap();
+        assert!(patch
+            .to_string()
+            .contains("    warning: callers may rely on the original returning range(i32 0, 8)"));
     }
 
     #[test]

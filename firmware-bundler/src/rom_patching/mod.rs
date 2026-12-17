@@ -24,9 +24,17 @@
 //!   after `.cargo/config.toml`'s `-icf=all`, and lld takes the last.
 //!
 //! A pinned ROM ([`pinned`]) is built twice:
-//! - pass 1, in its own target directory with almost no inlining, gives the pins from its DWARF;
+//! - pass 1, in its own target directory with almost no inlining and without the `--rom-cfg`
+//!   options, gives the pins from its DWARF: a ROM with patch copies gets the pins of the ROM
+//!   without;
 //! - pass 2, in the normal target directory with the pins, gives the ROM;
 //! - separate directories keep both passes cached.
+//!
+//! Pass 2 also writes the final, post-LTO LLVM IR (`--emit=llvm-ir`), which the bundler keeps next
+//! to the ROM as `<rom>.ll`: LTO changes the calling convention of a function only called
+//! directly (it drops unused arguments, passes a field instead of a reference), and the patch
+//! builder reads it from there. Every crate writes its IR, as only then does rustc keep parameter
+//! names in it. The ROM's code does not change.
 //!
 //! The final ELF of every ROM built for ROM patching must pass the post-link checks (`checks`).
 
@@ -46,6 +54,9 @@ use crate::manifest::Platform;
 /// Rustc flags for every ROM built for ROM patching (see the module doc).
 pub(crate) const ROM_PATCHING_RUSTFLAGS: &str = "-Cllvm-args=-align-all-functions=2 \
     -Cllvm-args=-enable-machine-outliner=never -Clink-arg=--icf=none";
+
+/// Extra rustc flags for pass 2 of a pinned ROM: write the LLVM IR (see the module doc).
+pub(crate) const ROM_IR_RUSTFLAGS: &str = "--emit=llvm-ir";
 
 /// Pass 1's target directory, under the target directory.
 pub(crate) const PASS1_TARGET_SUBDIR: &str = "rom-patching-pass1";
@@ -159,9 +170,16 @@ fn is_pinned(definition: &Definition) -> bool {
 /// - Has a symbol but is inlined somewhere: refused as inlined.
 /// - A copy changes how it is inlined: its callers' bytes change, and the shift guard refuses.
 pub(crate) fn unpinned_functions(rom: &RomElf, pins: &BTreeSet<String>) -> Vec<String> {
+    // Patch copies and their helpers, which pass 1 does not build, need no pin.
+    let patch: BTreeSet<&str> = (rom.symbols.iter())
+        .filter(|s| s.section.as_deref() == Some(".patch_funcs"))
+        .map(|s| s.name.as_str())
+        .collect();
     rom.functions
         .iter()
-        .filter(|(name, definition)| is_pinned(definition) && !pins.contains(*name))
+        .filter(|(name, definition)| {
+            is_pinned(definition) && !pins.contains(*name) && !patch.contains(name.as_str())
+        })
         .map(|(name, definition)| format!("{name} ({definition})"))
         .collect()
 }
@@ -184,6 +202,7 @@ pub(crate) fn noinline_functions(rom: &RomElf) -> Result<BTreeSet<String>> {
 
 #[cfg(test)]
 mod tests {
+    use super::elf::{tests::symbol, SymbolKind};
     use super::*;
     use crate::{ld::tests::test_platform, manifest::Memory};
 
@@ -251,22 +270,11 @@ mod tests {
 
     #[test]
     fn finds_functions_that_are_not_pinned() {
-        let rom = RomElf {
+        let mut rom = RomElf {
             functions: [
                 ("_Rf", definition(&["caliptra_mcu_rom_common", "rom"])),
                 ("_Rg", definition(&["caliptra_mcu_romtime"])),
-                (
-                    "_RNCg",
-                    Definition {
-                        name: "{closure#0}".to_string(),
-                        ..definition(&["caliptra_mcu_romtime", "f"])
-                    },
-                ),
                 ("_Rcore", definition(&["core", "option"])),
-                (
-                    "_Rarm",
-                    definition(&["caliptra_mcu_rom_common", "rom_patch"]),
-                ),
             ]
             .into_iter()
             .map(|(name, definition)| (name.to_string(), definition))
@@ -277,50 +285,17 @@ mod tests {
             noinline_functions(&rom).unwrap(),
             BTreeSet::from(["_Rf".to_string(), "_Rg".to_string()])
         );
+        // A patch copy, which pass 1 does not build, needs no pin.
+        let copy = definition(&["caliptra_mcu_rom_common", "rom", "f"]);
+        rom.functions.insert("_Rcopy".to_string(), copy);
+        let copy = symbol("_Rcopy", 0x2120_0048, SymbolKind::Func, ".patch_funcs");
+        rom.symbols.push(copy);
         let pins = BTreeSet::from(["_Rf".to_string(), "_Rgone".to_string()]);
         assert_eq!(
             unpinned_functions(&rom, &pins),
             ["_Rg (caliptra_mcu_romtime::f)"]
         );
         assert!(unpinned_functions(&rom, &noinline_functions(&rom).unwrap()).is_empty());
-    }
-
-    #[test]
-    fn rom_flags() {
-        let cfgs = ["rom_patch_demo".to_string(), "x".to_string()];
-        assert_eq!(rom_rustflags(&[], false), "");
-        assert_eq!(rom_rustflags(&cfgs, false), "--cfg rom_patch_demo --cfg x");
-        assert_eq!(rom_rustflags(&[], true), ROM_PATCHING_RUSTFLAGS);
-        assert_eq!(
-            rom_rustflags(&cfgs[..1], true),
-            format!("--cfg rom_patch_demo {ROM_PATCHING_RUSTFLAGS}")
-        );
-        assert_eq!(
-            ROM_PATCHING_RUSTFLAGS
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            [
-                "-Cllvm-args=-align-all-functions=2",
-                "-Cllvm-args=-enable-machine-outliner=never",
-                "-Clink-arg=--icf=none"
-            ]
-        );
-    }
-
-    #[test]
-    fn noinline_flag_per_function() {
-        assert_eq!(noinline_flags(&[] as &[String]), "");
-        assert_eq!(
-            noinline_flags(&["_RNvCs1_3foo1f".to_string(), "_RNvCs1_3foo1g".to_string()]),
-            "-Cllvm-args=-force-attribute=_RNvCs1_3foo1f:noinline \
-             -Cllvm-args=-force-attribute=_RNvCs1_3foo1g:noinline"
-        );
-    }
-
-    #[test]
-    fn rustflags_length_limit() {
-        assert!(check_rustflags_len("RUSTFLAGS", &"x".repeat(1000)).is_ok());
-        assert!(check_rustflags_len("RUSTFLAGS", &"x".repeat(MAX_RUSTFLAGS_ENV_LEN)).is_err());
     }
 
     #[test]

@@ -216,11 +216,42 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// Copies the post-LTO LLVM IR of the ROM `elf` to `dest`. Rustc writes it next to the ROM's
+/// executable in `deps`, as `<crate_name>-<hash>.ll`; the executable with the bytes of `elf`, which
+/// cargo copied out of `deps`, gives the hash.
+fn save_rom_ir(elf: &Path, crate_name: &str, dest: &Path) -> Result<()> {
+    let deps = elf.with_file_name("deps");
+    let bytes = std::fs::read(elf)?;
+    let prefix = format!("{crate_name}-");
+    for entry in std::fs::read_dir(&deps)? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if name.starts_with(&prefix)
+            && path.extension().is_none()
+            && std::fs::metadata(&path)?.len() == bytes.len() as u64
+            && std::fs::read(&path)? == bytes
+        {
+            let ir = path.with_extension("ll");
+            std::fs::copy(&ir, dest)
+                .with_context(|| format!("copying the ROM's LLVM IR {}", ir.display()))?;
+            return Ok(());
+        }
+    }
+    bail!(
+        "no executable in {} is the ROM {}, so its LLVM IR is unknown",
+        deps.display(),
+        elf.display()
+    )
+}
+
 /// Warns about the workspace functions `unpinned` of the pinned ROM `elf`, and writes them to
-/// `list`; with none, removes an earlier `list`.
+/// `list`.
 fn report_unpinned(elf: &Path, unpinned: &[String], list: &Path) -> Result<()> {
     if unpinned.is_empty() {
-        return remove_if_exists(list);
+        return Ok(());
     }
     eprintln!(
         "warning: ROM patching: ROM {} has {} workspace functions that are not pinned noinline, \
@@ -350,6 +381,12 @@ impl<'a> BuildPass<'a> {
         let elf = self.binary_dir.join(&app.name);
         let binary = binary_output.map_or_else(|| elf.with_extension("bin"), Path::to_path_buf);
 
+        if is_rom && self.build_args.rom_patchable && !patching {
+            bail!(
+                "--rom-patchable: ROM {} is not built for ROM patching",
+                app.name
+            );
+        }
         let mut rustflags = if is_rom {
             rom_patching::rom_rustflags(&self.build_args.rom_cfg, patching)
         } else {
@@ -358,36 +395,44 @@ impl<'a> BuildPass<'a> {
         let pins = if patching
             && rom_patching::pinned(features.as_deref(), self.build_args.rom_patchable)
         {
-            let pins = self.rom_pins(app, features, revision, &rustflags)?;
-            rustflags = format!("{rustflags} {}", rom_patching::noinline_flags(&pins));
+            let pins = self.rom_pins(app, features, revision)?;
+            rustflags = format!(
+                "{rustflags} {} {}",
+                rom_patching::ROM_IR_RUSTFLAGS,
+                rom_patching::noinline_flags(&pins)
+            );
             Some(pins)
         } else {
             None
         };
-        self.cargo_rustc(app, features, revision, &rustflags, &self.target_dir)?;
-
-        // The pin list and the unpinned list sit next to a pinned ROM's binary only.
+        // The pin list, the unpinned list and the LLVM IR sit next to a pinned ROM's binary only,
+        // written once it passed the checks.
         let pin_list = binary.with_extension("noinline.txt");
         let unpinned_list = binary.with_extension("unpinned.txt");
-        if is_rom && pins.is_none() {
+        let ir = binary.with_extension("ll");
+        if is_rom {
             remove_if_exists(&pin_list)?;
             remove_if_exists(&unpinned_list)?;
+            remove_if_exists(&ir)?;
         }
+        self.cargo_rustc(app, features, revision, &rustflags, &self.target_dir)?;
+
         if patching {
             let rom = RomElf::read(&elf)?;
+            rom_patching::checks::check(&rom)
+                .with_context(|| format!("ROM {} is not fit for ROM patching", elf.display()))?;
+            println!("ROM patching: post-link checks passed");
             if let Some(pins) = &pins {
                 if let Some(dir) = pin_list.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
+                save_rom_ir(&elf, &app.name.replace('-', "_"), &ir)?;
                 let unpinned = rom_patching::unpinned_functions(&rom, pins);
                 report_unpinned(&elf, &unpinned, &unpinned_list)?;
                 let list: String = pins.iter().map(|pin| format!("{pin}\n")).collect();
                 std::fs::write(&pin_list, list)?;
                 println!("ROM patching: pin list in {}", pin_list.display());
             }
-            rom_patching::checks::check(&rom)
-                .with_context(|| format!("ROM {} is not fit for ROM patching", elf.display()))?;
-            println!("ROM patching: post-link checks passed");
         }
 
         // Finally use objcopy to produce a binary from the output elf.
@@ -410,16 +455,20 @@ impl<'a> BuildPass<'a> {
     }
 
     /// Pass 1 of a pinned ROM (see [`crate::rom_patching`]): builds `app` with almost no inlining,
-    /// in its own target directory, and returns the functions to pin from its DWARF.
+    /// in its own target directory, and returns the functions to pin from its DWARF. It leaves out
+    /// the `--rom-cfg` options, so a ROM with patch copies gets the pins of the ROM without.
     fn rom_pins(
         &self,
         app: &LinkerScript,
         features: &Option<String>,
         revision: HardwareRevision,
-        rustflags: &str,
     ) -> Result<BTreeSet<String>> {
         let pass1_dir = self.target_dir.join(rom_patching::PASS1_TARGET_SUBDIR);
-        let pass1_flags = format!("{rustflags} {}", rom_patching::PASS1_RUSTFLAGS);
+        let pass1_flags = format!(
+            "{} {}",
+            rom_patching::rom_rustflags(&[], true),
+            rom_patching::PASS1_RUSTFLAGS
+        );
         let start = std::time::Instant::now();
         self.cargo_rustc(app, features, revision, pass1_flags.trim(), &pass1_dir)?;
         let pass1_elf = pass1_dir
@@ -580,22 +629,21 @@ mod tests {
     }
 
     #[test]
-    fn unpinned_functions_are_listed_and_a_stale_list_is_removed() {
+    fn saves_the_ir_of_the_rom_executable() {
         let dir = tempfile::tempdir().unwrap();
-        let list = dir.path().join("rom.unpinned.txt");
-        let elf = Path::new("rom");
-        let unpinned = [
-            "_Rf (caliptra_mcu_romtime::f)".to_string(),
-            "_Rg (x::g)".to_string(),
-        ];
-        report_unpinned(elf, &unpinned, &list).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&list).unwrap(),
-            "_Rf (caliptra_mcu_romtime::f)\n_Rg (x::g)\n"
-        );
-        report_unpinned(elf, &[], &list).unwrap();
-        assert!(!list.exists());
-        // Nothing to remove is not an error.
-        report_unpinned(elf, &[], &list).unwrap();
+        let deps = dir.path().join("deps");
+        std::fs::create_dir(&deps).unwrap();
+        let elf = dir.path().join("rom-x");
+        std::fs::write(&elf, "rom").unwrap();
+        // An older build of the same crate, and the build that made `elf`.
+        for (hash, bytes) in [("1111", "old"), ("2222", "rom")] {
+            std::fs::write(deps.join(format!("rom_x-{hash}")), bytes).unwrap();
+            std::fs::write(deps.join(format!("rom_x-{hash}.ll")), hash).unwrap();
+        }
+        let dest = dir.path().join("rom.ll");
+        save_rom_ir(&elf, "rom_x", &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "2222");
+        std::fs::write(&elf, "new").unwrap();
+        assert!(save_rom_ir(&elf, "rom_x", &dest).is_err());
     }
 }

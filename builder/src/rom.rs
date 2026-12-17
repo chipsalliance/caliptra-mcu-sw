@@ -88,10 +88,7 @@ fn rom_suffix(
     if !cfgs.is_empty() {
         suffix += &format!("-cfg-{}", cfgs.join(","));
     }
-    if rom_patching
-        && !rom_patching::pinned(features, false)
-        && rom_patching::pinned(features, patchable)
-    {
+    if rom_patching && patchable && !rom_patching::pinned(features, false) {
         suffix += "-patchable";
     }
     suffix

@@ -125,11 +125,6 @@ pub const LATEST_ROM_ONLY_TEST_FEATURES: &[&str] =
 pub const LATEST_EMULATOR_ROM_ONLY_TEST_FEATURES: &[&str] =
     &["test-lpcip-usb-host", "test-rom-exception"];
 
-/// `--cfg` options of the emulator ROM that precheckin builds, size-checks, lints and panic-checks
-/// on hardware with ROM patching: the ROM patching demo (a cfg, not a feature: see the patch
-/// builder).
-pub const ROM_PATCHING_EMULATOR_ROM_TEST_CFGS: &[&str] = &["rom_patch_demo"];
-
 pub const LATEST_FPGA_ROM_ONLY_TEST_FEATURES: &[&str] = &["htg940"];
 
 pub(crate) fn rom_test_features_supported(revision: HardwareRevision, features: &str) -> bool {
@@ -258,10 +253,10 @@ pub fn default_rom_variants(
             variants.push(RomVariant::new(platform, Some(feature)));
         }
     }
+    // Precheckin builds, size-checks, lints and panic-checks the ROM patching demo, a cfg and not
+    // a feature (see the patch builder).
     if revision.supports(Capability::RomPatching) {
-        for cfg in ROM_PATCHING_EMULATOR_ROM_TEST_CFGS {
-            variants.push(RomVariant::new(None, None).with_cfg(cfg));
-        }
+        variants.push(RomVariant::new(None, None).with_cfg("rom_patch_demo"));
     }
     variants
 }
@@ -304,11 +299,7 @@ pub fn parse_variants(s: &str) -> Result<Vec<RomVariant>, String> {
         } else {
             Some(features_normalized.leak())
         };
-        out.push(RomVariant {
-            platform,
-            features,
-            cfg: None,
-        });
+        out.push(RomVariant::new(platform, features));
     }
     if out.is_empty() {
         return Err(format!("no variants parsed from {s:?}"));
