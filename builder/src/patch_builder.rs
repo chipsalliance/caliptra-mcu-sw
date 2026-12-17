@@ -6,7 +6,9 @@
 //! - A copy is `fn __rom_patch`, nested in the body of the function it replaces, with the same
 //!   signature, `#[link_section = ".patch_funcs"]` and `#[inline(never)]`.
 //! - Each copy needs its own `#[used]` static in `.patch_funcs.keep` that points at it: LTO drops
-//!   an unreferenced copy silently. Check that the report lists one redirect per copy.
+//!   an unreferenced copy silently. Check that the report lists one redirect per copy. A keep
+//!   static holds that one pointer only; the ROM layout bounds them with `PATCH_FUNCS_KEEP_START`
+//!   and `PATCH_FUNCS_KEEP_END`.
 //! - Other functions in `.patch_funcs` are helpers: written with the rest, not redirected to.
 //! - The modified ROM must come from the same tree, toolchain, checkout path, lockfile and Cargo
 //!   features: crate hashes are in every symbol name, and absolute paths are in the ROM. A
@@ -23,7 +25,8 @@
 //! - a layout change outside `.patch_funcs` ([`shift_guard`]);
 //! - a generic copy, or no unique workspace original;
 //! - an unfit target, a signature mismatch, two copies of one original ([`pair`]);
-//! - copies merged by LLVM ([`keep_findings`]);
+//! - copies merged by LLVM, or a keep static that is not one pointer to a function
+//!   ([`keep_findings`]);
 //! - more than [`MAX_REDIRECTS`] redirects, a blob over [`BLOB_AREA_SIZE`], or a `.patch_funcs`
 //!   that is not padded to [`PATCH_FUNCS_ALIGN`] bytes.
 
@@ -48,6 +51,10 @@ use zerocopy::IntoBytes;
 
 /// The section the copies and their data are linked into.
 const PATCH_FUNCS: &str = ".patch_funcs";
+/// The symbols the ROM layout defines around the keep statics, which the linker merges into
+/// `.patch_funcs`.
+const KEEP_START: &str = "PATCH_FUNCS_KEEP_START";
+const KEEP_END: &str = "PATCH_FUNCS_KEEP_END";
 /// The end of a copy's demangled path.
 const COPY_SUFFIX: &str = "::__rom_patch";
 /// The function `_exception_handler` calls with the trap state live.
@@ -411,7 +418,7 @@ fn pair(
     }
 
     let patch_funcs = functions(modified, PATCH_FUNCS);
-    let mut findings = keep_findings(modified, &patch_funcs);
+    let mut findings = keep_findings(modified, &patch_funcs)?;
     let mut redirects: Vec<PatchedFunction> = Vec::new();
     let mut helpers = Vec::new();
     for copy in patch_funcs {
@@ -557,59 +564,82 @@ fn pair(
     Ok((redirects, helpers))
 }
 
-/// Refuses copies merged by LLVM: two copies with identical bodies become one function, so the
-/// other has no symbol, and pairing never sees it. Each copy's keep static points at it, so a
-/// merge shows as two keep statics, words of data objects in `.patch_funcs`, pointing at one of
-/// its functions `funcs`.
-fn keep_findings(rom: &RomElf, funcs: &[&Symbol]) -> Vec<String> {
+/// Checks the keep statics, the data objects between [`KEEP_START`] and [`KEEP_END`]:
+/// - each must be one word that points at one of `funcs`, the functions of `.patch_funcs`;
+/// - two must not point at one function. LLVM merges copies with identical bodies into one
+///   function, and only one of them has a symbol, so pairing never sees the other. Each copy's
+///   keep static points at it, so a merge shows as two keep statics pointing at one function.
+///
+/// Other data in `.patch_funcs`, such as a table of function pointers, is not checked. Fails if
+/// the modified ROM's layout does not define the bounds.
+fn keep_findings(rom: &RomElf, funcs: &[&Symbol]) -> Result<Vec<String>> {
+    let keep = rom
+        .address_of(KEEP_START)
+        .and_then(|start| Ok(start..rom.address_of(KEEP_END)?))
+        .with_context(|| {
+            format!(
+                "the modified ROM's layout must define {KEEP_START} and {KEEP_END} around \
+                 KEEP(*({PATCH_FUNCS}.keep))"
+            )
+        })?;
     let Some(section) = rom.section(PATCH_FUNCS) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut objects: Vec<&Symbol> = rom
         .symbols
         .iter()
-        .filter(|s| s.kind == SymbolKind::Object && s.section.as_deref() == Some(PATCH_FUNCS))
+        .filter(|s| {
+            s.kind == SymbolKind::Object
+                && s.section.as_deref() == Some(PATCH_FUNCS)
+                && keep.contains(&s.value)
+        })
         .collect();
     objects.sort_by(|a, b| (a.value, a.size, &a.name).cmp(&(b.value, b.size, &b.name)));
     objects.dedup_by_key(|s| (s.value, s.size));
 
+    let mut findings = Vec::new();
     // The keep statics that point at each function.
     let mut keeps: BTreeMap<u32, (&Symbol, Vec<&str>)> = BTreeMap::new();
     for object in objects {
-        let Some(bytes) = (object.value.checked_sub(section.addr)).and_then(|offset| {
-            section
-                .data
-                .get(offset as usize..)?
-                .get(..object.size as usize)
-        }) else {
-            continue;
-        };
-        for word in bytes.chunks_exact(WORD_BYTES) {
-            let word = u32::from_le_bytes(word.try_into().expect("a 4-byte chunk"));
-            if let Some(&func) = funcs.iter().find(|f| f.value == word) {
-                keeps
-                    .entry(word)
-                    .or_insert((func, Vec::new()))
-                    .1
-                    .push(&object.name);
-            }
+        let word = (object.size == WORD)
+            .then(|| {
+                let offset = object.value.checked_sub(section.addr)? as usize;
+                let bytes = section.data.get(offset..)?.first_chunk::<WORD_BYTES>()?;
+                Some(u32::from_le_bytes(*bytes))
+            })
+            .flatten();
+        match word.and_then(|word| funcs.iter().find(|f| f.value == word)) {
+            Some(&func) => keeps
+                .entry(func.value)
+                .or_insert((func, Vec::new()))
+                .1
+                .push(&object.name),
+            None => findings.push(format!(
+                "{}: a keep static must be one pointer to a function in {PATCH_FUNCS}; it is {} \
+                 bytes{}",
+                object.name,
+                object.size,
+                word.map_or(String::new(), |word| format!(" holding {word:#x}"))
+            )),
         }
     }
-    keeps
-        .into_values()
-        .filter(|(_, names)| names.len() > 1)
-        .map(|(func, names)| {
-            format!(
-                "copies merged: {} keep statics point to {} {:#x}: {}; LLVM merges functions \
-                 with identical bodies, and only one has a symbol. Make their bodies differ or \
-                 drop one",
-                names.len(),
-                func.display_name(),
-                func.value,
-                names.join(", ")
-            )
-        })
-        .collect()
+    findings.extend(
+        keeps
+            .into_values()
+            .filter(|(_, names)| names.len() > 1)
+            .map(|(func, names)| {
+                format!(
+                    "copies merged: {} keep statics point to {} {:#x}: {}; LLVM merges \
+                     functions with identical bodies, and only one has a symbol. Make their \
+                     bodies differ or drop one",
+                    names.len(),
+                    func.display_name(),
+                    func.value,
+                    names.join(", ")
+                )
+            }),
+    );
+    Ok(findings)
 }
 
 /// Encodes a patch: a Start Header, one Redirect per entry of `redirects`, Write Patch Function
@@ -843,6 +873,16 @@ mod tests {
             rom.symbols
                 .push(symbol(name, value, 0, SymbolKind::NoType, Some(".text")));
         }
+        // No keep statics: an empty range at the start of `.patch_funcs`.
+        for name in [KEEP_START, KEEP_END] {
+            rom.symbols.push(symbol(
+                name,
+                FUNCS,
+                0,
+                SymbolKind::NoType,
+                Some(PATCH_FUNCS),
+            ));
+        }
         let emulator = |path: &[&str], name: &str| {
             Some(def(&[&["caliptra_mcu_rom_emulator"], path].concat(), name))
         };
@@ -933,20 +973,39 @@ mod tests {
             .unwrap()
     }
 
-    /// `rom` with a 4-byte keep static in `.patch_funcs` for each `(name, pointer)`, padded to 8.
-    fn with_keeps(mut rom: RomElf, keeps: &[(&str, u32)]) -> RomElf {
-        for (name, pointer) in keeps {
+    /// `rom` with a data object in `.patch_funcs` for each `(name, words)`, padded to 8. With
+    /// `keep`, the objects are keep statics: [`KEEP_START`] and [`KEEP_END`] bound them.
+    fn with_objects(mut rom: RomElf, objects: &[(&str, &[u32])], keep: bool) -> RomElf {
+        let end = |rom: &mut RomElf| {
+            let section = patch_funcs(rom);
+            section.addr + section.size
+        };
+        let start = end(&mut rom);
+        for (name, words) in objects {
+            let value = end(&mut rom);
             let section = patch_funcs(&mut rom);
-            let value = section.addr + section.size;
-            section.data.extend(pointer.to_le_bytes());
-            section.size += 4;
+            section
+                .data
+                .extend(words.iter().flat_map(|w| w.to_le_bytes()));
+            section.size = section.data.len() as u32;
+            let size = 4 * words.len() as u32;
             rom.symbols.push(symbol(
                 name,
                 value,
-                4,
+                size,
                 SymbolKind::Object,
                 Some(PATCH_FUNCS),
             ));
+        }
+        let keep_end = end(&mut rom);
+        if keep {
+            for s in rom.symbols.iter_mut() {
+                match s.name.as_str() {
+                    KEEP_START => s.value = start,
+                    KEEP_END => s.value = keep_end,
+                    _ => {}
+                }
+            }
         }
         let section = patch_funcs(&mut rom);
         section
@@ -954,6 +1013,15 @@ mod tests {
             .resize(section.data.len().next_multiple_of(8), 0);
         section.size = section.data.len() as u32;
         rom
+    }
+
+    /// `rom` with a keep static in `.patch_funcs` for each `(name, pointer)`.
+    fn with_keeps(rom: RomElf, keeps: &[(&str, u32)]) -> RomElf {
+        let objects: Vec<(&str, &[u32])> = keeps
+            .iter()
+            .map(|(name, pointer)| (*name, std::slice::from_ref(pointer)))
+            .collect();
+        with_objects(rom, &objects, true)
     }
 
     fn refusal(base: &RomElf, funcs: &[(String, Option<Definition>)]) -> String {
@@ -1214,16 +1282,18 @@ mod tests {
             copy_of("f0"),
             ("asm_helper".to_string(), None),
         ];
-        // A keep static per function, a word of data, and a pointer to ROM code.
-        let modi = with_keeps(
+        // Data: a word, a pointer to ROM code, and a table that points to the helper twice.
+        let modi = with_objects(
             modified(&base, &funcs),
             &[
-                ("KEEP0", FUNCS),
-                ("KEEP1", FUNCS + 8),
-                ("DATA", 0x1234),
-                ("TABLE", ROM + 0x40),
+                ("DATA", &[0x1234]),
+                ("ROM_POINTER", &[ROM + 0x40]),
+                ("TABLE", &[FUNCS, FUNCS]),
             ],
+            false,
         );
+        // A keep static per function.
+        let modi = with_keeps(modi, &[("KEEP0", FUNCS), ("KEEP1", FUNCS + 8)]);
         let patch = build(&base, &modi).unwrap();
         assert_eq!(patch.redirects.len(), 1);
         assert_eq!(patch.redirects[0].replacement_addr, FUNCS + 8);
@@ -1265,6 +1335,36 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn refuses_keep_statics_that_are_not_one_function_pointer() {
+        let base = baseline();
+        let modi = with_objects(
+            modified(&base, &[copy_of("f0")]),
+            &[
+                ("KEEP_F0", &[FUNCS]),
+                ("PAIR", &[FUNCS, FUNCS]),
+                ("DATA", &[0x1234]),
+            ],
+            true,
+        );
+        let err = format!("{:#}", build(&base, &modi).unwrap_err());
+        for why in [
+            "PAIR: a keep static must be one pointer to a function in .patch_funcs; it is 8 bytes",
+            "DATA: a keep static must be one pointer to a function in .patch_funcs; it is 4 bytes \
+             holding 0x1234",
+        ] {
+            assert!(err.contains(why), "{err}");
+        }
+
+        // A custom layout without the bounds.
+        let mut modi = with_keeps(modified(&base, &[copy_of("f0")]), &[("KEEP_F0", FUNCS)]);
+        modi.symbols.retain(|s| s.name != KEEP_END);
+        assert!(format!("{:#}", build(&base, &modi).unwrap_err()).contains(
+            "the modified ROM's layout must define PATCH_FUNCS_KEEP_START and \
+             PATCH_FUNCS_KEEP_END around KEEP(*(.patch_funcs.keep))"
+        ));
     }
 
     #[test]

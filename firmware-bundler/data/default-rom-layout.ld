@@ -44,11 +44,14 @@ SECTIONS
        patch builder can read its bytes; the ROM objcopy removes it from the
        ROM image. It is empty unless a build tags code into it. It is padded
        to 8 bytes: VeeR fetches aligned 64-bit groups, and the patch SRAM
-       rejects reads of unwritten words. */
+       rejects reads of unwritten words. The patch builder finds the keep
+       statics between PATCH_FUNCS_KEEP_START and PATCH_FUNCS_KEEP_END. */
     .patch_funcs :
     {
         *(.patch_funcs)
+        PATCH_FUNCS_KEEP_START = .;
         KEEP(*(.patch_funcs.keep))
+        PATCH_FUNCS_KEEP_END = .;
         *(.patch_funcs.*)
         . = ALIGN(8);
     } > PATCH_FUNCS
