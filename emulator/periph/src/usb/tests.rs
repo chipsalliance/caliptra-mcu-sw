@@ -423,6 +423,35 @@ fn unsupported_iso_is_explicit_and_interrupt_packets_use_descriptor_limits() {
 }
 
 #[test]
+fn inactive_interrupt_toggle_reset_tokens_clear_data1_for_in_and_out() {
+    let mut f = Fixture::new();
+    f.write(0, CONTROL | (1 << 12) | (1 << 13));
+    f.put_bytes(0x200, &[0x5a]);
+
+    for (physical, input) in [(2, false), (3, true)] {
+        f.descriptor(physical, 0, 1, 0x200, ACTIVE);
+        if input {
+            assert_eq!(f.host.host_in(0, 1).unwrap(), [0x5a]);
+        } else {
+            f.host.host_out(0, 1, &[0x5a]).unwrap();
+        }
+        let bit = 1 << physical;
+        assert_ne!(f.read(0x34) & bit, 0);
+        f.write(0x20, bit);
+
+        f.descriptor(physical, 0, 64, 0x200, PERIODIC | TOGGLE_RESET);
+        let result = if input {
+            f.host.host_in(0, 1).map(|_| ())
+        } else {
+            f.host.host_out(0, 1, &[])
+        };
+        assert_eq!(result, Err(LpcipUsbError::Nak));
+        assert_eq!(f.read(0x34) & bit, 0);
+        assert_ne!(f.read(0x20) & bit, 0);
+    }
+}
+
+#[test]
 fn info_error_code_and_configuration_are_hardware_owned_except_diagnostics() {
     let mut f = Fixture::new();
     assert_eq!(f.read(4) >> 24, 2);
