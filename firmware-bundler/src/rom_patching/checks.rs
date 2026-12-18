@@ -13,7 +13,7 @@ use std::ops::Range;
 use anyhow::{bail, Context, Result};
 
 use super::{
-    decoder::{references, RefKind, Reference},
+    decoder::{self, RefKind, Reference},
     elf::{RomElf, SymbolKind},
 };
 
@@ -50,6 +50,19 @@ pub(crate) fn check(rom: &RomElf) -> Result<()> {
     Ok(())
 }
 
+/// A function entry can be reached without executing the preceding instruction.
+fn references(rom: &RomElf, range: Range<u32>) -> Result<Vec<Reference>> {
+    let entries = rom
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Func && range.contains(&s.value))
+        .map(|s| s.value);
+    Ok(decoder::references(
+        &rom.instructions(range.clone())?,
+        entries,
+    ))
+}
+
 /// Checks that the non-patchable code (`.text` start to `PATCHABLE_TEXT_START`) does not run
 /// patchable code.
 /// - Hazard: it runs before the redirects are armed, so a call into a patchable function runs the
@@ -71,7 +84,7 @@ fn nonpatchable_check(rom: &RomElf) -> Result<Vec<String>> {
         .collect::<Result<Vec<_>>>()?;
 
     let mut findings = Vec::new();
-    for reference in references(&rom.instructions(nonpatchable.clone())?) {
+    for reference in references(rom, nonpatchable.clone())? {
         let finding = match reference.kind {
             RefKind::Jump { target, .. } | RefKind::Branch { target } => {
                 if nonpatchable.contains(&target) {
@@ -140,7 +153,7 @@ fn redirect_handler_check(rom: &RomElf) -> Result<Vec<String>> {
     }
 
     let mut findings = Vec::new();
-    for reference in references(&rom.instructions(handler.clone())?) {
+    for reference in references(rom, handler.clone())? {
         let finding = match reference.kind {
             RefKind::Jump { link: true, target } => {
                 format!("call to {}", rom.describe(target))

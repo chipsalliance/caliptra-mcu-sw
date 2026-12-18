@@ -4,6 +4,8 @@
 //! branches, `mret`, and the `auipc`/`lui` pairs that form a call or an address. Every other
 //! instruction, Zba/Zbb/Zbc/Zbs included, is [`Insn::Other`], of which only the length matters.
 
+use std::collections::BTreeSet;
+
 /// The return address register, `ra` (x1).
 pub(crate) const RA: u8 = 1;
 
@@ -21,7 +23,7 @@ pub(crate) enum Insn {
     Auipc { rd: u8, imm: i32 },
     /// `lui` or `c.lui`: sets `rd` to `imm`.
     Lui { rd: u8, imm: i32 },
-    /// `addi`, a load or a store: uses the address `rs1 + offset`.
+    /// `addi`, `c.addi`, a load or a store: uses the address `rs1 + offset`.
     Offset { rs1: u8, offset: i32 },
     /// `mret`.
     Mret,
@@ -112,9 +114,14 @@ pub(crate) fn decode_all(addr: u32, bytes: &[u8]) -> Vec<Instruction> {
 /// An `auipc`, `lui` or `c.lui` is resolved with the next instruction if that one uses its result
 /// (as `call`, `tail`, `la` and `medlow` addresses are emitted): with a `jalr` it is a
 /// [`RefKind::Jump`], with an `addi`, load or store a [`RefKind::Address`]. Otherwise a `jalr` it
-/// feeds is [`RefKind::Indirect`].
-pub(crate) fn references(insns: &[Instruction]) -> Vec<Reference> {
+/// feeds is [`RefKind::Indirect`]. A second entry at the `jalr` also produces
+/// an indirect reference, since that path skips the instruction setting its base.
+pub(crate) fn references(
+    insns: &[Instruction],
+    entries: impl Iterator<Item = u32>,
+) -> Vec<Reference> {
     let mut refs = Vec::new();
+    let mut paired_jalrs = Vec::new();
     let mut i = 0;
     while i < insns.len() {
         let Instruction { addr, len, insn } = insns[i];
@@ -153,8 +160,9 @@ pub(crate) fn references(insns: &[Instruction]) -> Vec<Reference> {
                     _ => None,
                 };
                 if let Some(kind) = pair {
-                    // The reference is the pair's: report it at its first instruction and skip
-                    // its user.
+                    if let RefKind::Jump { link, .. } = kind {
+                        paired_jalrs.push((addr + len, link));
+                    }
                     refs.push(Reference { from: addr, kind });
                     i += 2;
                     continue;
@@ -168,6 +176,22 @@ pub(crate) fn references(insns: &[Instruction]) -> Vec<Reference> {
             refs.push(Reference { from: addr, kind });
         }
         i += 1;
+    }
+    // Collect targets after resolving all pairs so this includes backward branches
+    // and jumps made by other pairs. Keep the resolved fall-through path as well.
+    let targets: BTreeSet<_> = entries
+        .chain(refs.iter().filter_map(|r| match r.kind {
+            RefKind::Branch { target } | RefKind::Jump { target, .. } => Some(target),
+            _ => None,
+        }))
+        .collect();
+    for (from, link) in paired_jalrs {
+        if targets.contains(&from) {
+            refs.push(Reference {
+                from,
+                kind: RefKind::Indirect { link },
+            });
+        }
     }
     refs
 }
@@ -213,6 +237,16 @@ fn decode_32(w: u32) -> Insn {
 
 fn decode_compressed(h: u32) -> Insn {
     match (h & 0b11, h >> 13) {
+        // c.addi: rd is also rs1. A zero register or immediate is a nop or hint.
+        (0b01, 0b000) => {
+            let rs1 = ((h >> 7) & 0x1f) as u8;
+            let offset = sign_extend(((h >> 12) & 1) << 5 | ((h >> 2) & 0x1f), 6);
+            if rs1 == 0 || offset == 0 {
+                Insn::Other
+            } else {
+                Insn::Offset { rs1, offset }
+            }
+        }
         // c.jal (RV32 only) and c.j.
         (0b01, 0b001) => Insn::Jal {
             rd: RA,
@@ -300,6 +334,10 @@ fn cb_imm(h: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn references(insns: &[Instruction]) -> Vec<Reference> {
+        super::references(insns, std::iter::empty())
+    }
 
     // The instruction words below are from `riscv64-unknown-elf-objdump -d` of the emulator ROM
     // ELF built with `cargo xtask rom-build` (`latest`), at the address in each comment. Register
@@ -491,8 +529,59 @@ mod tests {
         );
         // c.addi16sp shares the c.lui opcode with rd = sp. 80000244: 7139  addi sp,sp,-64
         assert_eq!(decode(0x7139), Insn::Other);
+    }
+
+    #[test]
+    fn resolves_compressed_addi() {
         // 80000238: 1141  addi sp,sp,-16 (c.addi)
-        assert_eq!(decode(0x1141), Insn::Other);
+        assert_eq!(
+            decode(0x1141),
+            Insn::Offset {
+                rs1: 2,
+                offset: -16
+            }
+        );
+        // RV32IMC assembler: lui a0,0x80000; c.addi a0,16
+        let code = [
+            Instruction {
+                addr: 0,
+                len: 4,
+                insn: decode(0x8000_0537),
+            },
+            Instruction {
+                addr: 4,
+                len: 2,
+                insn: decode(0x0541),
+            },
+        ];
+        assert_eq!(
+            references(&code),
+            [Reference {
+                from: 0,
+                kind: RefKind::Address {
+                    target: 0x8000_0010
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn branch_into_jalr_leaves_an_indirect_jump() {
+        // RV32IMC assembler: bne a1,a2,1f; auipc t0,0; 1: jalr zero,12(t0)
+        let at = |addr, word| Instruction {
+            addr,
+            len: 4,
+            insn: decode(word),
+        };
+        let code = [at(6, 0x00c5_9463), at(10, 0x0000_0297), at(14, 0x00c2_8067)];
+        let refs = references(&code);
+        assert!(
+            refs.contains(&Reference {
+                from: 14,
+                kind: RefKind::Indirect { link: false },
+            }),
+            "{refs:?}"
+        );
     }
 
     #[test]
