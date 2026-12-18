@@ -96,12 +96,12 @@ fn rom_patch_probe_partial_patch() {
 
 /// A patch SRAM store that the hardware rejects while the ROM populates it halts the ROM. The
 /// hardware takes only the word at its write pointer: once the ROM has written word 0, the host
-/// writes word 1, so the ROM's own store of word 1 faults, in `apply`.
+/// writes word 1, so the ROM's own store of word 1 faults, in `apply_source`.
 #[test]
 fn rom_patch_populate_store_fault() {
     let _lock = lock();
     let (rom, elf, blob) = demo_patch("");
-    let apply = function_range(&elf, "caliptra_mcu_rom_patch::apply<");
+    let apply = function_range(&elf, "caliptra_mcu_rom_patch::apply_source<");
     let mut hw = start(Some(rom), vec![(BLOB_ADDR, blob)]);
 
     let flag = |hw: &mut DefaultHwModel| read_word(hw, HW_FLOW_STATUS) & ROM_PATCH_ACTIVE;
