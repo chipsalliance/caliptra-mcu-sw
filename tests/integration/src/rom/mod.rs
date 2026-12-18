@@ -21,6 +21,8 @@ mod test_rom_patch;
 mod test_rom_patch_faults;
 #[cfg(all(hw_capability = "rom-patching", feature = "fpga_realtime"))]
 mod test_rom_patch_fpga;
+#[cfg(hw_capability = "rom-patching")]
+mod test_rom_patch_otp;
 #[cfg(all(hw_capability = "rom-patching", not(feature = "fpga_realtime")))]
 mod test_rom_patch_redirects;
 #[cfg(all(hw_capability = "rom-patching", not(feature = "fpga_realtime")))]

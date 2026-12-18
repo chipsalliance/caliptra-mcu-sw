@@ -49,7 +49,12 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<PathBuf> {
     let output = work_dir(platform);
     std::fs::create_dir_all(&output)?;
     std::fs::write(output.join("platform.txt"), platform)?;
-    for feature in ["", "test-rom-exception", "test-fw-manifest-dot-hitless"] {
+    for feature in [
+        "",
+        "test-rom-exception",
+        "test-fw-manifest-dot-hitless",
+        "test-rom-patch-otp",
+    ] {
         let baseline = patchable_rom(platform, feature, &[], &format!("baseline-{feature}"))?;
         let modified = patchable_rom(
             platform,

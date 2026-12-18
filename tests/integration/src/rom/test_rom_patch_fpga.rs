@@ -40,7 +40,7 @@ fn start_with_blob(
     })
 }
 
-fn active(hw: &mut DefaultHwModel) -> bool {
+pub(super) fn active(hw: &mut DefaultHwModel) -> bool {
     // The host model's bus uses canonical MCI addresses, not FPGA CPU addresses.
     unsafe {
         hw.mcu_manager()
@@ -51,7 +51,7 @@ fn active(hw: &mut DefaultHwModel) -> bool {
     }
 }
 
-fn wait(
+pub(super) fn wait(
     hw: &mut DefaultHwModel,
     expected: Option<McuError>,
     mut done: impl FnMut(&mut DefaultHwModel, &str) -> bool,
