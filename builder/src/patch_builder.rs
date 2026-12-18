@@ -106,8 +106,6 @@ pub struct PatchedFunction {
     pub replacement_name: String,
     /// The copy's address in `.patch_funcs`.
     pub replacement_addr: u32,
-    /// Facts about the original that callers may rely on and the copy may break.
-    pub warnings: Vec<String>,
 }
 
 /// A function in `.patch_funcs` that no redirect targets.
@@ -145,9 +143,6 @@ impl fmt::Display for RomPatch {
                 "  {} {:#x} -> {} {:#x}",
                 r.target_name, r.target_addr, r.replacement_name, r.replacement_addr
             )?;
-            for warning in &r.warnings {
-                writeln!(f, "    warning: {warning}")?;
-            }
         }
         for h in &self.helpers {
             writeln!(f, "  helper {} {:#x} ({} bytes)", h.name, h.addr, h.size)?;
@@ -278,7 +273,14 @@ fn shift_guard(baseline: &RomElf, modified: &RomElf) -> Result<()> {
                 ))
             }
             (Some(b), Some(m)) => {
-                if let Some(i) = b.data.iter().zip(&m.data).position(|(x, y)| x != y) {
+                // NOBITS has a memory size but no bytes in the file.
+                if b.data.len() != m.data.len() {
+                    differences.push(format!(
+                        "section {name}: file size {} -> {}",
+                        b.data.len(),
+                        m.data.len()
+                    ));
+                } else if let Some(i) = b.data.iter().zip(&m.data).position(|(x, y)| x != y) {
                     differences.push(format!(
                         "section {name}: bytes differ from {}",
                         baseline.describe(b.addr + i as u32)
@@ -545,15 +547,15 @@ fn pair(
         if baseline.inlined.contains(&original.name) {
             refuse("it is also inlined into callers, which the redirect would miss".to_string());
         }
-        let mut warnings = Vec::new();
         match (
             irs.0.functions.get(&original.name),
             irs.1.functions.get(&copy.name),
         ) {
-            (Some(theirs), Some(ours)) => match ir::compare(theirs, ours) {
-                Ok(found) => warnings = found,
-                Err(why) => refuse(why),
-            },
+            (Some(theirs), Some(ours)) => {
+                if let Err(why) = ir::compare(theirs, ours) {
+                    refuse(why);
+                }
+            }
             (theirs, _) => refuse(format!(
                 "the {} is not in its ROM's LLVM IR",
                 if theirs.is_none() { "original" } else { "copy" }
@@ -567,7 +569,6 @@ fn pair(
             target_addr: target,
             replacement_name,
             replacement_addr: copy.value,
-            warnings,
         });
     }
 
@@ -1213,15 +1214,13 @@ mod tests {
             err.contains("the copy is not in its ROM's LLVM IR"),
             "{err}"
         );
-        // A match, with a fact callers may rely on.
+        // The register convention matches, but the copy loses the return range.
         let ranged = IrFunction {
             ret_range: Some("range(i32 0, 8)".into()),
             ..returns("i32")
         };
-        let patch = build_with(ranged, Some(returns("i32"))).unwrap();
-        assert!(patch
-            .to_string()
-            .contains("    warning: callers may rely on the original returning range(i32 0, 8)"));
+        let err = build_with(ranged, Some(returns("i32"))).unwrap_err();
+        assert!(err.contains("range(i32 0, 8)"), "{err}");
     }
 
     #[test]
@@ -1537,6 +1536,9 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("New functions"), "{err}");
+        // NOBITS has no file bytes even when its address and memory size match.
+        let err = shift(&|m| m.sections[0].data.clear()).unwrap_err();
+        assert!(err.contains("section .text: file size 512 -> 0"), "{err}");
         let err = shift(&|m| m.sections[0].size += 4).unwrap_err();
         assert!(
             err.contains("section .text: 0x80000000+0x200 -> 0x80000000+0x204"),

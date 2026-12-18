@@ -47,9 +47,9 @@ pub(super) struct RomIr {
 
 /// The attributes that change how a parameter or a return value is passed, as written alone or
 /// as the start of one (`byval(...)`), and `returned`, which lets callers use the argument in
-/// place of the result. `sret` is not one: RISC-V passes the return area as a first argument.
+/// place of the result. A hidden `sret` pointer also carries the caller's buffer contract.
 const ABI_ATTRS: &[&str] = &[
-    "zeroext", "signext", "inreg", "byval(", "byref(", "returned",
+    "zeroext", "signext", "inreg", "byval(", "byref(", "returned", "sret(",
 ];
 
 impl RomIr {
@@ -154,16 +154,29 @@ fn parse_define(define: &str, attributes: &BTreeMap<&str, &str>) -> Option<(Stri
                 .last()
                 .and_then(|t| t.strip_prefix('%'))
                 .map(|t| t.trim_matches('"').to_string());
-            let ty = tokens
+            let mut ty = tokens
                 .iter()
                 .take(1)
                 .chain(tokens.iter().skip(1).filter(|t| is_abi_attr(t)))
                 .copied()
                 .collect::<Vec<_>>()
                 .join(" ");
-            IrParam { name, ty }
+            if let Some(sret) = tokens.iter().find(|t| t.starts_with("sret(")) {
+                // The pinned rustc spells the buffer as a byte array. A named type
+                // could have different layouts in the two modules. Refuse unknown
+                // layouts rather than comparing just the pointer registers.
+                sret.strip_prefix("sret([")?
+                    .strip_suffix(" x i8])")?
+                    .parse::<u32>()
+                    .ok()?;
+                let align = tokens.windows(2).find(|w| w[0] == "align")?[1]
+                    .parse::<u32>()
+                    .ok()?;
+                ty.push_str(&format!(" align {align}"));
+            }
+            Some(IrParam { name, ty })
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
 
     // The function attributes, inline or in an attribute group.
     let group = (tail.split_once('#'))
@@ -365,13 +378,8 @@ fn show(params: &[IrParam]) -> String {
         .join(", ")
 }
 
-/// Compares the calling convention of `original` after LTO with `copy`'s. Returns the facts
-/// callers may rely on that the copy may break, as warnings, or why the copy cannot replace the
-/// original, with what to change.
-pub(super) fn compare(
-    original: &IrFunction,
-    copy: &IrFunction,
-) -> std::result::Result<Vec<String>, String> {
+/// Checks the calling convention and the guarantees used to optimize the shipped callers.
+pub(super) fn compare(original: &IrFunction, copy: &IrFunction) -> Result<(), String> {
     let c_or_fast = |cc: &str| cc == "ccc" || cc == "fastcc";
     if original.cc != copy.cc
         && !(c_or_fast(&original.cc)
@@ -455,14 +463,11 @@ pub(super) fn compare(
                 .to_string(),
         );
     }
-    if !why.is_empty() {
-        return Err(why.join("; "));
-    }
-
-    let mut warnings = Vec::new();
+    // A redirect cannot undo optimizations in the caller. Require an exact match
+    // for constrained originals until we can prove a different attribute is stronger.
     if let Some(range) = &original.ret_range {
         if copy.ret_range.as_ref() != Some(range) {
-            warnings.push(format!(
+            why.push(format!(
                 "callers may rely on the original returning {range} (to skip a bounds check); \
                  the copy returns {}",
                 copy.ret_range.as_deref().unwrap_or("any value")
@@ -471,14 +476,18 @@ pub(super) fn compare(
     }
     if let Some(memory) = &original.memory {
         if copy.memory.as_ref() != Some(memory) {
-            warnings.push(format!(
+            why.push(format!(
                 "callers may rely on the original's {memory} (to keep values in registers across \
                  the call); the copy has {}",
                 copy.memory.as_deref().unwrap_or("any memory effect")
             ));
         }
     }
-    Ok(warnings)
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -566,7 +575,10 @@ attributes #36 = { minsize noreturn nounwind optsize }
         assert_eq!(f("_Rcopy").cc, "ccc");
         assert_eq!(
             f("_Rcopy").params,
-            [param("_0", "ptr"), param("pair", "{ i32, i32 }")]
+            [
+                param("_0", "ptr sret([16 x i8]) align 4"),
+                param("pair", "{ i32, i32 }")
+            ]
         );
         // Only records of a whole parameter of the function itself name one.
         assert_eq!(f("_Rfatal").params[0].name, None);
@@ -594,7 +606,7 @@ attributes #36 = { minsize noreturn nounwind optsize }
                 &original,
                 &function("ccc", &[("a", "i32"), ("c", "i32")], "i32")
             ),
-            Ok(vec![])
+            Ok(())
         );
         let err = |copy: IrFunction| compare(&original, &copy).unwrap_err();
         // An argument LTO removed.
@@ -656,7 +668,7 @@ attributes #36 = { minsize noreturn nounwind optsize }
             &[("self_", "ptr"), ("self_0", "i32")],
             "{ i32, ptr }",
         );
-        assert_eq!(compare(&method, &copy), Ok(vec![]));
+        assert_eq!(compare(&method, &copy), Ok(()));
         // The message names the receiver as the copy writes it.
         let promoted = function("fastcc", &[("self_0", "ptr")], "void");
         assert!(
@@ -668,7 +680,7 @@ attributes #36 = { minsize noreturn nounwind optsize }
         let free = function("fastcc", &[("self_", "i32")], "void");
         assert_eq!(
             compare(&free, &function("ccc", &[("self_", "i32")], "void")),
-            Ok(vec![])
+            Ok(())
         );
         // Callers of a `noreturn` original have no code after the call.
         let fatal = IrFunction {
@@ -687,7 +699,28 @@ attributes #36 = { minsize noreturn nounwind optsize }
     }
 
     #[test]
-    fn warns_about_facts_callers_rely_on() {
+    fn checks_return_buffer_size_and_alignment() {
+        // RV32 rustc -Oz definitions for [u32; 4], [u32; 8] and [u64; 2], trimmed.
+        let ir = RomIr::parse(
+            r#"
+define void @block(ptr sret([16 x i8]) align 4 %_0, i32 noundef %x) {
+}
+define void @large(ptr sret([32 x i8]) align 4 %_0, i32 noundef %x) {
+}
+define void @aligned(ptr sret([16 x i8]) align 8 %_0, i32 noundef %x) {
+}
+"#,
+        );
+        let original = &ir.functions["block"];
+        assert!(compare(original, original).is_ok());
+        for name in ["large", "aligned"] {
+            let err = compare(original, &ir.functions[name]).unwrap_err();
+            assert!(err.contains("sret"), "{err}");
+        }
+    }
+
+    #[test]
+    fn refuses_lost_caller_guarantees() {
         let original = IrFunction {
             ret: "i32".into(),
             ret_range: Some("range(i32 0, 8)".into()),
@@ -698,15 +731,20 @@ attributes #36 = { minsize noreturn nounwind optsize }
             ret: "i32".into(),
             ..Default::default()
         };
-        assert_eq!(
-            compare(&original, &copy).unwrap(),
-            [
-                "callers may rely on the original returning range(i32 0, 8) (to skip a bounds \
-                 check); the copy returns any value",
-                "callers may rely on the original's memory(read) (to keep values in registers \
-                 across the call); the copy has any memory effect"
-            ]
-        );
-        assert_eq!(compare(&original, &original), Ok(vec![]));
+        let err = compare(&original, &copy).unwrap_err();
+        assert!(err.contains("range(i32 0, 8)"), "{err}");
+        assert!(err.contains("memory(read)"), "{err}");
+        let wider = IrFunction {
+            ret_range: Some("range(i32 0, 16)".into()),
+            ..original.clone()
+        };
+        assert!(compare(&original, &wider).is_err());
+        let writes = IrFunction {
+            memory: Some("memory(write)".into()),
+            ..original.clone()
+        };
+        assert!(compare(&original, &writes).is_err());
+        assert!(compare(&original, &original).is_ok());
+        assert!(compare(&copy, &original).is_ok());
     }
 }
