@@ -17,8 +17,8 @@ Abstract:
 
     - call `populate_probe_and_arm(blob)` from its `main`, before any other
       ROM code runs. `main` itself must be in `.text.nonpatchable`
-      (`#[link_section = ".text.nonpatchable"]`), and `blob` is the platform's
-      patch blob area (it stands in for the OTP read on silicon);
+      (`#[link_section = ".text.nonpatchable"]`), and `blob` points to the
+      platform's [`BlobArea`] (it stands in for the OTP read on silicon);
     - in its `start.s`, export `_exception_handler` (`.global`) and set `mtvec`
       at reset to `_nonpatchable_fault_handler` instead of
       `_exception_handler`. This module then sets `mtvec` for the rest of the
@@ -50,12 +50,18 @@ use caliptra_mcu_config::McuMemoryMap;
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::mci;
 use caliptra_mcu_rom_patch::{
-    apply, PatchSram, Regions, MAX_REDIRECTS, OP_START, PATCH_FUNCS_OFFSET,
+    apply, PatchSram, Regions, StartHeader, BLOB_WORDS, MAX_REDIRECTS, PATCH_FUNCS_OFFSET,
     PATCH_FUNCS_OFFSET_WORDS, REDIRECT_COUNT_OFFSET, REDIRECT_ENTRY_SIZE, REDIRECT_TABLE_OFFSET,
     TOTAL_WORDS_OFFSET, WORD_BYTES,
 };
-use core::mem::offset_of;
+use core::mem::{offset_of, MaybeUninit};
 use core::ptr::{addr_of, read_volatile, write_volatile};
+use zerocopy::IntoBytes;
+
+/// The platform's patch blob area. It stands in for the OTP read on silicon.
+pub type BlobArea = [u32; BLOB_WORDS];
+/// The copy of the patch that is validated and written to the patch SRAM.
+type Snapshot = [MaybeUninit<u32>; BLOB_WORDS];
 
 /// Byte offset of `mci_offset` in `McuMemoryMap`, for the assembly below.
 const MEMORY_MAP_MCI_OFFSET: usize = offset_of!(McuMemoryMap, mci_offset);
@@ -166,49 +172,67 @@ fn fence_i() {
     unsafe { core::arch::asm!("fence.i", options(nostack)) };
 }
 
-/// Runs on every ROM pass, from the platform's `main`, before any other ROM
-/// code. `blob` is the platform's patch blob area; only the size its Start
-/// Header declares is read.
+/// Copies the patch from the blob area into `snapshot` and returns it, or
+/// `None` if the area does not start with a Start Header. Reads the size the
+/// Start Header declares, or only the header if that size is out of range:
+/// the parser then reports the same format error.
 ///
-/// - `mcu_rom_patch_active` clear, blob starts with a Start Header: populate the
-///   patch SRAM, probe it, then arm.
+/// The snapshot is on the stack, in MCU DCCM, which other bus masters cannot
+/// reach. The blob area is read once, so a later write to it cannot change
+/// the patch between validation and the patch SRAM writes.
+///
+/// # Safety
+///
+/// `blob` must point to [`BLOB_WORDS`] readable words.
+#[link_section = ".text.nonpatchable"]
+#[inline(never)]
+unsafe fn snapshot(blob: *const BlobArea, snapshot: &mut Snapshot) -> Option<&[u8]> {
+    let blob = blob.cast::<u32>();
+    let first = read_volatile(blob);
+    let start = StartHeader::from_word(first)?;
+    let words = match start.patch_size_words() {
+        n @ 1..=BLOB_WORDS => &mut snapshot[..n],
+        _ => &mut snapshot[..1],
+    };
+    if let Some((head, tail)) = words.split_first_mut() {
+        head.write(first);
+        for (i, slot) in tail.iter_mut().enumerate() {
+            // `wrapping_add`: the blob area is bus memory, not a Rust allocation.
+            slot.write(read_volatile(blob.wrapping_add(i + 1)));
+        }
+    }
+    // SAFETY: the header and every word of the tail are written above.
+    Some(words.assume_init_ref().as_bytes())
+}
+
+/// Runs on every ROM pass, from the platform's `main`, before any other ROM
+/// code.
+///
+/// - `mcu_rom_patch_active` clear, blob starts with a Start Header: copy the
+///   patch to DCCM, populate the patch SRAM from the copy, probe it, then arm.
 /// - `mcu_rom_patch_active` set: an earlier pass populated the patch SRAM;
 ///   probe it, then arm. The blob is not read.
 /// - Otherwise there is no patch: restore `mtvec` to `_exception_handler`.
 ///
 /// Every failure is fatal: it is reported in `FW_ERROR_FATAL` and the ROM halts.
+///
+/// # Safety
+///
+/// `blob` must point to the platform's [`BlobArea`], readable for the whole
+/// call.
 #[link_section = ".text.nonpatchable"]
 #[inline(never)]
-pub fn populate_probe_and_arm(blob: &[u8]) {
-    // SAFETY: MCI register address from the platform memory map.
-    let hw_flow_status = unsafe { read_volatile(mci_reg(HW_FLOW_STATUS_OFFSET) as *const u32) };
-    let active = hw_flow_status & ROM_PATCH_ACTIVE != 0;
-    // Every pass with the flag clear and a Start Header in the blob populates. The
-    // blob stands in for OTP, which is constant, so a bad blob fails the same way
-    // on every pass. On a pass after the cold pass with the flag still 0 and a
-    // valid blob, silicon refuses the patch SRAM writes (the Caliptra core has
-    // left reset), so the ROM stops with `ROM_PATCH_EXCEPTION` instead of booting
-    // unpatched. The emulator does not model that write gate. With the flag set
-    // the blob is not read at all.
-    if !active {
-        let blob_has_patch = match blob.first() {
-            // SAFETY: `first` is a reference into the blob area the platform passed.
-            Some(first) => (unsafe { read_volatile(first) }) == OP_START,
-            None => false,
-        };
-        if !blob_has_patch {
-            write_mtvec(_exception_handler as *const () as usize);
-            return;
-        }
-    }
-
+pub unsafe fn populate_probe_and_arm(blob: *const BlobArea) {
+    // This frame ends before `rom_entry`, so the copy does not outlive the patching.
+    let mut copy: Snapshot = [MaybeUninit::uninit(); BLOB_WORDS];
     // VeeR reports AXI load and store bus errors as imprecise NMIs (mcause
     // 0xF000_0000 / 0xF000_0001), which bypass mtvec, so route them to the
-    // silent handler before touching the patch SRAM. The previous vector is
-    // saved and written back before returning, so the silent handler is the NMI
-    // vector only while populate, probe and arm run. Known limitation: an NMI
-    // raised later by the redirect handler's table read goes to whatever vector
-    // the ROM or runtime set by then, as without patching.
+    // silent handler before reading the blob or touching the patch SRAM. The
+    // previous vector is saved and written back before returning, so the silent
+    // handler is the NMI vector only while snapshot, populate, probe and arm
+    // run. Known limitation: an NMI raised later by the redirect handler's
+    // table read goes to whatever vector the ROM or runtime set by then, as
+    // without patching.
     let nmi_vector = mci_reg(MCU_NMI_VECTOR_OFFSET);
     // SAFETY: MCI register address from the platform memory map.
     let saved_nmi_vector = unsafe { read_volatile(nmi_vector as *const u32) };
@@ -219,10 +243,31 @@ pub fn populate_probe_and_arm(blob: &[u8]) {
             _nonpatchable_fault_handler as *const () as usize as u32,
         )
     };
+    // SAFETY: as above.
+    let hw_flow_status = unsafe { read_volatile(mci_reg(HW_FLOW_STATUS_OFFSET) as *const u32) };
+    // Every pass with the flag clear and a Start Header in the blob populates. The
+    // blob stands in for OTP, which is constant, so a bad blob fails the same way
+    // on every pass. On a pass after the cold pass with the flag still 0 and a
+    // valid blob, silicon refuses the patch SRAM writes (the Caliptra core has
+    // left reset), so the ROM stops with `ROM_PATCH_EXCEPTION` instead of booting
+    // unpatched. The emulator does not model that write gate. With the flag set
+    // the blob is not read at all.
+    let pending = if hw_flow_status & ROM_PATCH_ACTIVE != 0 {
+        None
+    } else {
+        // SAFETY: the caller passes the platform's blob area.
+        let Some(patch) = (unsafe { snapshot(blob, &mut copy) }) else {
+            // SAFETY: as above.
+            unsafe { write_volatile(nmi_vector as *mut u32, saved_nmi_vector) };
+            write_mtvec(_exception_handler as *const () as usize);
+            return;
+        };
+        Some(patch)
+    };
 
     let base = patch_sram_base();
-    if !active {
-        populate(base, blob);
+    if let Some(patch) = pending {
+        populate(base, patch);
     }
     // After populate as well as on later passes. On silicon populate's stores
     // are posted, and a rejected write (for example a patch SRAM smaller than
@@ -236,11 +281,10 @@ pub fn populate_probe_and_arm(blob: &[u8]) {
     unsafe { write_volatile(nmi_vector as *mut u32, saved_nmi_vector) };
 }
 
-/// Writes the patch in the blob to the patch SRAM. Fatal if the blob is
-/// rejected or holds no patch.
+/// Writes `patch` to the patch SRAM. Fatal if the patch is rejected or empty.
 #[link_section = ".text.nonpatchable"]
 #[inline(never)]
-fn populate(base: usize, blob: &[u8]) {
+fn populate(base: usize, patch: &[u8]) {
     let regions = Regions {
         // SAFETY: `MCU_MEMORY_MAP` is a constant the platform defines.
         rom_base: unsafe { MCU_MEMORY_MAP.rom_offset },
@@ -250,7 +294,7 @@ fn populate(base: usize, blob: &[u8]) {
         patch_funcs_capacity: patch_funcs_capacity() as u32,
     };
     let mut sram = PatchSramWriter { addr: base };
-    match apply(blob, &regions, &mut sram) {
+    match apply(patch, &regions, &mut sram) {
         Err(err) => fatal(u32::from(err)),
         // Unreachable after the Start Header check in the caller. Booting
         // unpatched with a blob present would contradict the rule, so stop.

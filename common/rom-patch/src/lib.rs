@@ -107,6 +107,9 @@ pub const REDIRECT_ENTRY_SIZE: usize = 8;
 pub const PATCH_FUNCS_OFFSET: usize = REDIRECT_TABLE_OFFSET + MAX_REDIRECTS * REDIRECT_ENTRY_SIZE;
 /// Word offset of `.patch_funcs`: the words pushed before it.
 pub const PATCH_FUNCS_OFFSET_WORDS: usize = PATCH_FUNCS_OFFSET / WORD_BYTES;
+/// Words in a platform's patch blob area, which stands in for the OTP read on
+/// silicon. The ROM reads a blob of at most this size.
+pub const BLOB_WORDS: usize = 1024;
 
 const _: () = assert!(PATCH_FUNCS_OFFSET == 0x48);
 const _: () = assert!(core::mem::size_of::<StartHeader>() == WORD_BYTES);
@@ -135,6 +138,21 @@ impl StartHeader {
             redirect_count,
             patch_size_words: U16::new(patch_size_words),
         }
+    }
+
+    /// The Start Header in a blob's first word, or `None` if the word does
+    /// not start with [`OP_START`]. For loaders that read the blob a word at a
+    /// time and stop at the size the header declares.
+    #[inline(always)]
+    pub fn from_word(word: u32) -> Option<Self> {
+        let header: Self = zerocopy::transmute!(word.to_le_bytes());
+        (header.opcode == OP_START).then_some(header)
+    }
+
+    /// Total words the header declares, Start Header through End Header.
+    #[inline(always)]
+    pub fn patch_size_words(&self) -> usize {
+        usize::from(self.patch_size_words.get())
     }
 }
 
