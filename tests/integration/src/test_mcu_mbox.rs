@@ -1767,23 +1767,31 @@ pub mod test {
             let shared_secret = deriver.derive_to_vec().unwrap();
             println!("  Computed shared secret via OpenSSL");
 
-            // Step 3: Calculate the shared secret using the MCU mailbox
+            // Step 3: Calculate the shared secret using the MCU mailbox. The raw
+            // ECDH secret can only be used as input to HKDF Extract.
             let mut send_exchange_data = [0u8; CMB_ECDH_EXCHANGE_DATA_MAX_SIZE];
             send_exchange_data[..b_exchange_data.len()].copy_from_slice(b_exchange_data);
-            let cmk = self.ecdh_finish(&resp, &send_exchange_data, CmKeyUsage::Aes)?;
-            println!("  Derived shared key via mailbox");
+            let shared_secret_cmk =
+                self.ecdh_finish(&resp, &send_exchange_data, CmKeyUsage::Hmac)?;
+            println!("  Derived shared secret via mailbox");
 
-            // Step 4: Verify by comparing AES-GCM encryption
-            // Use the CMK to encrypt a known plaintext via mailbox
+            // Derive an AES key from the ECDH shared secret on both sides.
+            let salt = [0x42; 48];
+            let info = b"Caliptra MCU ECDH test AES key";
+            let salt_cmk = self.import_key(&salt, CmKeyUsage::Hmac)?;
+            let prk_cmk =
+                self.hkdf_extract(&shared_secret_cmk, &salt_cmk, CmHashAlgorithm::Sha384)?;
+            let cmk =
+                self.hkdf_expand(&prk_cmk, CmHashAlgorithm::Sha384, CmKeyUsage::Aes, 32, info)?;
+            let expected_key =
+                rustcrypto_hkdf(CmHashAlgorithm::Sha384, &shared_secret, &salt, info, 32);
+
+            // Verify by comparing AES-GCM encryption using the derived key.
             let plaintext = [0u8; 16];
             let (iv, tag, ciphertext) = self.aes_gcm_encrypt(&cmk, &[], &plaintext)?;
-            println!("  Encrypted test data via mailbox");
+            let (rtag, rciphertext) = rustcrypto_gcm_encrypt(&expected_key, &iv, &[], &plaintext);
 
-            // Encrypt the same plaintext using RustCrypto with OpenSSL-derived shared secret
-            let (rtag, rciphertext) =
-                rustcrypto_gcm_encrypt(&shared_secret[..32], &iv, &[], &plaintext);
-
-            // Compare results - if they match, both sides derived the same shared secret
+            // Matching outputs confirm both sides derived the same AES key.
             assert_eq!(
                 ciphertext, rciphertext,
                 "Ciphertext should match between mailbox and OpenSSL"
@@ -1794,8 +1802,11 @@ pub mod test {
             );
             println!("  Verified: ciphertext and tags match!");
 
-            // Clean up CMK created by ecdh_finish to avoid resource leaks
+            // Clean up CMKs created during ECDH and HKDF.
             self.delete_key(&cmk)?;
+            self.delete_key(&prk_cmk)?;
+            self.delete_key(&salt_cmk)?;
+            self.delete_key(&shared_secret_cmk)?;
 
             println!("ECDH tests passed");
             Ok(())
