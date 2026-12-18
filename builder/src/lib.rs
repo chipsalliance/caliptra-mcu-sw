@@ -10,6 +10,7 @@ mod network_rom;
 pub mod offline_signing;
 mod patch_builder;
 mod rom;
+pub mod rom_patch_tests;
 mod runtime;
 mod utils;
 

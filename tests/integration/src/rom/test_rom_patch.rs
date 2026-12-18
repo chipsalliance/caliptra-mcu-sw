@@ -14,8 +14,8 @@
 //!
 //! The tests run in TEST_UNLOCKED0 unless they are about another lifecycle state.
 
-use super::rom_patch_harness::{baseline_rom, memo, patchable_rom};
-use crate::test::{compile_rom, start_runtime_hw_model, write_words, TestParams, TEST_LOCK};
+use super::rom_patch_harness::{baseline_rom, memo, patch_case};
+use crate::test::{start_runtime_hw_model, write_words, TestParams, TEST_LOCK};
 #[cfg(not(feature = "fpga_realtime"))]
 use caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP as MEMORY_MAP;
 #[cfg(feature = "fpga_realtime")]
@@ -66,7 +66,7 @@ pub(super) fn lock() -> MutexGuard<'static, std::sync::atomic::AtomicU32> {
     TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Builds the demo patch with the patch builder, once per feature. The baseline is the ROM built
+/// Loads the prepared demo patch, once per feature. The baseline is the ROM built
 /// with `feature`; the modified ROM is the same with `--cfg rom_patch_demo`, which adds the
 /// replacement nested in `print_banner` to `.patch_funcs` and changes nothing else. Both are pinned
 /// `noinline`. Returns the baseline ROM image, its ELF and the blob.
@@ -77,15 +77,9 @@ pub(super) fn demo_patch(feature: &str) -> (Vec<u8>, RomElf, Vec<u8>) {
 }
 
 fn build_demo_patch(feature: &str) -> (Vec<u8>, RomElf, Vec<u8>) {
-    // Build both ROMs from source, so that their ELFs are the ELFs of the ROMs that run.
     let baseline = baseline_rom(feature);
-    let modified = patchable_rom(feature, &["rom_patch_demo"], &format!("demo-{feature}"));
-    let (baseline_elf, modified_elf) = (
-        baseline.with_extension("elf"),
-        modified.with_extension("elf"),
-    );
-    let patch = caliptra_mcu_builder::rom_patch_build(&baseline_elf, &modified_elf)
-        .expect("building the demo patch");
+    let baseline_elf = baseline.with_extension("elf");
+    let patch = patch_case(&format!("demo-{feature}"));
     print!("{patch}");
     let originals: Vec<&str> = patch
         .redirects
@@ -172,9 +166,21 @@ pub(super) fn start_in(
     sram_preload: Vec<(u32, Vec<u8>)>,
     runtime: Option<Vec<u8>>,
 ) -> DefaultHwModel {
+    let bundled_release = runtime.is_some() && std::env::var_os("CPTRA_FIRMWARE_BUNDLE").is_some();
+    if bundled_release {
+        let bundle =
+            caliptra_mcu_builder::FirmwareBinaries::from_env().expect("reading supplied bundle");
+        bundle
+            .test_runtime("test-rom-patch-release")
+            .expect("bundle lacks release runtime for patch tests");
+        bundle
+            .test_soc_manifest("test-rom-patch-release")
+            .expect("bundle lacks matching release-runtime manifest");
+    }
     start_runtime_hw_model(TestParams {
         custom_mcu_rom: rom,
-        custom_mcu_runtime: runtime,
+        custom_mcu_runtime: if bundled_release { None } else { runtime },
+        feature: bundled_release.then_some("test-rom-patch-release"),
         sram_preload,
         rom_only: true,
         capture_mcu_exit: true,
@@ -385,7 +391,7 @@ fn rom_patch_probe_interrupted_write() {
 )]
 fn rom_patch_exception_without_patch() {
     let _lock = lock();
-    let rom_path = compile_rom("test-rom-exception");
+    let rom_path = baseline_rom("test-rom-exception");
     let rom = std::fs::read(&rom_path).expect("reading the exception ROM");
     let mut hw = start(Some(rom), vec![]);
 
