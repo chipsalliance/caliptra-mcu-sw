@@ -85,7 +85,7 @@ mod test {
     use random_port::PortPicker;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::AtomicU32;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use std::{
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
@@ -221,7 +221,7 @@ mod test {
             }
         }
     }
-    static PROJECT_ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
+    pub(crate) static PROJECT_ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
         Path::new(&env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -295,6 +295,30 @@ mod test {
     pub static TEST_LOCK: LazyLock<Mutex<AtomicU32>> =
         LazyLock::new(|| Mutex::new(AtomicU32::new(0)));
 
+    /// Held across every MCU firmware build and while its outputs are read: the bundler writes
+    /// fixed output paths, and the ROM patch tests edit the ROM source while they build.
+    pub(crate) static ROM_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Proof that the caller holds [`ROM_BUILD_LOCK`], and the same lock across test processes.
+    pub(crate) struct BuildLock {
+        _guard: MutexGuard<'static, ()>,
+        _file: std::fs::File,
+    }
+
+    pub(crate) fn build_lock() -> BuildLock {
+        // A failed build poisons the lock; the other tests can still build.
+        let guard = ROM_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PROJECT_ROOT.join("target");
+        std::fs::create_dir_all(&dir).expect("creating the target directory");
+        let file = std::fs::File::create(dir.join("firmware-build.lock"))
+            .expect("creating the firmware build lock file");
+        file.lock().expect("locking the firmware build lock file");
+        BuildLock {
+            _guard: guard,
+            _file: file,
+        }
+    }
+
     // Compile the ROM for a given feature flag (empty string for default ROM).
     pub fn get_rom_with_feature(feature: &str) -> PathBuf {
         get_or_compile_rom(feature)
@@ -309,7 +333,8 @@ mod test {
     }
 
     pub(crate) fn compile_rom(feature: &str) -> PathBuf {
-        let output = build_rom(feature, &[], false);
+        let lock = build_lock();
+        let output = build_rom(&lock, feature, &[], false);
         if feature.is_empty() {
             let stable_output = target_binary(&format!("mcu_rom_default_{}.bin", platform()));
             std::fs::copy(&output, &stable_output).expect("Failed to copy default MCU ROM");
@@ -319,14 +344,15 @@ mod test {
         }
     }
 
-    /// Compile the ROM with the given features and `--cfg` options for ROM patching: pinned
-    /// `noinline` whatever its features, so that a patch can be built for it. The ROM's ELF is
-    /// next to the returned binary, as `<rom>.elf`.
-    pub(crate) fn compile_patchable_rom(feature: &str, cfgs: &[&str]) -> PathBuf {
-        build_rom(feature, cfgs, true)
-    }
-
-    fn build_rom(feature: &str, cfgs: &[&str], patchable: bool) -> PathBuf {
+    /// Builds the ROM with the given features and `--cfg` options. With `patchable`, for ROM
+    /// patching: pinned `noinline` whatever its features, so that a patch can be built for it,
+    /// with its ELF and LLVM IR next to the returned binary, as `<rom>.elf` and `<rom>.ll`.
+    pub(crate) fn build_rom(
+        _lock: &BuildLock,
+        feature: &str,
+        cfgs: &[&str],
+        patchable: bool,
+    ) -> PathBuf {
         let feature = if TEST_HW_REVISION == "2.1.0" {
             if feature.is_empty() {
                 "hw-2-1".to_string()
@@ -358,6 +384,16 @@ mod test {
     }
 
     pub fn compile_runtime_with_profile(
+        feature: Option<&str>,
+        example_app: bool,
+        profile: Option<&str>,
+    ) -> PathBuf {
+        build_runtime(&build_lock(), feature, example_app, profile)
+    }
+
+    /// [`compile_runtime_with_profile`] for a caller that holds the build lock.
+    pub(crate) fn build_runtime(
+        _lock: &BuildLock,
         feature: Option<&str>,
         example_app: bool,
         profile: Option<&str>,
@@ -889,6 +925,7 @@ mod test {
                 .ok()
                 .and_then(|binaries| binaries.network_rom(params.network_rom_feature).ok())
                 .unwrap_or_else(|| {
+                    let _lock = build_lock();
                     caliptra_mcu_builder::network_rom_build(params.network_rom_feature)
                         .ok()
                         .and_then(|path| std::fs::read(path).ok())
@@ -2239,6 +2276,7 @@ mod test {
         };
         let name = format!("runtime-{}.bin", feature);
         println!("Compiling test firmware {}", &feature);
+        let build = build_lock();
         let test_runtime = caliptra_mcu_builder::runtime_build_with_apps(&CaliptraBuildArgs {
             features: Some(feature),
             output_name: Some(name),
@@ -2248,6 +2286,7 @@ mod test {
         })
         .expect("Runtime build failed");
         assert!(test_runtime.exists());
+        drop(build);
 
         let fuse_vendor_hashes_prod_partition = {
             let n = if fuse_svn > 128 { 128 } else { fuse_svn };
