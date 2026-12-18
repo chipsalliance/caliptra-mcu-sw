@@ -71,8 +71,9 @@ pub const EMULATOR_RUNTIME_TEST_FEATURES: &[&str] = &[
 
 pub const LATEST_FPGA_RUNTIME_TEST_FEATURES: &[&str] = &["test-usb-stress-dev0"];
 
+// Order balances the three index-based FPGA build shards.
 pub const FPGA_RUNTIME_TEST_FEATURES: &[&str] = &[
-    "test-log-ram-usermode",
+    "test-mctp-capsule-loopback-warm-reset",
     "test-log-ram-linear",
     "test-i3c-simple",
     "test-i3c-constant-writes",
@@ -103,7 +104,7 @@ pub const FPGA_RUNTIME_TEST_FEATURES: &[&str] = &[
     "test-log-flash-usermode",
     "test-get-alarm-expired",
     "test-ocp-lock",
-    "test-mctp-capsule-loopback-warm-reset",
+    "test-log-ram-usermode",
 ];
 
 /// Release-profile runtime test features (emulator).
