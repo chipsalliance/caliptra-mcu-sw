@@ -37,6 +37,13 @@ pub(super) struct IrParam {
     pub name: Option<String>,
     /// The IR type, with the attributes that change how it is passed.
     pub ty: String,
+    /// `sret`: the area the function writes its result to, which the caller passes. LTO drops
+    /// the attribute from a function it rewrites, but keeps the area's size and alignment.
+    pub sret: bool,
+    /// For a pointer: the bytes behind it, from `sret(<type>)` or `dereferenceable(<bytes>)`.
+    pub bytes: Option<u64>,
+    /// For a pointer: its `align`.
+    pub align: Option<u64>,
 }
 
 /// The functions of a ROM's LLVM IR, by symbol name.
@@ -47,9 +54,10 @@ pub(super) struct RomIr {
 
 /// The attributes that change how a parameter or a return value is passed, as written alone or
 /// as the start of one (`byval(...)`), and `returned`, which lets callers use the argument in
-/// place of the result. A hidden `sret` pointer also carries the caller's buffer contract.
+/// place of the result. `sret` is not one: RISC-V passes the return area as a first argument
+/// ([`IrParam::sret`]).
 const ABI_ATTRS: &[&str] = &[
-    "zeroext", "signext", "inreg", "byval(", "byref(", "returned", "sret(",
+    "zeroext", "signext", "inreg", "byval(", "byref(", "returned",
 ];
 
 impl RomIr {
@@ -148,35 +156,8 @@ fn parse_define(define: &str, attributes: &BTreeMap<&str, &str>) -> Option<(Stri
     let params = split_top(params_text, ',')
         .into_iter()
         .filter(|param| *param != "...")
-        .map(|param| {
-            let tokens = split_top(param, ' ');
-            let name = tokens
-                .last()
-                .and_then(|t| t.strip_prefix('%'))
-                .map(|t| t.trim_matches('"').to_string());
-            let mut ty = tokens
-                .iter()
-                .take(1)
-                .chain(tokens.iter().skip(1).filter(|t| is_abi_attr(t)))
-                .copied()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if let Some(sret) = tokens.iter().find(|t| t.starts_with("sret(")) {
-                // The pinned rustc spells the buffer as a byte array. A named type
-                // could have different layouts in the two modules. Refuse unknown
-                // layouts rather than comparing just the pointer registers.
-                sret.strip_prefix("sret([")?
-                    .strip_suffix(" x i8])")?
-                    .parse::<u32>()
-                    .ok()?;
-                let align = tokens.windows(2).find(|w| w[0] == "align")?[1]
-                    .parse::<u32>()
-                    .ok()?;
-                ty.push_str(&format!(" align {align}"));
-            }
-            Some(IrParam { name, ty })
-        })
-        .collect::<Option<Vec<_>>>()?;
+        .map(|param| parse_param(&split_top(param, ' ')))
+        .collect();
 
     // The function attributes, inline or in an attribute group.
     let group = (tail.split_once('#'))
@@ -203,6 +184,45 @@ fn memory_of(attrs: &str) -> Option<String> {
     let start = attrs.find("memory(")?;
     let len = matching_paren(&attrs[start + "memory".len()..])?;
     Some(attrs[start..start + "memory".len() + len + 1].to_string())
+}
+
+/// Parses a parameter from its `tokens`: the type, the attributes, then `%name` with the IR
+/// value name (no `%`) as its name.
+fn parse_param(tokens: &[&str]) -> IrParam {
+    let name = tokens
+        .last()
+        .and_then(|t| t.strip_prefix('%'))
+        .map(|t| t.trim_matches('"').to_string());
+    let ty = tokens
+        .iter()
+        .take(1)
+        .chain(tokens.iter().skip(1).filter(|t| is_abi_attr(t)))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let inner = |attr: &str| {
+        tokens
+            .iter()
+            .find_map(|t| t.strip_prefix(attr)?.strip_suffix(')'))
+    };
+    let dereferenceable = inner("dereferenceable(").and_then(|n| n.parse().ok());
+    IrParam {
+        name,
+        ty,
+        sret: inner("sret(").is_some(),
+        bytes: inner("sret(").and_then(array_bytes).or(dereferenceable),
+        align: (tokens.iter().position(|t| *t == "align"))
+            .and_then(|i| tokens.get(i + 1)?.parse().ok()),
+    }
+}
+
+/// The size of an array of integers, `[<count> x i<bits>]`, as rustc writes a return area.
+fn array_bytes(ty: &str) -> Option<u64> {
+    let (count, element) = ty.strip_prefix('[')?.strip_suffix(']')?.split_once(" x ")?;
+    let bits: u64 = element.strip_prefix('i')?.parse().ok()?;
+    let count: u64 = count.parse().ok()?;
+    bits.is_multiple_of(8)
+        .then_some(count.checked_mul(bits)? / 8)
 }
 
 fn is_abi_attr(token: &str) -> bool {
@@ -354,7 +374,7 @@ fn receiver_as_self(copy: &[IrParam], original: &[IrParam]) -> Vec<IrParam> {
                 Some(rest) if !keep => format!("self{rest}"),
                 _ => name.to_string(),
             }),
-            ty: p.ty.clone(),
+            ..p.clone()
         })
         .collect()
 }
@@ -376,6 +396,81 @@ fn show(params: &[IrParam]) -> String {
         .map(|p| format!("{}: {}", p.name.as_deref().unwrap_or("?"), p.ty))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Whether every value of the return range `copy` (`None`: any value) is in `original`, both
+/// written as `range(iN lo, hi)`: from `lo` up to, not including, `hi`, wrapping past the
+/// largest value if `lo` is not below `hi`.
+fn range_within(copy: Option<&str>, original: &str) -> bool {
+    // The range as inclusive unsigned intervals.
+    fn intervals(range: &str) -> Option<Vec<(u128, u128)>> {
+        let (ty, bounds) = range
+            .strip_prefix("range(")?
+            .strip_suffix(')')?
+            .split_once(' ')?;
+        let bits: u32 = ty
+            .strip_prefix('i')?
+            .parse()
+            .ok()
+            .filter(|b| (1..=128).contains(b))?;
+        let max = u128::MAX >> (128 - bits);
+        let (lo, hi) = bounds.split_once(',')?;
+        let bound = |b: &str| b.trim().parse::<i128>().ok().map(|b| b as u128 & max);
+        let (lo, hi) = (bound(lo)?, bound(hi)?);
+        Some(match (lo < hi, hi) {
+            (true, _) => vec![(lo, hi - 1)],
+            (false, 0) => vec![(lo, max)],
+            (false, _) => vec![(lo, max), (0, hi - 1)],
+        })
+    }
+    let (Some(copy), Some(original)) = (copy.and_then(intervals), intervals(original)) else {
+        return false;
+    };
+    copy.iter()
+        .all(|&(lo, hi)| original.iter().any(|&(a, b)| a <= lo && hi <= b))
+}
+
+/// Whether the `memory(...)` effects `copy` (`None`: any) read and write no location that
+/// `original` does not. Each effect is a default access, `none` if not written, with the
+/// access to named locations (`argmem: read`).
+fn memory_within(copy: Option<&str>, original: &str) -> bool {
+    // The default access and the access to each named location: bit 0 read, bit 1 write.
+    fn accesses(memory: &str) -> Option<(u8, BTreeMap<&str, u8>)> {
+        let access = |kind: &str| match kind.trim() {
+            "none" => Some(0),
+            "read" => Some(1),
+            "write" => Some(2),
+            "readwrite" => Some(3),
+            _ => None,
+        };
+        let (mut default, mut named) = (0, BTreeMap::new());
+        for item in memory
+            .strip_prefix("memory(")?
+            .strip_suffix(')')?
+            .split(',')
+        {
+            match item.split_once(':') {
+                Some((location, kind)) => {
+                    named.insert(location.trim(), access(kind)?);
+                }
+                None => default = access(item)?,
+            }
+        }
+        Some((default, named))
+    }
+    let (Some(copy), Some(original)) = (copy.and_then(accesses), accesses(original)) else {
+        return false;
+    };
+    let at = |(default, named): &(u8, BTreeMap<&str, u8>), location: Option<&str>| {
+        location
+            .and_then(|l| named.get(l))
+            .copied()
+            .unwrap_or(*default)
+    };
+    let locations = copy.1.keys().chain(original.1.keys()).map(|l| Some(*l));
+    std::iter::once(None)
+        .chain(locations)
+        .all(|l| at(&copy, l) & !at(&original, l) == 0)
 }
 
 /// Checks the calling convention and the guarantees used to optimize the shipped callers.
@@ -443,6 +538,26 @@ pub(super) fn compare(original: &IrFunction, copy: &IrFunction) -> Result<(), St
                 format!(": {}", hints.join("; "))
             }
         ));
+    } else {
+        // A return area the copy writes must fit in the one callers pass for the original.
+        let show = |n: Option<u64>| n.map_or("?".to_string(), |n| n.to_string());
+        for (theirs, ours) in (original.params.iter().zip(&copy_params)).filter(|(_, p)| p.sret) {
+            let fits = ours
+                .bytes
+                .is_some_and(|n| theirs.bytes.is_some_and(|m| m >= n))
+                && ours.align.unwrap_or(1) <= theirs.align.unwrap_or(1);
+            if !fits {
+                why.push(format!(
+                    "the copy writes {} bytes aligned to {} through `{}`, but callers pass {} \
+                     bytes aligned to {}: return the original's type",
+                    show(ours.bytes),
+                    ours.align.unwrap_or(1),
+                    ours.name.as_deref().unwrap_or("?"),
+                    show(theirs.bytes),
+                    theirs.align.unwrap_or(1)
+                ));
+            }
+        }
     }
     if passed(&original.ret) != passed(&copy.ret) {
         why.push(format!(
@@ -463,10 +578,10 @@ pub(super) fn compare(original: &IrFunction, copy: &IrFunction) -> Result<(), St
                 .to_string(),
         );
     }
-    // A redirect cannot undo optimizations in the caller. Require an exact match
-    // for constrained originals until we can prove a different attribute is stronger.
+    // A redirect cannot undo optimizations in the callers: the copy may narrow these facts, but
+    // not widen them.
     if let Some(range) = &original.ret_range {
-        if copy.ret_range.as_ref() != Some(range) {
+        if !range_within(copy.ret_range.as_deref(), range) {
             why.push(format!(
                 "callers may rely on the original returning {range} (to skip a bounds check); \
                  the copy returns {}",
@@ -475,7 +590,7 @@ pub(super) fn compare(original: &IrFunction, copy: &IrFunction) -> Result<(), St
         }
     }
     if let Some(memory) = &original.memory {
-        if copy.memory.as_ref() != Some(memory) {
+        if !memory_within(copy.memory.as_deref(), memory) {
             why.push(format!(
                 "callers may rely on the original's {memory} (to keep values in registers across \
                  the call); the copy has {}",
@@ -542,6 +657,18 @@ attributes #36 = { minsize noreturn nounwind optsize }
         IrParam {
             name: Some(name.into()),
             ty: ty.into(),
+            sret: false,
+            bytes: None,
+            align: None,
+        }
+    }
+
+    /// A pointer parameter with `bytes` behind it, aligned to `align`.
+    fn pointer(name: &str, bytes: u64, align: u64) -> IrParam {
+        IrParam {
+            bytes: Some(bytes),
+            align: Some(align),
+            ..param(name, "ptr")
         }
     }
 
@@ -562,7 +689,7 @@ attributes #36 = { minsize noreturn nounwind optsize }
         // Unnamed parameters, named by their debug record or their stack slot's.
         assert_eq!(
             f("_Rlock").params,
-            [param("otp", "ptr"), param("selected_index", "i32")]
+            [pointer("otp", 4, 4), param("selected_index", "i32")]
         );
         assert_eq!(f("_Rslot").params, [param("index", "i32")]);
         assert_eq!(
@@ -576,7 +703,10 @@ attributes #36 = { minsize noreturn nounwind optsize }
         assert_eq!(
             f("_Rcopy").params,
             [
-                param("_0", "ptr sret([16 x i8]) align 4"),
+                IrParam {
+                    sret: true,
+                    ..pointer("_0", 16, 4)
+                },
                 param("pair", "{ i32, i32 }")
             ]
         );
@@ -700,23 +830,48 @@ attributes #36 = { minsize noreturn nounwind optsize }
 
     #[test]
     fn checks_return_buffer_size_and_alignment() {
-        // RV32 rustc -Oz definitions for [u32; 4], [u32; 8] and [u64; 2], trimmed.
+        // RV32 rustc -Oz definitions, trimmed. After LTO the original has no `sret`, only the
+        // size and alignment of the area its callers pass; the copy keeps `sret`.
         let ir = RomIr::parse(
             r#"
-define void @block(ptr sret([16 x i8]) align 4 %_0, i32 noundef %x) {
+define internal fastcc void @original(ptr dead_on_unwind noalias noundef nonnull writable writeonly align 8 captures(none) dereferenceable(16) %_0, i32 noundef %x) {
 }
-define void @large(ptr sret([32 x i8]) align 4 %_0, i32 noundef %x) {
+define internal void @block(ptr dead_on_unwind noalias noundef writable writeonly sret([16 x i8]) align 8 captures(none) dereferenceable(16) %_0, i32 noundef %x) {
 }
-define void @aligned(ptr sret([16 x i8]) align 8 %_0, i32 noundef %x) {
+define internal void @large(ptr sret([32 x i8]) align 8 %_0, i32 noundef %x) {
+}
+define internal void @aligned(ptr sret([16 x i8]) align 16 %_0, i32 noundef %x) {
+}
+define internal void @named(ptr sret(%Pair) align 8 %_0, i32 noundef %x) {
+}
+define internal fastcc void @plain(ptr align 4 dereferenceable(4) %_0, i32 noundef %x) {
 }
 "#,
         );
-        let original = &ir.functions["block"];
-        assert!(compare(original, original).is_ok());
-        for name in ["large", "aligned"] {
-            let err = compare(original, &ir.functions[name]).unwrap_err();
-            assert!(err.contains("sret"), "{err}");
+        let f = |name: &str| &ir.functions[name];
+        assert!(compare(f("original"), f("block")).is_ok());
+        for (copy, why) in [
+            ("large", "writes 32 bytes aligned to 8"),
+            ("aligned", "writes 16 bytes aligned to 16"),
+            ("named", "writes ? bytes aligned to 8"),
+        ] {
+            let err = compare(f("original"), f(copy)).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "the copy {why} through `_0`, but callers pass 16 bytes aligned to 8: return \
+                     the original's type"
+                )),
+                "{copy}: {err}"
+            );
         }
+        // Callers that pass a smaller area.
+        let err = compare(f("plain"), f("block")).unwrap_err();
+        assert!(
+            err.contains("but callers pass 4 bytes aligned to 4"),
+            "{err}"
+        );
+        // A pointer the copy does not return through may differ.
+        assert!(compare(f("original"), f("plain")).is_ok());
     }
 
     #[test]
@@ -746,5 +901,56 @@ define void @aligned(ptr sret([16 x i8]) align 8 %_0, i32 noundef %x) {
         assert!(compare(&original, &writes).is_err());
         assert!(compare(&original, &original).is_ok());
         assert!(compare(&copy, &original).is_ok());
+        // Narrower facts keep what callers rely on.
+        let narrower = IrFunction {
+            ret_range: Some("range(i32 2, 4)".into()),
+            memory: Some("memory(argmem: read)".into()),
+            ..copy.clone()
+        };
+        assert!(compare(&original, &narrower).is_ok());
+    }
+
+    #[test]
+    fn compares_facts_as_sets() {
+        // (copy, original, within): a range wraps past the largest value if `lo` >= `hi`.
+        for (copy, original, within) in [
+            ("range(i32 1, 3)", "range(i32 0, 8)", true),
+            ("range(i32 0, 9)", "range(i32 0, 8)", false),
+            ("range(i8 0, 2)", "range(i8 -1, 2)", true),
+            ("range(i8 -2, 2)", "range(i8 -1, 2)", false),
+            ("range(i8 -2, 1)", "range(i8 -3, 2)", true),
+            ("range(i1 -1, 1)", "range(i1 0, -1)", false),
+            ("range(i32 x, 2)", "range(i32 0, 8)", false),
+        ] {
+            assert_eq!(
+                range_within(Some(copy), original),
+                within,
+                "{copy} in {original}"
+            );
+        }
+        for (copy, original, within) in [
+            ("memory(argmem: read)", "memory(read)", true),
+            ("memory(argmem: readwrite)", "memory(read)", false),
+            // Printing writes memory other than the arguments.
+            (
+                "memory(readwrite, target_mem0: none)",
+                "memory(argmem: read)",
+                false,
+            ),
+            (
+                "memory(readwrite)",
+                "memory(readwrite, target_mem0: none)",
+                false,
+            ),
+            ("memory(sometimes)", "memory(readwrite)", false),
+        ] {
+            assert_eq!(
+                memory_within(Some(copy), original),
+                within,
+                "{copy} in {original}"
+            );
+        }
+        assert!(!range_within(None, "range(i32 0, 8)"));
+        assert!(!memory_within(None, "memory(readwrite, target_mem0: none)"));
     }
 }
