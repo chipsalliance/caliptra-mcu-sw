@@ -10,6 +10,8 @@
 //!
 //! The patched boots run the baseline ROM, built without the demo, with a blob that the patch
 //! builder makes from the baseline ELF and the ELF of the same ROM built with the demo copy.
+//!
+//! The tests run in TEST_UNLOCKED0 unless they are about another lifecycle state.
 
 use crate::test::{
     compile_patchable_rom, compile_rom, start_runtime_hw_model, write_words, TestParams, TEST_LOCK,
@@ -22,7 +24,7 @@ use caliptra_mcu_registers_generated::mci;
 use caliptra_mcu_rom_patch::{
     EndHeader, StartHeader, BLOB_AREA_SIZE, PATCH_FUNCS_OFFSET, PATCH_FUNCS_OFFSET_WORDS,
 };
-use caliptra_mcu_romtime::McuBootMilestones;
+use caliptra_mcu_romtime::{LifecycleControllerState, McuBootMilestones};
 use caliptra_ureg::Mmio;
 use std::mem::offset_of;
 use std::sync::MutexGuard;
@@ -135,11 +137,21 @@ fn run(
 /// platform's fatal error handler exits the emulator (the `GENERIC_EXCEPTION` tests), and
 /// `run_until_fatal` checks that a patch error does not.
 fn start(rom: Option<Vec<u8>>, sram_preload: Vec<(u32, Vec<u8>)>) -> DefaultHwModel {
+    start_in(LifecycleControllerState::TestUnlocked0, rom, sram_preload)
+}
+
+/// [`start`] in lifecycle state `lc`.
+fn start_in(
+    lc: LifecycleControllerState,
+    rom: Option<Vec<u8>>,
+    sram_preload: Vec<(u32, Vec<u8>)>,
+) -> DefaultHwModel {
     start_runtime_hw_model(TestParams {
         custom_mcu_rom: rom,
         sram_preload,
         rom_only: true,
         capture_mcu_exit: true,
+        lifecycle_controller_state: Some(lc),
         ..Default::default()
     })
 }
@@ -377,5 +389,147 @@ fn rom_patch_malformed_blob_after_warm_reset() {
         read_word(&mut hw, HW_FLOW_STATUS) & ROM_PATCH_ACTIVE,
         0,
         "the patch SRAM was written"
+    );
+}
+
+/// In a lifecycle state that refuses the patch SRAM, the ROM ignores the blob and boots unpatched.
+fn boots_unpatched(lc: LifecycleControllerState) {
+    let _lock = lock();
+    let (rom, _, blob) = demo_patch("");
+    let mut hw = start_in(lc, Some(rom), vec![(BLOB_ADDR, blob)]);
+
+    let mut out = String::new();
+    run(&mut hw, &mut out, MAX_CYCLES, |m, _| {
+        m.mci_boot_milestones()
+            .contains(McuBootMilestones::FIRMWARE_OS_INITIALIZED)
+    });
+    assert_eq!(hw.mci_fw_fatal_error(), None, "fatal error; output:\n{out}");
+    assert!(
+        hw.mci_boot_milestones()
+            .contains(McuBootMilestones::FIRMWARE_OS_INITIALIZED),
+        "the runtime did not boot; output:\n{out}"
+    );
+    assert_eq!(
+        out.matches(ORIGINAL_BANNER).count(),
+        2,
+        "expected the original banner on the cold and firmware boot passes:\n{out}"
+    );
+    assert!(
+        !out.contains(PATCHED_BANNER),
+        "the patched banner was printed:\n{out}"
+    );
+    assert_eq!(
+        read_word(&mut hw, HW_FLOW_STATUS) & ROM_PATCH_ACTIVE,
+        0,
+        "the patch SRAM was written"
+    );
+}
+
+#[test]
+fn rom_patch_prod_part_boots_unpatched() {
+    boots_unpatched(LifecycleControllerState::Prod);
+}
+
+#[test]
+fn rom_patch_raw_part_boots_unpatched() {
+    boots_unpatched(LifecycleControllerState::Raw);
+}
+
+/// Moves the lifecycle state to `target` from the host; it takes effect at the next reset.
+fn lc_transition(hw: &mut DefaultHwModel, target: LifecycleControllerState) {
+    /// The model's default token for conditional transitions.
+    const TOKEN: u128 = 0x05edb8c608fcc830de181732cfd65e57;
+    const CLAIM: u32 = 0x96;
+    let mut mcu = hw.mcu_manager();
+    let lc = mcu.lc_ctrl();
+    lc.claim_transition_if().write(|w| w.mutex(CLAIM));
+    assert_eq!(
+        lc.claim_transition_if().read().mutex(),
+        CLAIM,
+        "lifecycle transition interface not claimed"
+    );
+    lc.transition_target().write(|w| w.state(target.mnemonic()));
+    lc.transition_token_0().write(|_| TOKEN as u32);
+    lc.transition_token_1().write(|_| (TOKEN >> 32) as u32);
+    lc.transition_token_2().write(|_| (TOKEN >> 64) as u32);
+    lc.transition_token_3().write(|_| (TOKEN >> 96) as u32);
+    lc.transition_cmd().write(|w| w.start(true));
+    assert!(
+        lc.status().read().transition_successful(),
+        "lifecycle transition to {target} failed"
+    );
+}
+
+/// After DEV to PROD and a warm reset the flag is still set, and the ROM boots unpatched.
+#[test]
+fn rom_patch_dev_to_prod_boots_unpatched_after_warm_reset() {
+    let _lock = lock();
+    let (rom, _, blob) = demo_patch("");
+    let mut hw = start_in(
+        LifecycleControllerState::Dev,
+        Some(rom),
+        vec![(BLOB_ADDR, blob)],
+    );
+
+    // Patched cold and firmware boot passes, then the runtime.
+    let mut out = String::new();
+    run(&mut hw, &mut out, MAX_CYCLES, |m, _| {
+        m.mci_boot_milestones()
+            .contains(McuBootMilestones::FIRMWARE_OS_INITIALIZED)
+    });
+    assert_eq!(hw.mci_fw_fatal_error(), None, "fatal error; output:\n{out}");
+    assert!(
+        hw.mci_boot_milestones()
+            .contains(McuBootMilestones::FIRMWARE_OS_INITIALIZED),
+        "the runtime did not boot; output:\n{out}"
+    );
+    assert_eq!(
+        out.matches(PATCHED_BANNER).count(),
+        2,
+        "expected the patched banner on the cold and firmware boot passes:\n{out}"
+    );
+    assert!(
+        !out.contains(ORIGINAL_BANNER),
+        "the original banner was printed:\n{out}"
+    );
+    assert_eq!(
+        read_word(&mut hw, HW_FLOW_STATUS) & ROM_PATCH_ACTIVE,
+        ROM_PATCH_ACTIVE
+    );
+
+    // DEV to PROD, then a warm reset, which reloads the lifecycle state.
+    let settle = hw.cycle_count() + SETTLE_CYCLES;
+    run(&mut hw, &mut out, settle, |_, _| false);
+    lc_transition(&mut hw, LifecycleControllerState::Prod);
+    hw.warm_reset();
+    assert_eq!(
+        hw.mcu_manager().lc_ctrl().lc_state().read().state(),
+        LifecycleControllerState::Prod.mnemonic(),
+        "the lifecycle state after the warm reset"
+    );
+
+    let mut out = String::new();
+    let limit = hw.cycle_count() + MAX_CYCLES;
+    run(&mut hw, &mut out, limit, |_, out| {
+        out.contains("Warm reset detected")
+    });
+    assert_eq!(hw.mci_fw_fatal_error(), None, "fatal error; output:\n{out}");
+    assert!(
+        out.contains(ORIGINAL_BANNER),
+        "no original banner after the warm reset:\n{out}"
+    );
+    assert!(
+        !out.contains(PATCHED_BANNER),
+        "the patched banner was printed after the warm reset:\n{out}"
+    );
+    assert!(
+        out.contains("Warm reset detected"),
+        "missing the warm reset pass:\n{out}"
+    );
+    // The flag survives the warm reset; the ROM ignores it in PROD.
+    assert_eq!(
+        read_word(&mut hw, HW_FLOW_STATUS) & ROM_PATCH_ACTIVE,
+        ROM_PATCH_ACTIVE,
+        "mcu_rom_patch_active after the warm reset"
     );
 }
