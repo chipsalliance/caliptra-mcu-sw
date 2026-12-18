@@ -403,6 +403,30 @@ The evidence payload is formatted as a CBOR Map (`TCG EKP Feature Set Evidence`,
 
 The CBOR evidence is wrapped in a standard COSE `Sig_Structure`, signed with SHA-384 using `CaliptraDpeSigner` (label `b"MCU EKP Attestation"`), and encapsulated in a standard `COSE_Sign1` structure.
 
+### The DPE Signer Context Certificate
+
+The HPKE KEM endorsement certificates (the KEM certificates) and the EKP attested report (the Epoch Key Report) are signed with the key of the exported CDI that `CaliptraDpeSigner` derives. When the `allow-mcu-signer-cert` feature is enabled, `MC_DPE_SIGNER_CONTEXT_CERT` returns the certificate DPE emitted for that exported CDI.
+
+That certificate is a **CA certificate**, not a leaf. DPE emits every exported-CDI certificate (`CertificateType::Exported` in `caliptra-dpe`, `dpe/src/x509.rs`) as a CA, because the exported key leaves DPE and DPE cannot know what it will be used for. A DPE leaf certificate, whose key DPE keeps, is `CA:FALSE` with `digitalSignature` only.
+
+| Extension | Value |
+| :--- | :--- |
+| `basicConstraints` | critical, `CA:TRUE`, no `pathLenConstraint` |
+| `keyUsage` | critical, `digitalSignature` + `keyCertSign` (DER `03 02 02 84`) |
+| `extendedKeyUsage` | critical, `tcg-dice-kp-eca` (`2.23.133.5.4.100.12`) |
+
+The same key does two jobs, which is why the CA bits matter:
+
+- **It issues the KEM certificates.** A KEM certificate is an end-entity certificate (`CA:FALSE`, `keyEncipherment`) that endorses a KMB HPKE public key. A chain from a KEM certificate to the DPE signer context certificate is only valid if the latter is a CA with `keyCertSign` (RFC 5280 6.1.4 (k) and (n)). With `CA:FALSE` that chain would be rejected.
+- **It signs the EKP attested report.** The report is a `COSE_Sign1` signature over data, not a certificate, so it only needs `digitalSignature`. The extra CA bits do not matter for it, and the report is signed with the same key that issues the KEM certificates.
+
+**What it may issue.** The MCU uses the key to issue end-entity certificates only: the KEM certificates. The profile has no `pathLenConstraint`, so nothing in the certificate stops the key from issuing a CA certificate. Treat that as a rule for the integrator, and do not issue CA certificates with it.
+
+**For verifiers.**
+
+- To check a KEM certificate, build the chain through the DPE signer context certificate. Its CA bits are what make that chain valid.
+- To check an EKP attested report, take the public key from the DPE signer context certificate and verify the `COSE_Sign1` signature with it. The certificate being a CA is not a reason to reject the signature.
+
 ---
 
 ## 5. External Mailbox & Common Commands
@@ -423,7 +447,7 @@ authorization_trailer`. Native/read-only OCP LOCK operations continue to use
 | `MC_GET_OCP_LOCK_ENDORSEMENT_CERT` | `MC_OCP_LOCK` (`0x0000_0013`) + `0x4F4C_4543` ("OLEC") | No | Returns the DER-encoded X.509 endorsement certificate for a specified `HpkeHandle`. |
 | `MC_OCP_LOCK_ENUMERATE_HPKE_HANDLES`| `MC_OCP_LOCK` (`0x0000_0013`) + `0x4F4C_4548` ("OLEH") | No | Queries Caliptra Core and returns all active HPKE handles. |
 | `MC_GET_OCP_LOCK_EPOCH_KEY_REPORT` | `MC_OCP_LOCK` (`0x0000_0013`) + `0x4F4C_4552` ("OLER") | No | Generates and returns a signed `COSE_Sign1` Epoch Key Report with freshness nonce. |
-| `MC_DPE_SIGNER_CONTEXT_CERT` | `0x4D44_5343` ("MDSC") | No | Retrieves the DPE signer context leaf certificate that acts as the signing issuer for endorsement certs and EKP reports. |
+| `MC_DPE_SIGNER_CONTEXT_CERT` | `0x4D44_5343` ("MDSC") | No | Retrieves the DPE signer context certificate, the CA certificate of the exported-CDI key that issues the KEM endorsement certs and signs the EKP attested report (see [The DPE Signer Context Certificate](#the-dpe-signer-context-certificate)). |
 
 ---
 
