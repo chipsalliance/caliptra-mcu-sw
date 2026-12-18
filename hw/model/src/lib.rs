@@ -96,6 +96,22 @@ const DEFAULT_LIFECYCLE_RAW_TOKENS: LifecycleRawTokens = LifecycleRawTokens {
     rma: DEFAULT_LIFECYCLE_RAW_TOKEN,
 };
 
+/// `blob` as the words of a whole ROM patch blob area, zero-padded.
+fn rom_patch_blob_words(blob: &[u8]) -> Result<Vec<u32>> {
+    let area = caliptra_mcu_rom_patch::BLOB_WORDS * 4;
+    anyhow::ensure!(
+        blob.len() <= area && blob.len().is_multiple_of(4),
+        "the ROM patch blob ({} bytes) is not whole words within {area} bytes",
+        blob.len()
+    );
+    let mut bytes = blob.to_vec();
+    bytes.resize(area, 0);
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect())
+}
+
 /// Constructs an HwModel based on the cargo features and environment
 /// variables. Most test cases that need to construct a HwModel should use this
 /// function over HwModel::new_unbooted().
@@ -151,6 +167,11 @@ pub struct InitParams<'a> {
 
     /// The initial contents of the OTP memory
     pub otp_memory: Option<&'a [u8]>,
+
+    /// The ROM patch blob, written to the platform's blob area (the 4 KiB after the staging
+    /// SRAM window) before the MCU starts. The FPGA model clears the area when this is `None`,
+    /// as its staging SRAM keeps its contents across tests.
+    pub rom_patch_blob: Option<&'a [u8]>,
 
     /// Leave the UDS seed partition of the OTP memory blank, for tests that program the UDS.
     /// Used by the FPGA model for hardware revision latest, whose base model writes a UDS
@@ -331,6 +352,7 @@ impl Default for InitParams<'_> {
             caliptra_dccm: Default::default(),
             caliptra_iccm: Default::default(),
             otp_memory: None,
+            rom_patch_blob: None,
             blank_uds_seed: false,
             lifecycle_controller_state: None,
             lifecycle_tokens: None,

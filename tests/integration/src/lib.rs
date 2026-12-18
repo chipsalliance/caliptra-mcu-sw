@@ -162,9 +162,12 @@ mod test {
         /// Cargo profile to use for a from-source runtime build.
         pub profile: Option<&'a str>,
         /// `(address, bytes)` pairs written over the model's bus after the model
-        /// is created and before it boots, e.g. a ROM patch blob in staging SRAM
-        /// or a preloaded MCI ROM Patch SRAM. Each length must be a multiple of 4.
+        /// is created and before it boots, e.g. a preloaded MCI ROM Patch SRAM.
+        /// Each length must be a multiple of 4. Emulator only: the FPGA MCU has
+        /// left reset by then.
         pub sram_preload: Vec<(u32, Vec<u8>)>,
+        /// See `InitParams::rom_patch_blob`.
+        pub rom_patch_blob: Option<Vec<u8>>,
         /// Override the Caliptra firmware SVN. Forces a from-source
         /// Caliptra FW + SoC manifest build (ignoring any prebuilt
         /// Caliptra FW) so the reported `FW_INFO.fw_svn` is known. Only
@@ -215,6 +218,7 @@ mod test {
                 example_app: false,
                 profile: None,
                 sram_preload: Vec::new(),
+                rom_patch_blob: None,
                 caliptra_svn: None,
                 unprovisioned_idevid_otp: false,
                 capture_mcu_exit: false,
@@ -974,6 +978,7 @@ mod test {
             caliptra_soc_axi_user: params.caliptra_soc_axi_user,
             check_booted_to_runtime: !params.rom_only,
             otp_memory: otp_memory.as_deref(),
+            rom_patch_blob: params.rom_patch_blob.as_deref(),
             primary_flash_initial_contents,
             flash_boot: params.flash_boot,
             network_boot: params.network_boot,

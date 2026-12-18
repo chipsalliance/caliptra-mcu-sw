@@ -92,6 +92,24 @@ struct OtpBackdoor {
 
 impl OtpBackdoor {
     const SIZE: usize = 8192;
+    /// Bus address of the start of the mapping. The staging SRAM follows the OTP RAM in it.
+    const BUS_ADDR: u32 = 0xB008_0000;
+
+    /// Writes the ROM patch blob area, the 4 KiB after the staging SRAM window.
+    fn write_rom_patch_blob(&mut self, words: &[u32]) -> Result<()> {
+        let map = &caliptra_mcu_config_fpga::FPGA_MEMORY_MAP;
+        let offset = (map.staging_sram_offset + map.staging_sram_size - Self::BUS_ADDR) as usize;
+        anyhow::ensure!(
+            offset + words.len() * 4 <= self.map_size,
+            "the UIO mapping does not reach the ROM patch blob area"
+        );
+        for (i, word) in words.iter().enumerate() {
+            // SAFETY: inside the mapping (checked above); word-wide and volatile, as the
+            // backdoor requires.
+            unsafe { self.ptr.add(offset / 4 + i).write_volatile(*word) };
+        }
+        Ok(())
+    }
 
     fn new(base: &ModelFpgaSubsystem) -> Result<Self> {
         let map_size = base.devs[0]
@@ -753,6 +771,16 @@ impl McuHwModel for ModelFpgaRealtime {
                 ..SECRET_MANUF_PARTITION_BYTE_OFFSET + SECRET_MANUF_PARTITION_BYTE_SIZE]
                 .fill(0);
             otp_backdoor.write(&otp_data);
+        }
+        // The staging SRAM is outside the subsystem and keeps its contents across tests, so
+        // every boot writes the whole blob area, zeros included.
+        #[cfg(hw_rev = "latest")]
+        otp_backdoor.write_rom_patch_blob(&crate::rom_patch_blob_words(
+            params.rom_patch_blob.unwrap_or_default(),
+        )?)?;
+        #[cfg(not(hw_rev = "latest"))]
+        if params.rom_patch_blob.is_some() {
+            bail!("ROM patching needs hardware revision latest");
         }
         // The first boot starts here. Resetting the subsystem again once the MCU ROM runs
         // can cut one of its bus transactions short, and its next bus access then hangs.

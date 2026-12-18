@@ -666,6 +666,18 @@ impl McuHwModel for ModelEmulated {
         if let Some(dot_flash_data) = params.dot_flash_initial_contents.as_deref() {
             m.write_dot_flash(dot_flash_data)?;
         }
+        if let Some(blob) = params.rom_patch_blob {
+            use caliptra_ureg::MmioMut;
+            let area =
+                EMULATOR_MEMORY_MAP.staging_sram_offset + EMULATOR_MEMORY_MAP.staging_sram_size;
+            let words = crate::rom_patch_blob_words(blob)?;
+            let mut mcu = m.mcu_manager();
+            let mmio = mcu.mmio_mut();
+            for (i, word) in words.into_iter().enumerate() {
+                // SAFETY: the blob area is staging SRAM, which the model's bus decodes.
+                unsafe { mmio.write_volatile((area as usize + i * 4) as *mut u32, word) };
+            }
+        }
 
         Ok(m)
     }

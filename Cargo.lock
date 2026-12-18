@@ -1633,6 +1633,7 @@ dependencies = [
  "caliptra-mcu-poll-common",
  "caliptra-mcu-registers-generated",
  "caliptra-mcu-rom-common",
+ "caliptra-mcu-rom-patch",
  "caliptra-mcu-romtime",
  "caliptra-mcu-testing-common",
  "caliptra-registers",

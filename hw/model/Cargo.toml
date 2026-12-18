@@ -50,6 +50,7 @@ caliptra-mcu-config-fpga = { workspace = true, optional = true }
 caliptra-mcu-config.workspace = true
 caliptra-mcu-mbox-common.workspace = true
 caliptra-mcu-rom-common.workspace = true
+caliptra-mcu-rom-patch.workspace = true
 caliptra-mcu-testing-common.workspace = true
 caliptra-mcu-otp-lifecycle = { workspace = true, features = ["sha3", "std"] }
 caliptra-mcu-ocp.workspace = true
