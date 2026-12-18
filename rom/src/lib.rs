@@ -60,6 +60,8 @@ mod i3c_mailbox;
 pub use i3c_mailbox::{DotContext, I3cMailboxHandler};
 mod mailbox;
 pub mod recovery;
+#[cfg(all(target_arch = "riscv32", hw_capability = "rom-patching"))]
+pub mod rom_patch;
 #[cfg(feature = "stable-owner-key")]
 mod stable_owner_key;
 

@@ -231,6 +231,95 @@ fn packet_offsets_and_length_encoding_are_bounded_and_aligned() {
 }
 
 #[test]
+fn hardware_owned_setup_does_not_touch_ep0_or_commit_software_status() {
+    for (stage, interrupt) in [
+        (Stage::Idle, 0),
+        (Stage::Read { zlp: true }, 2),
+        (Stage::StatusOut, 1 << 31),
+        (Stage::StatusIn(Action::Configuration(1)), 2),
+    ] {
+        let mut driver = LpcipUsbDriver::new(params());
+        driver.initialized = true;
+        driver.connected = true;
+        driver.address = 7;
+        let pending_configuration = matches!(stage, Stage::StatusIn(_));
+        driver.stage = stage;
+        let regs = driver.params.registers;
+        let command =
+            KEEP_CLOCK | DevcmdstatT::VbusDebounced::SET.value | DevcmdstatT::Setup::SET.value | 7;
+        regs.dev0_csr_devcmdstat.set(command);
+        regs.dev0_csr_intstat.set(interrupt);
+        regs.dev0_csr_epskip.set(0x10);
+        driver.write_word(0, 0).unwrap();
+        driver.write_word(2, 0).unwrap();
+        // OCP class/interface SETUP: previously entered setup() and cancelled EP0.
+        driver.write_word(SETUP_OFFSET / 4, 0x002f_0021).unwrap();
+        let before: std::vec::Vec<u32> = driver.params.packet_memory.usb_dev0_mem[..128]
+            .iter()
+            .map(Readable::get)
+            .collect();
+        assert_eq!(driver.poll(), Ok(UsbPoll::Idle));
+        assert_eq!(driver.address, 7);
+        assert_eq!(driver.configuration, 0);
+        assert_eq!(regs.dev0_csr_devcmdstat.get(), command);
+        assert_eq!(regs.dev0_csr_intstat.get(), interrupt);
+        assert_eq!(regs.dev0_csr_epskip.get(), 0x10);
+        assert_eq!(
+            driver.params.packet_memory.usb_dev0_mem[..128]
+                .iter()
+                .map(Readable::get)
+                .collect::<std::vec::Vec<_>>(),
+            before
+        );
+        if pending_configuration {
+            assert!(matches!(
+                driver.stage,
+                Stage::StatusIn(Action::Configuration(1))
+            ));
+        }
+    }
+}
+
+#[test]
+fn software_setup_requires_setup_flag_and_ep0_out_interrupt_not_in_completion() {
+    for (setup_pending, interrupt, process) in [
+        (false, 1, false),
+        (true, 0, false),
+        (true, 2, false),
+        (true, 1, true),
+        (true, 3, true),
+    ] {
+        let mut driver = LpcipUsbDriver::new(params());
+        driver.initialized = true;
+        driver.connected = true;
+        driver.params.registers.dev0_csr_devcmdstat.set(
+            KEEP_CLOCK
+                | DevcmdstatT::VbusDebounced::SET.value
+                | if setup_pending {
+                    DevcmdstatT::Setup::SET.value
+                } else {
+                    0
+                },
+        );
+        driver.params.registers.dev0_csr_intstat.set(interrupt);
+        // Fake MMIO cannot retire EPSKIP: reaching cancellation proves dispatch,
+        // while hardware-owned SETUP must never attempt cancellation at all.
+        assert_eq!(
+            driver.poll(),
+            if process {
+                Err(UsbError::CancellationTimeout)
+            } else {
+                Ok(UsbPoll::Idle)
+            }
+        );
+        assert_eq!(
+            driver.params.registers.dev0_csr_epskip.get(),
+            if process { 3 } else { 0 }
+        );
+    }
+}
+
+#[test]
 fn zlp_only_terminates_short_full_packet_transfers() {
     assert!(needs_zlp(0, 64));
     assert!(needs_zlp(64, 65));

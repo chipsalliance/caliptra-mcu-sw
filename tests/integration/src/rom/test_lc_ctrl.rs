@@ -88,6 +88,10 @@ mod test {
                 || start.elapsed().as_secs() > 60
         });
         let output_text = hw.output().take(usize::MAX);
+        assert!(
+            !output_text.contains("[mcu-rom-lcc] Writing tokens:"),
+            "Lifecycle transition logs must not expose token values"
+        );
         println!("Test output:\n{output_text}");
         assert!(start.elapsed().as_secs() <= 60, "Test timed out");
         assert_eq!(hw.mci_fw_fatal_error(), None, "Test ROM hit fatal error");

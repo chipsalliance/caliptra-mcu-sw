@@ -1201,8 +1201,9 @@ fn boot_check(pair: &SelectedPair, scenario: &str) -> Result<Option<String>> {
                     .context("stage=initial_streaming_boot")?;
             }
             let otp = hw.read_otp_memory();
-            let flash =
-                fs::read("primary_flash").context("Cannot snapshot flash before warm reset")?;
+            let flash = hw
+                .read_primary_flash()
+                .context("Cannot snapshot flash before warm reset")?;
             hw.warm_reset();
             let reason = hw.mcu_manager().with_mci(|mci| mci.reset_reason().read());
             ensure!(
@@ -1254,7 +1255,9 @@ fn boot_check(pair: &SelectedPair, scenario: &str) -> Result<Option<String>> {
             )?;
             ensure!(hw.read_otp_memory() == otp, "OTP changed across warm reset");
             ensure!(
-                fs::read("primary_flash")? == flash,
+                hw.read_primary_flash()
+                    .context("Cannot snapshot flash after warm reset")?
+                    == flash,
                 "Flash changed across warm reset"
             );
             if pair.streaming() {
@@ -1284,8 +1287,10 @@ fn boot_check(pair: &SelectedPair, scenario: &str) -> Result<Option<String>> {
             check_soc_images(&mut hw, pair, true)?;
             if scenario == "cold_reboot" {
                 let otp = hw.read_otp_memory();
+                let flash = hw
+                    .read_primary_flash()
+                    .context("Cannot preserve primary flash")?;
                 drop(hw);
-                let flash = fs::read("primary_flash").context("Cannot preserve primary flash")?;
                 hw = pair.boot(true, None, Some((otp.clone(), flash)), false)?;
                 ensure!(
                     hw.read_otp_memory() == otp,

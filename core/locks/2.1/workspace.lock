@@ -2010,6 +2010,7 @@ version = "0.1.0"
 name = "caliptra-mcu-network-rom"
 version = "0.1.0"
 dependencies = [
+ "boot-source-protocol",
  "caliptra-mcu-network-app-boot-source",
  "caliptra-mcu-network-app-rom-test",
  "caliptra-mcu-network-config",
@@ -2241,6 +2242,7 @@ dependencies = [
  "caliptra-mcu-otp-digest",
  "caliptra-mcu-otp-lifecycle",
  "caliptra-mcu-registers-generated",
+ "caliptra-mcu-rom-patch",
  "caliptra-mcu-romtime",
  "caliptra-mcu-usb-common",
  "constant_time_eq 0.4.2",
@@ -2708,6 +2710,7 @@ dependencies = [
  "caliptra-mcu-pldm-ua",
  "caliptra-mcu-registers-generated",
  "caliptra-mcu-rom-common",
+ "caliptra-mcu-rom-patch",
  "caliptra-mcu-romtime",
  "caliptra-mcu-testing-common",
  "caliptra-mcu-usb-recovery",
@@ -2720,6 +2723,7 @@ dependencies = [
  "crc",
  "defmt-decoder",
  "ecdsa",
+ "elf",
  "fips204",
  "hex",
  "hkdf",

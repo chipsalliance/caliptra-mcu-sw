@@ -15,6 +15,10 @@ pub mod test {
     use std::process::exit;
     use std::sync::atomic::Ordering;
 
+    /// Emulator ticks between two checks for a flash request from the MCU. The firmware
+    /// reads a page per request, and some tests read a few thousand pages while booting.
+    const FLASH_SERVICE_POLL_TICKS: u32 = 100;
+
     #[test]
     pub fn test_imaginary_flash_controller() {
         let feature = "test-fpga-flash-ctrl";
@@ -84,7 +88,7 @@ pub mod test {
                     break;
                 }
                 flash_controller.process_flash_ios();
-                sleep_emulator_ticks(1_000);
+                sleep_emulator_ticks(FLASH_SERVICE_POLL_TICKS);
             }
         });
     }

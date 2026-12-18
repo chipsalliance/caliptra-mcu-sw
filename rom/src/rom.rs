@@ -69,10 +69,23 @@ const STABLE_OWNER_KEY_ENABLE: u32 = 1 << 0;
 const VENDOR_DEBUG_IMAGES_DISABLE: u32 = 1 << 31;
 
 #[cfg(hw_capability = "numeric-svn-floors")]
-fn soc_manifest_svn_fuse_words(bitmap: [u8; 16], owner_svn: u32) -> [u32; 4] {
+fn bitmap_svn_floor(bitmap: [u8; 16]) -> u32 {
     // Preserve the legacy bitmap's highest-programmed-bit floor.
-    let soc_svn = u128::BITS - u128::from_le_bytes(bitmap).leading_zeros();
-    [soc_svn, 0, owner_svn, 0]
+    u128::BITS - u128::from_le_bytes(bitmap).leading_zeros()
+}
+
+#[cfg(hw_capability = "numeric-svn-floors")]
+fn soc_manifest_svn_fuse_words(
+    soc_bitmap: [u8; 16],
+    mcu_bitmap: [u8; 16],
+    owner_svn: u32,
+) -> [u32; 4] {
+    [
+        bitmap_svn_floor(soc_bitmap),
+        bitmap_svn_floor(mcu_bitmap),
+        owner_svn,
+        0,
+    ]
 }
 
 #[cfg(all(test, hw_capability = "numeric-svn-floors"))]
@@ -80,29 +93,43 @@ mod numeric_svn_tests {
     use super::*;
 
     #[test]
-    fn converts_every_soc_floor_and_keeps_owner_floor_independent() {
-        for soc_svn in 0..=128 {
-            let bitmap = if soc_svn == 0 {
-                0
+    fn converts_every_soc_and_mcu_floor_and_keeps_owner_floor_independent() {
+        let make_bitmap = |svn: u32| -> [u8; 16] {
+            if svn == 0 {
+                0u128.to_le_bytes()
             } else {
-                u128::MAX >> (128 - soc_svn)
-            };
+                (u128::MAX >> (128 - svn)).to_le_bytes()
+            }
+        };
+        for soc_svn in 0..=128 {
+            let soc_bitmap = make_bitmap(soc_svn);
             for owner_svn in [0, 1, 7, 32, 64, 255, u32::MAX] {
                 assert_eq!(
-                    soc_manifest_svn_fuse_words(bitmap.to_le_bytes(), owner_svn),
+                    soc_manifest_svn_fuse_words(soc_bitmap, [0; 16], owner_svn),
                     [soc_svn, 0, owner_svn, 0]
                 );
             }
+        }
+        for mcu_svn in 0..=128 {
+            let mcu_bitmap = make_bitmap(mcu_svn);
+            assert_eq!(
+                soc_manifest_svn_fuse_words(make_bitmap(7), mcu_bitmap, 3),
+                [7, mcu_svn, 3, 0]
+            );
         }
     }
 
     #[test]
     fn sparse_bitmaps_do_not_lower_the_legacy_floor() {
-        for soc_svn in 1..=128 {
-            let bitmap = 1u128 << (soc_svn - 1);
+        for svn in 1..=128 {
+            let bitmap = (1u128 << (svn - 1)).to_le_bytes();
             assert_eq!(
-                soc_manifest_svn_fuse_words(bitmap.to_le_bytes(), 3),
-                [soc_svn, 0, 3, 0]
+                soc_manifest_svn_fuse_words(bitmap, [0; 16], 3),
+                [svn, 0, 3, 0]
+            );
+            assert_eq!(
+                soc_manifest_svn_fuse_words([0; 16], bitmap, 3),
+                [0, svn, 3, 0]
             );
         }
     }
@@ -666,16 +693,22 @@ impl Soc {
             self.registers.fuse_runtime_svn[i].set(word);
         }
 
-        // SoC and owner manifest SVN floors.
+        // SoC, MCU runtime, and owner manifest SVN floors.
         #[cfg(hw_capability = "numeric-svn-floors")]
         {
-            let bitmap = otp
+            let soc_bitmap = otp
                 .read_cptra_core_soc_manifest_svn()
                 .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+            let mcu_bitmap = otp
+                .read_mcu_runtime_svn()
+                .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            #[cfg(not(hw_capability = "mcu-rt-svn-fuse"))]
+            let mcu_bitmap = [0u8; 16];
             let owner_svn = otp
                 .read_owner_soc_manifest_min_svn()
                 .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
-            let words = soc_manifest_svn_fuse_words(bitmap, owner_svn);
+            let words = soc_manifest_svn_fuse_words(soc_bitmap, mcu_bitmap, owner_svn);
             for (reg, word) in self.registers.fuse_soc_manifest_svn.iter().zip(words) {
                 reg.set(word);
             }
@@ -1616,8 +1649,93 @@ fn initialize_cfi_state(params: &mut RomParameters) {
     }
 }
 
-pub fn rom_start(mut params: RomParameters) {
+/// Prints the ROM banner.
+///
+/// Kept as a separate, never-inlined function so that it is a real symbol with
+/// its own entry point: the `rom-patching` integration test redirects it to
+/// [`print_banner__rom_patch`].
+#[inline(never)]
+fn print_banner() {
     caliptra_mcu_romtime::println!("[mcu-rom] Hello from ROM");
+}
+
+/// The replacement for [`print_banner`] used by the ROM patching integration
+/// test: it prints `[mcu-rom] Hello from patched ROM` instead.
+///
+/// Test-only demo of a ROM patch. It follows the rules for patch functions:
+/// - the replacement is named `<original>__rom_patch`, placed in
+///   `.patch_funcs`, so it is linked into the MCI ROM Patch SRAM;
+/// - there are no strings in the ROM: the text is a `[u32; N]` static in
+///   `.patch_funcs` too, and it does not go through `println!`, whose format
+///   string would live in the ROM image;
+/// - the text is read with 32-bit loads only, since the emulator rejects byte
+///   and halfword reads of the patch SRAM (the hardware allows them). It is
+///   copied to a stack buffer, and the printer reads that buffer.
+#[cfg(all(target_arch = "riscv32", feature = "test-rom-patch-demo"))]
+#[link_section = ".patch_funcs"]
+#[inline(never)]
+#[allow(non_snake_case)]
+fn print_banner__rom_patch() {
+    use core::fmt::Write as _;
+
+    const TEXT: &[u8; 32] = b"[mcu-rom] Hello from patched ROM";
+    const TEXT_WORDS: usize = TEXT.len() / 4;
+
+    const fn text_words() -> [u32; TEXT_WORDS] {
+        let mut words = [0u32; TEXT_WORDS];
+        let mut i = 0;
+        while i < TEXT_WORDS {
+            words[i] = u32::from_le_bytes([
+                TEXT[4 * i],
+                TEXT[4 * i + 1],
+                TEXT[4 * i + 2],
+                TEXT[4 * i + 3],
+            ]);
+            i += 1;
+        }
+        words
+    }
+
+    #[link_section = ".patch_funcs.banner"]
+    static BANNER: [u32; TEXT_WORDS] = text_words();
+
+    // The text, then the newline `println!` would add, as words on the stack.
+    // No runtime indexing (only the constant `TEXT_WORDS` index) and no slice
+    // copies, so that the function cannot panic.
+    let mut words = [0u32; TEXT_WORDS + 1];
+    for (i, word) in words.iter_mut().take(TEXT_WORDS).enumerate() {
+        // SAFETY: `i < TEXT_WORDS`, and `BANNER` is an aligned `[u32; TEXT_WORDS]`.
+        *word = unsafe { core::ptr::read_volatile(BANNER.as_ptr().add(i)) };
+    }
+    words[TEXT_WORDS] = u32::from_le_bytes([b'\n', 0, 0, 0]);
+
+    // SAFETY: the ROM is single-threaded; the first `TEXT.len() + 1` bytes of
+    // `words` are initialized ASCII.
+    #[allow(static_mut_refs)]
+    unsafe {
+        if let Some(writer) = caliptra_mcu_romtime::WRITER.as_mut() {
+            let bytes = core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), TEXT.len() + 1);
+            let _ = writer.write_str(core::str::from_utf8_unchecked(bytes));
+        }
+    }
+}
+
+/// Keeps [`print_banner__rom_patch`] in the ELF: LTO drops a function nothing
+/// references, and this `#[used]` static references it.
+#[cfg(all(target_arch = "riscv32", feature = "test-rom-patch-demo"))]
+#[used]
+#[link_section = ".patch_funcs.keep"]
+static PRINT_BANNER_ROM_PATCH_KEEP: fn() = print_banner__rom_patch;
+
+pub fn rom_start(mut params: RomParameters) {
+    print_banner();
+    // Test-only: checks that a ROM exception still reaches `_exception_handler`,
+    // with and without ROM patching.
+    #[cfg(all(target_arch = "riscv32", feature = "test-rom-exception"))]
+    {
+        // SAFETY: `unimp` raises an illegal instruction exception and has no other effect.
+        unsafe { core::arch::asm!("unimp") };
+    }
     #[cfg(feature = "ocp-lock")]
     caliptra_mcu_romtime::println!("[mcu-rom] OCP LOCK feature enabled");
 

@@ -15,7 +15,10 @@ mod utils;
 pub use all::{
     all_build, emulator_build, AllBuildArgs, EmulatorBinaries, EmulatorBuildArgs, FirmwareBinaries,
 };
-pub use caliptra::{AuthManifestOwnerConfig, AuthManifestPubKeysPaths, CaliptraBuilder, ImageCfg};
+pub use caliptra::{
+    mcu_runtime_svn_from_flags, AuthManifestOwnerConfig, AuthManifestPubKeysPaths, CaliptraBuilder,
+    ImageCfg, MAX_MCU_RUNTIME_SVN, MCU_RT_IDENTIFIER,
+};
 pub use network_rom::network_rom_build;
 pub use offline_signing::*;
 pub use rom::{append_rom_digest, rom_build, rom_size_for_platform, test_rom_build};
@@ -56,6 +59,7 @@ pub struct CaliptraBuildArgs<'a> {
     pub owner_soc_images: Option<Vec<ImageCfg>>,
     pub mcu_image_cfg: Option<ImageCfg>,
     pub soc_manifest_svn: Option<u32>,
+    pub mcu_runtime_svn: Option<u32>,
     pub owner_manifest_svn: Option<u32>,
     pub vendor: Option<String>,
     pub model: Option<String>,

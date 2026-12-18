@@ -75,8 +75,10 @@ jobs:
           cargo xtask runtime-build
       - name: Switch revisions without cleaning
         run: |
+          # Reuse xtask: rebuilding with latest cfg against the active 2.1 Core
+          # can fail before the switch when version-specific APIs differ.
           for revision in 2.1 latest 2.1; do
-            CALIPTRA_HW_REV=latest cargo xtask switch-version "$revision"
+            target/debug/caliptra-mcu-xtask switch-version "$revision"
             CALIPTRA_HW_REV="$revision" cargo test -p caliptra-mcu-registers-generated -p caliptra-mcu-emulator-registers-generated
           done
       - name: Reject unsupported selector

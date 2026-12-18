@@ -53,7 +53,8 @@ layout](svn.md#core-register-handoff-on-22) for the OTP-to-register conversion.
 | `CPTRA_CORE_VENDOR_PK_HASH_VALID` | 16 bits | Slot revocation bitmask used to pick the active slot: 0 means valid; 1 means revoked |
 | `CPTRA_CORE_PQC_KEY_TYPE_{0..N}` | 2 bits each | Per-slot; selects MLDSA vs LMS for that vendor PK |
 | `CPTRA_CORE_RUNTIME_SVN` | 128 bits | Caliptra Runtime SVN |
-| `CPTRA_CORE_SOC_MANIFEST_SVN` | 128 OTP bits | SoC manifest SVN (also drives MCU Runtime SVN); decoded to numeric `FUSE_SOC_MANIFEST_SVN[0]` on 2.2 |
+| `MCU_RUNTIME_SVN` (2.2 only) | 128 OTP bits | Independent MCU Runtime minimum SVN (0-128); decoded to numeric `FUSE_SOC_MANIFEST_SVN[1]` on 2.2 |
+| `CPTRA_CORE_SOC_MANIFEST_SVN` | 128 OTP bits | SoC manifest SVN (also drives MCU Runtime SVN on 2.1); decoded to numeric `FUSE_SOC_MANIFEST_SVN[0]` on 2.2 |
 | `CPTRA_CORE_SOC_MANIFEST_MAX_SVN` | 32 bits | Max allowed SoC manifest SVN |
 | `CPTRA_CORE_ECC_REVOCATION_{0..N}` | 4 bits each | Per-slot ECC key revocation bitmask |
 | `CPTRA_CORE_LMS_REVOCATION_{0..N}` | 16 bits each | Per-slot LMS key revocation bitmask |
@@ -121,15 +122,22 @@ transformation from raw OTP bytes to written value. ✓ = Caliptra core fuse reg
   _Example: LMS → OTP bytes `3f 00 00 00` → `FUSE_PQC_KEY_TYPE = 3`_
 
 - **`CPTRA_CORE_FMC_KEY_MANIFEST_SVN`** (2.1 only) ✓ → `FUSE_FMC_KEY_MANIFEST_SVN`: raw u32.
-  Latest no longer has this OTP field or forwards this input. The newly
-  allocated `MCU_RUNTIME_SVN` bitmap is not substituted for it.
+  Latest no longer has this OTP field or forwards this input. `MCU_RUNTIME_SVN`
+  is decoded into `FUSE_SOC_MANIFEST_SVN[1]` instead and is not substituted for
+  `FUSE_FMC_KEY_MANIFEST_SVN`.
+
+- **`MCU_RUNTIME_SVN`** (2.2 only) ✓ → `FUSE_SOC_MANIFEST_SVN[1]` on 2.2
+  (`CALIPTRA_HW_REV=latest`): the highest programmed bit position in the
+  128-bit OTP bitmap becomes the numeric MCU Runtime minimum SVN (0-128; 0 for
+  an empty bitmap). Absent on 2.1.
 
 - **`CPTRA_CORE_RUNTIME_SVN`** ✓ → `FUSE_RUNTIME_SVN[0..3]`: raw u32 × 4
 
 - **`CPTRA_CORE_SOC_MANIFEST_SVN`** ✓ → `FUSE_SOC_MANIFEST_SVN[0]` on 2.2
   (`CALIPTRA_HW_REV=latest`): the highest programmed bit position in the
   128-bit OTP bitmap becomes the numeric minimum (0 for an empty bitmap).
-  Words 1 and 3 are zero; word 2 holds the independent owner floor below.
+  Word 1 holds the decoded `MCU_RUNTIME_SVN` floor, word 2 holds the
+  independent owner floor below, and word 3 is zero.
   `CALIPTRA_HW_REV=2.1` still forwards the raw bitmap as u32 × 4.
   See [Core register handoff on 2.2](svn.md#core-register-handoff-on-22).
 

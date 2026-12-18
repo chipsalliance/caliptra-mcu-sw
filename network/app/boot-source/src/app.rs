@@ -72,7 +72,7 @@ pub struct BootSourceApp<'a, M: NetworkMailbox<'a>> {
     sequence_number: Cell<u16>,
     /// Byte offset into the current image transfer.
     transfer_offset: Cell<u32>,
-    /// Maximum payload bytes per chunk (based on mailbox SRAM size).
+    /// Maximum payload bytes per chunk, capped at `MAX_IMAGE_CHUNK_SIZE`.
     max_chunk_size: usize,
     dhcp_result: UnsafeCell<Option<network::DhcpResult>>,
     /// Whether the TFTP GET for the current image has been started.

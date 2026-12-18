@@ -753,11 +753,11 @@ fn complete_boot(standalone: bool) -> Result<()> {
     let files = RecoveryFiles::new()?;
     let (fixture, capture) = recovery_fixture(&files, standalone)?;
     let (mut attachment, selector, cli) = attach_fixture(fixture)?;
-    // The full-image OS-stack transfer can exceed three minutes on CI runners.
-    let helper_timeout = Duration::from_secs(360);
+    // The full-image OS-stack transfer plus 128 KiB ROM digest hashing can exceed five minutes on CI runners.
+    let helper_timeout = Duration::from_secs(540);
     attachment.fixture.budget_watchdog(helper_timeout)?;
     let output = check_output(attachment.fixture.wait_output_timeout(
-        &mut files.command(&cli, &selector, 300000, 30000),
+        &mut files.command(&cli, &selector, 480000, 180000),
         helper_timeout,
     )?)?;
     ensure!(

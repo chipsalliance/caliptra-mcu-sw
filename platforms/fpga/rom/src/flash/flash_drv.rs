@@ -19,8 +19,12 @@ pub const FPGA_PRIMARY_FLASH_CTRL_ADDR: u32 = 0xA401_2000;
 /// FPGA wrapper secondary flash controller address
 pub const FPGA_SECONDARY_FLASH_CTRL_ADDR: u32 = 0xA401_3000;
 
-/// Fixed SRAM buffer for flash page operations
-pub const FLASH_PAGE_BUFFER_SRAM_OFFSET: u32 = 0xA401_2100;
+const FLASH_PAGE_BUFFER_OFFSET: u32 = 0x100;
+
+pub enum FlashController {
+    Primary,
+    Secondary,
+}
 
 #[allow(dead_code)]
 pub const PRIMARY_FLASH_CTRL_BASE: StaticRef<PrimaryFlashCtrl> =
@@ -86,6 +90,7 @@ impl AsMut<[u8]> for FpgaFlashPage {
 
 pub struct FpgaFlashCtrl {
     registers: StaticRef<PrimaryFlashCtrl>,
+    page_buffer_addr: usize,
 }
 
 impl FlashStorage for FpgaFlashCtrl {
@@ -193,8 +198,17 @@ impl FlashStorage for FpgaFlashCtrl {
 
 #[allow(dead_code)]
 impl FpgaFlashCtrl {
-    pub fn initialize_flash_ctrl(base: StaticRef<PrimaryFlashCtrl>) -> FpgaFlashCtrl {
-        let ctrl = FpgaFlashCtrl { registers: base };
+    pub fn initialize_flash_ctrl(controller: FlashController) -> FpgaFlashCtrl {
+        let (registers, base_addr) = match controller {
+            FlashController::Primary => (PRIMARY_FLASH_CTRL_BASE, FPGA_PRIMARY_FLASH_CTRL_ADDR),
+            FlashController::Secondary => {
+                (SECONDARY_FLASH_CTRL_BASE, FPGA_SECONDARY_FLASH_CTRL_ADDR)
+            }
+        };
+        let ctrl = FpgaFlashCtrl {
+            registers,
+            page_buffer_addr: (base_addr + FLASH_PAGE_BUFFER_OFFSET) as usize,
+        };
         ctrl.init();
         ctrl
     }
@@ -232,10 +246,10 @@ impl FpgaFlashCtrl {
         self.poll_for_completion()?;
 
         // Copy data from SRAM buffer to the provided buffer using 32-bit word reads
-        let sram_ptr = FLASH_PAGE_BUFFER_SRAM_OFFSET as *const u32;
+        let sram_ptr = self.page_buffer_addr as *const u32;
         let dst_ptr = buf.as_mut_ptr() as *mut u32;
         // SAFETY: We have checked buf length.
-        // `FLASH_PAGE_BUFFER_SRAM_OFFSET` MUST be WORD aligned.
+        // The controller's page buffer is word aligned.
         // Flash MUST hold a PAGE_SIZE of data.
         unsafe {
             for i in 0..(PAGE_SIZE / 4) {
@@ -258,8 +272,7 @@ impl FpgaFlashCtrl {
             .fl_control
             .modify(FlControl::Op::CLEAR + FlControl::Start::CLEAR);
 
-        // Use the fixed SRAM buffer address for FPGA
-        let page_buf_addr = FLASH_PAGE_BUFFER_SRAM_OFFSET;
+        let page_buf_addr = self.page_buffer_addr;
 
         // Copy data from the provided buffer to SRAM buffer
         let sram_ptr = page_buf_addr as *mut u8;
@@ -305,11 +318,97 @@ impl FpgaFlashCtrl {
 
     fn poll_for_completion(&self) -> Result<(), FlashDrvError> {
         while self.registers.op_status.read(OpStatus::Done) == 0 {}
-        self.registers.op_status.modify(OpStatus::Done::CLEAR);
-        if self.registers.op_status.read(OpStatus::Err) != 0 {
+        let status = self.registers.op_status.extract();
+        self.registers
+            .op_status
+            .modify(OpStatus::Done::CLEAR + OpStatus::Err::CLEAR);
+        if status.read(OpStatus::Err) != 0 {
             Err(FlashDrvError::FAIL)
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn controller(pattern: u32) -> FpgaFlashCtrl {
+        let registers = Box::leak(Box::new(
+            [0u32; core::mem::size_of::<PrimaryFlashCtrl>() / 4],
+        ));
+        let buffer = Box::leak(Box::new([pattern; PAGE_SIZE / 4]));
+        FpgaFlashCtrl {
+            // Both aligned allocations remain valid for the duration of the test.
+            registers: unsafe { StaticRef::new(registers.as_ptr().cast()) },
+            page_buffer_addr: buffer.as_mut_ptr() as usize,
+        }
+    }
+
+    fn complete_next_operation(ctrl: &FpgaFlashCtrl) {
+        // Fake registers do not execute operations; make polling complete immediately.
+        ctrl.registers.op_status.write(OpStatus::Done::SET);
+    }
+
+    fn buffer_bytes(ctrl: &FpgaFlashCtrl) -> [u8; PAGE_SIZE] {
+        let mut bytes = [0; PAGE_SIZE];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            // The test owns a leaked, PAGE_SIZE-byte buffer for this controller.
+            *byte =
+                unsafe { core::ptr::read_volatile((ctrl.page_buffer_addr as *const u8).add(i)) };
+        }
+        bytes
+    }
+
+    #[test]
+    fn failed_completion_is_acknowledged_before_next_success() {
+        for error in 1..=7 {
+            let ctrl = controller(0);
+            ctrl.registers
+                .op_status
+                .write(OpStatus::Done::SET + OpStatus::Err.val(error));
+
+            assert!(matches!(
+                ctrl.poll_for_completion(),
+                Err(FlashDrvError::FAIL)
+            ));
+            assert_eq!(ctrl.registers.op_status.read(OpStatus::Done), 0);
+            assert_eq!(ctrl.registers.op_status.read(OpStatus::Err), 0);
+
+            complete_next_operation(&ctrl);
+            assert!(ctrl.poll_for_completion().is_ok());
+            assert_eq!(ctrl.registers.op_status.read(OpStatus::Done), 0);
+            assert_eq!(ctrl.registers.op_status.read(OpStatus::Err), 0);
+        }
+    }
+
+    #[test]
+    fn controller_page_reads_and_writes_use_separate_buffers() {
+        let primary = controller(0x3535_3535);
+        let secondary = controller(0xcaca_caca);
+        let mut page = FpgaFlashPage::default();
+
+        complete_next_operation(&primary);
+        primary.read_page(2, &mut page).unwrap();
+        assert_eq!(page.0, [0x35; PAGE_SIZE]);
+        complete_next_operation(&secondary);
+        secondary.read_page(3, &mut page).unwrap();
+        assert_eq!(page.0, [0xca; PAGE_SIZE]);
+
+        page.0 = core::array::from_fn(|i| i as u8);
+        complete_next_operation(&secondary);
+        secondary.write_page(3, &mut page).unwrap();
+        assert_eq!(buffer_bytes(&secondary), page.0);
+        assert_eq!(buffer_bytes(&primary), [0x35; PAGE_SIZE]);
+        assert_eq!(primary.registers.page_num.get(), 2);
+
+        let secondary_pattern = page.0;
+        page.0 = core::array::from_fn(|i| !(i as u8));
+        complete_next_operation(&primary);
+        primary.write_page(2, &mut page).unwrap();
+        assert_eq!(buffer_bytes(&primary), page.0);
+        assert_eq!(buffer_bytes(&secondary), secondary_pattern);
+        assert_eq!(secondary.registers.page_num.get(), 3);
     }
 }

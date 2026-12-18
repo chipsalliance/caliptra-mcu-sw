@@ -5,11 +5,16 @@ use super::*;
 
 fn driver() -> UsbStressDriver {
     let params = super::super::tests::params();
-    let mut driver = UsbStressDriver::new(params);
+    let buffers = std::boxed::Box::leak(std::boxed::Box::new(UsbStressBuffers::new()));
+    let mut driver = UsbStressDriver::new(params, buffers);
     driver.driver.initialized = true;
     driver.driver.connected = true;
     driver.driver.address = 7;
     driver.driver.configuration = 1;
+    unsafe {
+        let config = core::ptr::addr_of!(driver.driver.params.registers.dev0_csr_config);
+        core::ptr::write_volatile(config as *mut u32, 14);
+    }
     driver
         .driver
         .params
@@ -21,6 +26,625 @@ fn driver() -> UsbStressDriver {
 
 fn setup(raw: [u8; 8]) -> SetupPacket {
     zerocopy::transmute!(raw)
+}
+
+fn set_toggle(driver: &UsbStressDriver, value: u32) {
+    unsafe {
+        let address = core::ptr::addr_of!(driver.driver.params.registers.dev0_csr_eptoggle);
+        core::ptr::write_volatile(address as *mut u32, value);
+    }
+}
+
+#[test]
+fn interrupt_reset_waits_for_nak_and_data0_then_primes_each_direction_once() {
+    let mut driver = driver();
+    driver.driver.params.force_full_speed = true;
+    driver.profile.out_type = TransferType::Interrupt;
+    driver.profile.in_type = TransferType::Interrupt;
+    driver.alternate = 1;
+    driver.mode = 1;
+    driver.start_toggle_reset(false).unwrap();
+    driver.start_toggle_reset(true).unwrap();
+    assert_eq!(driver.toggle_reset_pending, [true; 2]);
+    for (descriptor, address) in [(BULK_OUT, 8), (BULK_IN, 16)] {
+        assert_eq!(
+            driver.driver.read_word(descriptor).unwrap(),
+            TOGGLE_RESET | address
+        );
+    }
+    let nak = DevcmdstatT::IntonnakAo::SET.value | DevcmdstatT::IntonnakAi::SET.value;
+    driver.driver.command(true, 0);
+    assert_eq!(
+        driver.driver.params.registers.dev0_csr_devcmdstat.get() & nak,
+        nak
+    );
+    driver.driver.params.registers.dev0_csr_intstat.set(0);
+    driver.poll_bulk().unwrap();
+    assert_eq!(driver.armed, [false; 2]);
+    driver.driver.params.registers.dev0_csr_intstat.set(4);
+    set_toggle(&driver, 4);
+    driver.poll_bulk().unwrap();
+    assert!(driver.toggle_reset_pending[0]);
+    set_toggle(&driver, 0);
+    driver.poll_bulk().unwrap();
+    assert_eq!(driver.toggle_reset_pending, [false, true]);
+    assert_eq!(driver.armed, [true, false]);
+    assert_eq!(
+        driver.driver.read_word(BULK_OUT).unwrap() & (INTERRUPT_TYPE | TOGGLE_RESET),
+        INTERRUPT_TYPE
+    );
+
+    driver.buffer_write(BULK_OUT_BUFFER, &[0x20]).unwrap();
+    driver
+        .driver
+        .write_word(BULK_OUT, ((64 - 1) << 11) | INTERRUPT_TYPE)
+        .unwrap();
+    driver.driver.params.registers.dev0_csr_intstat.set(4);
+    driver.poll_bulk().unwrap();
+    assert_eq!(&driver.sink_data[..driver.sink_length], &[0x20]);
+    assert!(!driver.armed[1]);
+    driver.driver.params.registers.dev0_csr_intstat.set(8);
+    driver.poll_bulk().unwrap();
+    assert_eq!(driver.toggle_reset_pending, [false; 2]);
+    let word = driver.driver.read_word(BULK_IN).unwrap();
+    assert_eq!(
+        word & (ACTIVE | INTERRUPT_TYPE | TOGGLE_RESET),
+        ACTIVE | INTERRUPT_TYPE
+    );
+    assert_eq!((word >> 11) & 0x7fff, 1);
+    let mut echo = [0];
+    driver.buffer_read(BULK_IN_BUFFER, &mut echo).unwrap();
+    assert_eq!(echo, [0x20]);
+    assert_eq!(driver.driver.nak_interrupts, 0);
+    driver.driver.command(true, 0);
+    assert_eq!(
+        driver.driver.params.registers.dev0_csr_devcmdstat.get() & nak,
+        0
+    );
+    driver.driver.write_word(BULK_IN, INTERRUPT_TYPE).unwrap();
+    driver.driver.params.registers.dev0_csr_intstat.set(8);
+    driver.poll_bulk().unwrap();
+    assert_eq!(driver.driver.read_word(BULK_OUT).unwrap() & TOGGLE_RESET, 0);
+    assert_eq!(driver.nak_reset_events, 2);
+}
+
+#[test]
+fn frame_diagnostic_reads_live_info_without_changing_endpoint_state() {
+    let mut driver = driver();
+    driver.alternate = 1;
+    driver.counters = [7, 9, 2, 3];
+    for frame in [0, 1, 0x7e0, 0x7ff] {
+        unsafe {
+            let info = core::ptr::addr_of!(driver.driver.params.registers.dev0_csr_info);
+            core::ptr::write_volatile(info as *mut u32, 0xabc0_0000 | frame);
+        }
+        driver
+            .request(&setup([0xc0, 0x6a, 0, 0, 0, 0, 8, 0]))
+            .unwrap();
+        assert_eq!(&driver.data[..4], &1u32.to_le_bytes());
+        assert_eq!(&driver.data[4..8], &frame.to_le_bytes());
+        assert_eq!(driver.counters, [7, 9, 2, 3]);
+        assert_eq!(driver.alternate, 1);
+    }
+    for raw in [
+        [0xc0, 0x6a, 1, 0, 0, 0, 8, 0],
+        [0xc0, 0x6a, 0, 0, 0, 0, 7, 0],
+    ] {
+        assert!(matches!(
+            driver.request(&setup(raw)),
+            Err(UsbError::UnsupportedRequest)
+        ));
+    }
+}
+
+#[test]
+fn interrupt_self_test_preserves_enable_mask_and_does_not_fake_mmio_semantics() {
+    let mut driver = driver();
+    driver
+        .driver
+        .params
+        .registers
+        .dev0_csr_inten
+        .set(0x8000_0003);
+    driver
+        .request(&setup([0xc0, 0x69, 0, 0, 0, 0, 32, 0]))
+        .unwrap();
+    assert_eq!(
+        driver.interrupt_test,
+        [1, 0xfffc, 0, 0, 0, 0x8000_0003, 0x8000_0003]
+    );
+    driver.alternate = 1;
+    driver.nak_reset_events = 17;
+    driver
+        .request(&setup([0xc0, 0x69, 0, 0, 0, 0, 32, 0]))
+        .unwrap();
+    assert_eq!(&driver.data[28..32], &17u32.to_le_bytes());
+    driver.reset_session();
+    assert_eq!(driver.interrupt_test, [0; 7]);
+    assert_eq!(driver.nak_reset_events, 0);
+}
+
+#[test]
+fn interrupt_self_test_refuses_pending_events_and_invalid_requests() {
+    let mut driver = driver();
+    let regs = driver.driver.params.registers;
+    regs.dev0_csr_intstat.set(4);
+    regs.dev0_csr_intsetstat.set(0x55);
+    driver
+        .request(&setup([0xc0, 0x69, 0, 0, 0, 0, 32, 0]))
+        .unwrap();
+    assert_eq!(driver.interrupt_test[2..5], [4, 0, 0]);
+    assert_eq!(regs.dev0_csr_intsetstat.get(), 0x55);
+    assert_eq!(regs.dev0_csr_intstat.get(), 4);
+    for raw in [
+        [0xc0, 0x69, 1, 0, 0, 0, 32, 0],
+        [0xc0, 0x69, 0, 0, 0, 0, 31, 0],
+    ] {
+        assert!(matches!(
+            driver.request(&setup(raw)),
+            Err(UsbError::UnsupportedRequest)
+        ));
+    }
+}
+
+#[test]
+fn interrupt_clear_halt_stages_a_fresh_data0_reset_and_session_reset_cancels_it() {
+    for input in [false, true] {
+        let mut driver = driver();
+        driver.profile.out_type = TransferType::Interrupt;
+        driver.profile.in_type = TransferType::Interrupt;
+        driver.mode = 1;
+        driver.alternate = 1;
+        driver.halted[usize::from(input)] = true;
+        set_toggle(&driver, driver.endpoint_bit(input));
+        driver
+            .apply(ControlAction::Halt {
+                input,
+                halted: false,
+            })
+            .unwrap();
+        assert!(driver.toggle_reset_pending[usize::from(input)]);
+        let word = driver
+            .driver
+            .read_word(driver.descriptor_index(input))
+            .unwrap();
+        assert_ne!(word & TOGGLE_RESET, 0);
+        assert_eq!(word & (ACTIVE | DISABLED | INTERRUPT_TYPE | STALL), 0);
+        driver.reset_session();
+        assert_eq!(driver.toggle_reset_pending, [false; 2]);
+        assert_eq!(driver.driver.nak_interrupts, 0);
+    }
+}
+
+#[test]
+fn halting_in_preserves_an_out_toggle_reset_requested_by_clear_halt() {
+    let mut driver = driver();
+    driver.profile.out_type = TransferType::Interrupt;
+    driver.profile.in_type = TransferType::Interrupt;
+    driver.mode = 1;
+    driver.alternate = 1;
+    driver.halted[0] = true;
+    set_toggle(&driver, 0x0c);
+    driver
+        .apply(ControlAction::Halt {
+            input: false,
+            halted: false,
+        })
+        .unwrap();
+    assert_eq!(driver.toggle_reset_pending, [true, false]);
+    driver
+        .apply(ControlAction::Halt {
+            input: true,
+            halted: true,
+        })
+        .unwrap();
+    assert_eq!(driver.toggle_reset_pending, [true, false]);
+    driver
+        .apply(ControlAction::Halt {
+            input: true,
+            halted: false,
+        })
+        .unwrap();
+    assert_eq!(driver.toggle_reset_pending, [true, true]);
+    for (descriptor, address) in [(BULK_OUT, 8), (BULK_IN, 16)] {
+        assert_eq!(
+            driver.driver.read_word(descriptor).unwrap(),
+            TOGGLE_RESET | address
+        );
+    }
+}
+
+#[test]
+fn mixed_runtime_alternate_resets_only_the_interrupt_direction() {
+    let mut driver = driver();
+    driver.driver.params.force_full_speed = true;
+    driver
+        .apply(ControlAction::Standard(Action::Configuration(1)))
+        .unwrap();
+    assert_eq!(driver.toggle_reset_pending, [false; 2]);
+    set_toggle(&driver, u32::MAX);
+    driver.apply(ControlAction::Alternate(3)).unwrap();
+    assert_eq!(driver.profile.out_type, TransferType::Bulk);
+    assert_eq!(driver.profile.in_type, TransferType::Interrupt);
+    assert_eq!(driver.toggle_reset_pending, [false, true]);
+    assert!(driver.armed[0]);
+    let incoming = driver.descriptor_index(true);
+    assert_eq!(
+        driver.driver.read_word(incoming).unwrap() & (ACTIVE | INTERRUPT_TYPE | TOGGLE_RESET),
+        TOGGLE_RESET
+    );
+    let bit = driver.endpoint_bit(true);
+    set_toggle(&driver, 0);
+    driver.driver.params.registers.dev0_csr_intstat.set(bit);
+    driver.poll_bulk().unwrap();
+    assert_eq!(driver.toggle_reset_pending, [false; 2]);
+    assert_eq!(
+        driver.driver.read_word(incoming).unwrap() & (ACTIVE | INTERRUPT_TYPE | TOGGLE_RESET),
+        ACTIVE | INTERRUPT_TYPE
+    );
+    assert_eq!(
+        driver
+            .driver
+            .read_word(driver.descriptor_index(false))
+            .unwrap()
+            & ENDPOINT_TYPE,
+        0
+    );
+}
+
+#[test]
+fn endpoint_profiles_cover_supported_directions_and_reject_unadvertised_alternates() {
+    let mut outgoing = [0u8; 8];
+    let mut incoming = [0u8; 8];
+    let count = 14;
+    for alternate in 2..count {
+        let profile = EndpointProfile::for_alternate(alternate, 14).unwrap();
+        outgoing[profile.out as usize] |=
+            1 << u8::from(profile.out_type == TransferType::Interrupt);
+        incoming[profile.input as usize] |=
+            1 << u8::from(profile.in_type == TransferType::Interrupt);
+    }
+    assert_eq!(&outgoing[1..], &[3, 0, 3, 0, 3, 0, 0]);
+    assert_eq!(&incoming[1..], &[0, 3, 0, 3, 0, 3, 0]);
+    let same = EndpointProfile::for_alternate(count, 14).unwrap();
+    assert_eq!((same.out, same.input), (2, 2));
+    assert_eq!(same.out_type, TransferType::Bulk);
+    assert_eq!(same.in_type, TransferType::Bulk);
+    assert_eq!(
+        EndpointProfile::for_alternate(count + 7 * 4, 14),
+        Some(EndpointProfile::ISO_LOOPBACK)
+    );
+    assert!(EndpointProfile::for_alternate(count + 7 * 4 + 1, 14).is_none());
+    assert!(EndpointProfile::for_alternate(2, 0).is_none());
+}
+
+#[test]
+fn same_endpoint_profiles_cover_all_types_and_fit_every_controller_limit() {
+    let mut driver = driver();
+    for physical in 2..=28 {
+        unsafe {
+            let config = core::ptr::addr_of!(driver.driver.params.registers.dev0_csr_config);
+            core::ptr::write_volatile(config as *mut u32, physical);
+        }
+        let length = driver.configuration_descriptor(2);
+        assert!(length <= RESPONSE_MAX);
+        let count = EndpointProfile::iso_alternate(physical);
+        let first = 2 + EndpointProfile::pair_count(physical) as u8 * 4;
+        let mut combinations = [0u8; 15];
+        for alternate in first..count {
+            let profile = EndpointProfile::for_alternate(alternate, physical).unwrap();
+            assert_eq!(profile.out, profile.input);
+            assert!(u32::from(profile.out) <= physical / 2);
+            let kind = (u8::from(profile.out_type == TransferType::Interrupt) << 1)
+                | u8::from(profile.in_type == TransferType::Interrupt);
+            combinations[usize::from(profile.out)] |= 1 << kind;
+            let start = 18 + usize::from(alternate - 1) * 23;
+            assert_eq!(driver.data[start + 11], profile.out);
+            assert_eq!(driver.data[start + 12], profile.out_type as u8);
+            assert_eq!(driver.data[start + 18], profile.input | 0x80);
+            assert_eq!(driver.data[start + 19], profile.in_type as u8);
+        }
+        assert!(combinations[1..=physical as usize / 2]
+            .iter()
+            .all(|&types| types == 15));
+        assert_eq!(
+            EndpointProfile::for_alternate(count, physical),
+            Some(EndpointProfile::ISO_LOOPBACK)
+        );
+        assert!(EndpointProfile::for_alternate(count + 1, physical).is_none());
+        driver
+            .request(&setup([0xc0, 0x63, 0, 0, 0, 0, 8, 0]))
+            .unwrap();
+        assert_eq!(
+            &driver.data[..3],
+            &[5, physical.div_ceil(2) as u8, (physical / 2) as u8]
+        );
+    }
+}
+
+#[test]
+fn epconfig_type_tracks_each_direction_and_resets_interrupt_to_bulk_transitions() {
+    let mut driver = driver();
+    for (out_interrupt, in_interrupt) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        driver.profile = EndpointProfile {
+            out: 1,
+            input: 1,
+            out_type: if out_interrupt {
+                TransferType::Interrupt
+            } else {
+                TransferType::Bulk
+            },
+            in_type: if in_interrupt {
+                TransferType::Interrupt
+            } else {
+                TransferType::Bulk
+            },
+        };
+        for input in [false, true] {
+            driver.arm_bulk(input, 1).unwrap();
+            let word = driver
+                .driver
+                .read_word(driver.descriptor_index(input))
+                .unwrap();
+            let interrupt = if input { in_interrupt } else { out_interrupt };
+            assert_eq!(
+                word & ENDPOINT_TYPE,
+                if interrupt { ENDPOINT_TYPE } else { 0 }
+            );
+            if interrupt {
+                assert_eq!(word & INTERRUPT_TYPE, INTERRUPT_TYPE);
+            } else {
+                assert_eq!(
+                    word & TOGGLE,
+                    0,
+                    "Interrupt RF/TV must not become bulk DATA1"
+                );
+            }
+        }
+    }
+    driver.profile.out_type = TransferType::Bulk;
+    driver.arm_bulk(false, 1).unwrap();
+    let word = driver.driver.read_word(BULK_OUT).unwrap();
+    assert_eq!(word & (ENDPOINT_TYPE | TOGGLE), 0);
+    assert_ne!(word & TOGGLE_RESET, 0);
+    driver.driver.write_word(BULK_OUT, TOGGLE).unwrap();
+    driver.arm_bulk(false, 1).unwrap();
+    assert_ne!(driver.driver.read_word(BULK_OUT).unwrap() & TOGGLE, 0);
+}
+
+#[test]
+fn interrupt_epconfig_type_survives_idle_halt_and_clear_halt() {
+    for input in [false, true] {
+        let mut driver = driver();
+        driver.driver.params.force_full_speed = true;
+        driver.profile = EndpointProfile {
+            out: 1,
+            input: 1,
+            out_type: TransferType::Interrupt,
+            in_type: TransferType::Interrupt,
+        };
+        driver.mode = 1;
+        driver.alternate = 1;
+        driver.cancel_bulk_endpoint(input).unwrap();
+        let descriptor = driver.descriptor_index(input);
+        assert_eq!(
+            driver.driver.read_word(descriptor).unwrap() & INTERRUPT_TYPE,
+            INTERRUPT_TYPE
+        );
+        driver.enable_idle_bulk(input).unwrap();
+        assert_eq!(
+            driver.driver.read_word(descriptor).unwrap() & INTERRUPT_TYPE,
+            INTERRUPT_TYPE
+        );
+        driver
+            .apply(ControlAction::Halt {
+                input,
+                halted: true,
+            })
+            .unwrap();
+        let word = driver.driver.read_word(descriptor).unwrap();
+        assert_eq!(word & (INTERRUPT_TYPE | STALL), INTERRUPT_TYPE | STALL);
+        assert_eq!(word & TOGGLE_RESET, 0);
+        set_toggle(&driver, driver.endpoint_bit(input));
+        driver
+            .apply(ControlAction::Halt {
+                input,
+                halted: false,
+            })
+            .unwrap();
+        let word = driver.driver.read_word(descriptor).unwrap();
+        assert_eq!(word & (INTERRUPT_TYPE | STALL | ACTIVE), 0);
+        assert_ne!(word & TOGGLE_RESET, 0);
+        assert!(driver.toggle_reset_pending[usize::from(input)]);
+        set_toggle(&driver, 0);
+        driver
+            .driver
+            .params
+            .registers
+            .dev0_csr_intstat
+            .set(driver.endpoint_bit(input));
+        driver.poll_bulk().unwrap();
+        assert_eq!(
+            driver.driver.read_word(descriptor).unwrap() & (INTERRUPT_TYPE | TOGGLE_RESET),
+            INTERRUPT_TYPE
+        );
+    }
+}
+
+#[test]
+fn endpoint_profiles_change_descriptors_masks_and_private_packet_slots() {
+    let mut driver = driver();
+    driver.profile = EndpointProfile {
+        out: 3,
+        input: 7,
+        out_type: TransferType::Interrupt,
+        in_type: TransferType::Interrupt,
+    };
+    assert_eq!(
+        driver.interrupt_mask(),
+        (1 << 31) | 3 | (1 << 6) | (1 << 15)
+    );
+    driver.alternate = 1;
+    driver.poll_bulk().unwrap();
+    assert_ne!(driver.driver.read_word(12).unwrap() & ACTIVE, 0);
+    assert_ne!(driver.driver.read_word(30).unwrap() & ACTIVE, 0);
+    assert_eq!(driver.driver.read_word(4).unwrap(), 0);
+    driver.buffer_write(BULK_OUT_BUFFER, b"sweep").unwrap();
+    driver.driver.write_word(12, (512 - 5) << 11).unwrap();
+    driver.driver.params.registers.dev0_csr_intstat.set(1 << 6);
+    driver.poll_bulk().unwrap();
+    assert_eq!(&driver.sink_data[..driver.sink_length], b"sweep");
+}
+
+#[test]
+fn static_descriptors_do_not_change_when_switching_profiles() {
+    let mut driver = driver();
+    driver.driver.params.force_full_speed = true;
+    let count = 43;
+    let length = driver.configuration_descriptor(2);
+    assert_eq!(length, 18 + (count - 1) * 23);
+    let original = *driver.data;
+    driver
+        .apply(ControlAction::Alternate((count - 1) as u8))
+        .unwrap();
+    assert_eq!(usize::from(driver.alternate), count - 1);
+    assert_eq!(driver.profile, EndpointProfile::ISO_LOOPBACK);
+    driver.configuration_descriptor(2);
+    assert_eq!(&driver.data[..length], &original[..length]);
+    for alternate in 1..count {
+        let start = 18 + (alternate - 1) * 23;
+        assert_eq!(driver.data[start + 3], alternate as u8);
+        let profile = EndpointProfile::for_alternate(alternate as u8, 14).unwrap();
+        assert_eq!(driver.data[start + 11], profile.out);
+        assert_eq!(driver.data[start + 18], profile.input | 0x80);
+    }
+    assert!(matches!(
+        driver.request(&setup([1, 11, count as u8, 0, 0, 0, 0, 0])),
+        Err(UsbError::UnsupportedRequest)
+    ));
+    driver.reset_session();
+    assert_eq!(driver.profile, EndpointProfile::DEFAULT);
+}
+
+#[test]
+fn maximum_static_configuration_fits_and_has_a_complete_descriptor_chain() {
+    let mut driver = driver();
+    unsafe {
+        let config = core::ptr::addr_of!(driver.driver.params.registers.dev0_csr_config);
+        core::ptr::write_volatile(config as *mut u32, 30);
+    }
+    let length = driver.configuration_descriptor(2);
+    let count = 87;
+    assert_eq!(length, 18 + (count - 1) * 23);
+    assert!(length <= RESPONSE_MAX);
+    assert_eq!(
+        u16::from_le_bytes([driver.data[2], driver.data[3]]) as usize,
+        length
+    );
+    let mut cursor = 0;
+    let mut interfaces = 0;
+    while cursor < length {
+        let bytes = usize::from(driver.data[cursor]);
+        assert!(bytes >= 2 && cursor + bytes <= length);
+        interfaces += usize::from(driver.data[cursor + 1] == 4);
+        cursor += bytes;
+    }
+    assert_eq!(interfaces, count);
+    driver
+        .apply(ControlAction::Alternate((count - 1) as u8))
+        .unwrap();
+    assert_eq!(driver.interrupt_mask() & (1 << 30), 0);
+    assert_eq!(driver.profile, EndpointProfile::ISO_LOOPBACK);
+}
+
+#[test]
+fn ram_trace_is_opt_in_bounded_and_captures_both_sides_of_loopback_copy() {
+    let mut driver = driver();
+    driver.alternate = 1;
+    driver.mode = 1;
+    driver.poll_bulk().unwrap();
+    assert_eq!(driver.trace_count, 0);
+    driver.apply(ControlAction::Trace(true)).unwrap();
+    driver.buffer_write(BULK_OUT_BUFFER, b"test").unwrap();
+    driver.driver.write_word(BULK_OUT, (512 - 4) << 11).unwrap();
+    driver.driver.params.registers.dev0_csr_intstat.set(4);
+    driver.poll_bulk().unwrap();
+    let before = driver.trace.iter().find(|row| row[1] == 4).unwrap();
+    assert_eq!(before[10], u32::from_le_bytes(*b"test"));
+    let after = driver.trace.iter().find(|row| row[1] == 5).unwrap();
+    assert_eq!(after[12], u32::from_le_bytes(*b"test"));
+    for _ in 0..40 {
+        driver.trace_event(7).unwrap();
+    }
+    assert_eq!(driver.trace_count, 32);
+    assert_eq!(driver.trace[31][0], 31);
+    driver.apply(ControlAction::Trace(false)).unwrap();
+    driver.trace_event(7).unwrap();
+    assert_eq!(driver.trace_count, 32);
+    assert!(matches!(
+        driver.request(&setup([0xc0, 0x65, 32, 0, 0, 0, 64, 0])),
+        Err(UsbError::UnsupportedRequest)
+    ));
+    assert!(matches!(
+        driver.request(&setup([0xc0, 0x66, 0, 0, 0, 0, 8, 0])),
+        Ok(Response::Read(8))
+    ));
+    assert_eq!(&driver.data[..4], &[1, 32, 32, 16]);
+}
+
+#[test]
+fn isolated_iso_profile_echoes_512_bytes_without_toggle_reset_or_halt() {
+    let mut driver = driver();
+    let alternate = EndpointProfile::iso_alternate(driver.physical_endpoints());
+    let length = driver.configuration_descriptor(2);
+    let start = length - 23;
+    assert_eq!(&driver.data[start + 9..start + 16], &[7, 5, 1, 1, 0, 2, 4]);
+    assert_eq!(
+        &driver.data[start + 16..start + 23],
+        &[7, 5, 0x81, 1, 0, 2, 4]
+    );
+    driver.sink_length = 4;
+    driver.counters = [4; 4];
+    driver.apply(ControlAction::Alternate(alternate)).unwrap();
+    assert_eq!(driver.mode, 1);
+    assert_eq!(driver.sink_length, 0);
+    assert_eq!(driver.counters, [0; 4]);
+    assert_eq!(driver.toggle_reset_pending, [false; 2]);
+    assert_eq!(driver.armed, [true, false]);
+    let packet: [u8; 512] = core::array::from_fn(|index| (index as u8).wrapping_add(0x20));
+    driver.buffer_write(BULK_OUT_BUFFER, &packet).unwrap();
+    driver.driver.write_word(BULK_OUT, ENDPOINT_TYPE).unwrap();
+    driver.driver.params.registers.dev0_csr_intstat.set(4);
+    driver.poll_bulk().unwrap();
+    assert_eq!(driver.in_length, 512);
+    assert_eq!(
+        driver.driver.read_word(BULK_IN).unwrap() & (ENDPOINT_TYPE | TOGGLE | TOGGLE_RESET),
+        ENDPOINT_TYPE
+    );
+    let mut echo = [0; 512];
+    driver.buffer_read(BULK_IN_BUFFER, &mut echo).unwrap();
+    assert_eq!(echo, packet);
+    driver
+        .request(&setup([0xc0, 0x68, 0, 0, 0, 0, 16, 0]))
+        .unwrap();
+    assert_eq!(&driver.data[..8], &[1, alternate, 0, 2, 0, 2, 1, 1]);
+    assert_eq!(&driver.data[8..16], &[1, 0, 0, 0, 0, 0, 0, 0]);
+    for request in [1, 3] {
+        assert!(matches!(
+            driver.request(&setup([2, request, 0, 0, 1, 0, 0, 0])),
+            Err(UsbError::UnsupportedRequest)
+        ));
+    }
+    driver.driver.write_word(BULK_IN, ENDPOINT_TYPE).unwrap();
+    driver.driver.params.registers.dev0_csr_intstat.set(8);
+    driver.poll_bulk().unwrap();
+    driver
+        .request(&setup([0xc0, 0x68, 0, 0, 0, 0, 16, 0]))
+        .unwrap();
+    assert_eq!(driver.data[6], 0);
+    assert_eq!(&driver.data[12..16], &[1, 0, 0, 0]);
 }
 
 #[test]
@@ -37,7 +661,8 @@ fn secondary_initialization_leaves_shared_recovery_hub_and_phy_untouched() {
     registers.recovery_caliptra_ctrl.set(0);
     registers.hub_control.set(0x1234);
     registers.hub_ulpidebug.set(0x5678);
-    let mut driver = UsbStressDriver::new(params);
+    let buffers = std::boxed::Box::leak(std::boxed::Box::new(UsbStressBuffers::new()));
+    let mut driver = UsbStressDriver::new(params, buffers);
     assert_eq!(driver.initialize(), Err(UsbError::UnsupportedPhyInterface));
     assert_eq!(registers.recovery_caliptra_ctrl.get(), 0);
     assert_eq!(registers.hub_control.get(), 0x1234);
@@ -55,7 +680,7 @@ fn stress_descriptors_keep_ep0_64_and_select_bulk_packet_size_by_speed() {
         for (kind, size) in [(2, packet), (7, 576 - packet)] {
             assert!(matches!(
                 driver.request(&setup([0x80, 6, 0, kind, 0, 0, 255, 0])),
-                Ok(Response::Read(41))
+                Ok(Response::Read(_))
             ));
             assert_eq!(driver.data[13], 0);
             assert_eq!(driver.data[22], 2);
@@ -167,8 +792,10 @@ fn integrity_requests_snapshot_sink_and_defer_source_length_until_status() {
 }
 
 #[test]
-fn clear_halt_resets_data0_without_disarming_a_nonhalted_transfer() {
+fn bulk_clear_halt_resets_data0_without_disarming_a_nonhalted_transfer() {
     let mut driver = driver();
+    driver.profile.out_type = TransferType::Bulk;
+    driver.profile.in_type = TransferType::Bulk;
     driver.alternate = 1;
     driver.poll_bulk().unwrap();
     let before = driver.driver.read_word(BULK_IN).unwrap() | TOGGLE;
@@ -196,6 +823,7 @@ fn unsupported_vendor_requests_and_oversized_control_writes_stall() {
         [0x40, 0x5b, 0, 0, 0, 0, 1, 4],
         [0x40, 0x5e, 2, 0, 0, 0, 0, 0],
         [0xc0, 0x22, 0, 0, 0, 0, 16, 0],
+        [0xc0, 0x67, 0, 0, 0, 0, 40, 0],
     ] {
         assert!(matches!(
             driver.request(&setup(raw)),

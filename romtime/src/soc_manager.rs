@@ -17,6 +17,7 @@ use zerocopy::{transmute, FromBytes, IntoBytes};
 pub struct CaliptraSoC {
     _private: (), // ensure that this struct cannot be instantiated directly except through new
     soc_ifc_addr: *mut u32,
+    #[cfg(hw_rev = "2.1")]
     soc_ifc_trng_addr: *mut u32,
     soc_mbox_addr: *mut u32,
 }
@@ -25,6 +26,7 @@ impl SocManager for CaliptraSoC {
     // we override the methods that use these
     const SOC_MBOX_ADDR: u32 = 0;
     const SOC_IFC_ADDR: u32 = 0;
+    #[cfg(hw_rev = "2.1")]
     const SOC_IFC_TRNG_ADDR: u32 = 0;
 
     /// Maximum number of wait cycles.
@@ -56,6 +58,7 @@ impl SocManager for CaliptraSoC {
 
     /// A register block that can be used to manipulate the soc_ifc peripheral TRNG registers
     /// over the simulated SoC->Caliptra APB bus.
+    #[cfg(hw_rev = "2.1")]
     fn soc_ifc_trng(&mut self) -> caliptra_registers::soc_ifc_trng::RegisterBlock<Self::TMmio<'_>> {
         unsafe {
             caliptra_registers::soc_ifc_trng::RegisterBlock::new_with_mmio(
@@ -80,13 +83,14 @@ impl SocManager for CaliptraSoC {
 impl CaliptraSoC {
     pub fn new(
         soc_ifc_addr: Option<u32>,
-        soc_ifc_trng_addr: Option<u32>,
+        _soc_ifc_trng_addr: Option<u32>,
         soc_mbox_addr: Option<u32>,
     ) -> Self {
         CaliptraSoC {
             _private: (),
             soc_ifc_addr: soc_ifc_addr.unwrap_or(soc::SOC_IFC_REG_ADDR) as *mut u32,
-            soc_ifc_trng_addr: soc_ifc_trng_addr.unwrap_or(soc::SOC_IFC_REG_ADDR) as *mut u32,
+            #[cfg(hw_rev = "2.1")]
+            soc_ifc_trng_addr: _soc_ifc_trng_addr.unwrap_or(soc::SOC_IFC_REG_ADDR) as *mut u32,
             soc_mbox_addr: soc_mbox_addr.unwrap_or(mbox::MBOX_CSR_ADDR) as *mut u32,
         }
     }
@@ -447,6 +451,14 @@ impl CaliptraSoC {
             None => return Ok(0),
         };
 
+        if dlen_bytes < mem::size_of::<MailboxRespHeader>() {
+            self.abort_request();
+            return Err(CaliptraApiError::MailboxUnexpectedResponseLen {
+                expected_min: mem::size_of::<MailboxRespHeader>() as u32,
+                expected_max: resp.len() as u32,
+                actual: dlen_bytes as u32,
+            });
+        }
         if dlen_bytes > resp.len() {
             self.soc_mbox().execute().write(|w| w.execute(false));
             return Err(CaliptraApiError::MailboxRespTypeTooSmall);
@@ -475,7 +487,7 @@ impl CaliptraSoC {
         // Verify the response checksum.
         // Layout: [chksum: u32] [fips_status: u32] [payload ...]
         // The checksum satisfies: chksum + sum_of_individual_bytes(rest) == 0
-        if dlen_bytes >= mem::size_of::<MailboxRespHeader>() {
+        {
             let chksum_bytes: [u8; 4] = match resp.get(..4) {
                 Some(b) => [b[0], b[1], b[2], b[3]],
                 None => {
@@ -503,6 +515,22 @@ impl CaliptraSoC {
         // Release the lock
         self.soc_mbox().execute().write(|w| w.execute(false));
         Ok(dlen_bytes)
+    }
+
+    /// Finish a command requiring an exact-sized data response, not a no-data completion.
+    pub fn finish_mailbox_resp_bytes_exact(
+        &mut self,
+        resp: &mut [u8],
+    ) -> core::result::Result<(), CaliptraApiError> {
+        let actual = self.finish_mailbox_resp_bytes(resp)?;
+        if actual == 0 || actual != resp.len() {
+            return Err(CaliptraApiError::MailboxUnexpectedResponseLen {
+                expected_min: resp.len() as u32,
+                expected_max: resp.len() as u32,
+                actual: actual as u32,
+            });
+        }
+        Ok(())
     }
 
     /// Execute a complete mailbox request/response cycle using byte buffers.
@@ -608,5 +636,121 @@ impl Drop for CaliptraMailboxResponse<'_> {
     fn drop(&mut self) {
         // Release the lock
         self.soc_mbox.execute().write(|w| w.execute(false));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use std::boxed::Box;
+
+    fn soc(registers: &mut [u32]) -> CaliptraSoC {
+        CaliptraSoC {
+            _private: (),
+            soc_ifc_addr: core::ptr::null_mut(),
+            #[cfg(hw_rev = "2.1")]
+            soc_ifc_trng_addr: core::ptr::null_mut(),
+            soc_mbox_addr: registers.as_mut_ptr(),
+        }
+    }
+
+    fn prepare_response(soc: &mut CaliptraSoC, len: usize) {
+        // Model a Core response using ordinary backing registers, not host mailbox access.
+        soc.soc_mbox().dlen().write(|_| len as u32);
+        soc.soc_mbox()
+            .status()
+            .write(|w| w.status(|s| s.data_ready()));
+        soc.soc_mbox().execute().write(|w| w.execute(true));
+    }
+
+    #[test]
+    fn byte_responses_reject_every_subheader_length() {
+        let mut registers = Box::new([0u32; 64]);
+        let mut soc = soc(registers.as_mut_slice());
+        let header_size = mem::size_of::<MailboxRespHeader>();
+        for len in 0..header_size {
+            let mut response = [0xa5; mem::size_of::<MailboxRespHeader>()];
+            prepare_response(&mut soc, len);
+            assert!(matches!(
+                soc.finish_mailbox_resp_bytes(&mut response),
+                Err(CaliptraApiError::MailboxUnexpectedResponseLen { actual, .. })
+                    if actual as usize == len
+            ));
+            assert_eq!(response, [0xa5; mem::size_of::<MailboxRespHeader>()]);
+            assert!(!soc.soc_mbox().execute().read().execute());
+
+            prepare_response(&mut soc, header_size);
+            soc.finish_mailbox_resp_bytes_exact(&mut response).unwrap();
+            assert!(!soc.soc_mbox().execute().read().execute());
+        }
+    }
+
+    #[test]
+    fn byte_responses_verify_checksum_and_release_on_failure() {
+        let mut registers = Box::new([0u32; 64]);
+        let mut soc = soc(registers.as_mut_slice());
+        let mut response = [0; mem::size_of::<MailboxRespHeader>()];
+        // DATAOUT supplies an invalid checksum followed by nonzero header data.
+        registers[0x14 / 4] = 1;
+        prepare_response(&mut soc, response.len());
+        assert!(matches!(
+            soc.finish_mailbox_resp_bytes(&mut response),
+            Err(CaliptraApiError::MailboxRespInvalidChecksum { .. })
+        ));
+        assert!(!soc.soc_mbox().execute().read().execute());
+
+        registers[0x14 / 4] = 0;
+        prepare_response(&mut soc, response.len());
+        soc.finish_mailbox_resp_bytes_exact(&mut response).unwrap();
+        assert!(!soc.soc_mbox().execute().read().execute());
+    }
+
+    #[test]
+    fn fixed_responses_reject_truncated_fw_info() {
+        let mut registers = Box::new([0u32; 64]);
+        let mut soc = soc(registers.as_mut_slice());
+        let size = mem::size_of::<caliptra_api::mailbox::FwInfoResp>();
+        let mut response = [0; mem::size_of::<caliptra_api::mailbox::FwInfoResp>()];
+        for len in [mem::size_of::<MailboxRespHeader>(), size - 1] {
+            prepare_response(&mut soc, len);
+            assert!(matches!(
+                soc.finish_mailbox_resp_bytes_exact(&mut response),
+                Err(CaliptraApiError::MailboxUnexpectedResponseLen { actual, .. })
+                    if actual as usize == len
+            ));
+            assert!(!soc.soc_mbox().execute().read().execute());
+        }
+        prepare_response(&mut soc, size);
+        soc.finish_mailbox_resp_bytes_exact(&mut response).unwrap();
+        assert!(!soc.soc_mbox().execute().read().execute());
+    }
+
+    #[test]
+    fn no_data_completion_is_rejected_only_when_data_is_required() {
+        let mut registers = Box::new([0u32; 64]);
+        let mut soc = soc(registers.as_mut_slice());
+        let mut response = [0; mem::size_of::<MailboxRespHeader>()];
+        soc.soc_mbox()
+            .status()
+            .write(|w| w.status(|s| s.cmd_complete()));
+        soc.soc_mbox().execute().write(|w| w.execute(true));
+        assert_eq!(soc.finish_mailbox_resp_bytes(&mut response).unwrap(), 0);
+        assert!(!soc.soc_mbox().execute().read().execute());
+
+        soc.soc_mbox().execute().write(|w| w.execute(true));
+        assert!(matches!(
+            soc.finish_mailbox_resp_bytes_exact(&mut response),
+            Err(CaliptraApiError::MailboxUnexpectedResponseLen { actual: 0, .. })
+        ));
+        assert!(!soc.soc_mbox().execute().read().execute());
+
+        soc.soc_mbox().execute().write(|w| w.execute(true));
+        assert!(matches!(
+            soc.finish_mailbox_resp_bytes_exact(&mut []),
+            Err(CaliptraApiError::MailboxUnexpectedResponseLen { actual: 0, .. })
+        ));
+        assert!(!soc.soc_mbox().execute().read().execute());
     }
 }

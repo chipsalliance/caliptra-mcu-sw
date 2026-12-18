@@ -1,7 +1,14 @@
 // Licensed under the Apache-2.0 license
 
 use caliptra_mcu_error::McuError;
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+use caliptra_mcu_ocp::protocol::{
+    device_status::{DeviceStatusValue, ProtocolError, RecoveryReasonCode},
+    recovery_status::DeviceRecoveryStatus,
+};
 use caliptra_mcu_registers_generated::i3c;
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+use caliptra_mcu_registers_generated::i3c::bits::ProtCap2;
 use caliptra_mcu_registers_generated::i3c::bits::{
     DeviceStatus0, HcControl, IndirectFifoCtrl0, QueueThldCtrl, RecoveryStatus,
     RingHeadersSectionOffset, StbyCrCapabilities, StbyCrControl, StbyCrDeviceAddr,
@@ -14,6 +21,14 @@ use crate::fatal_error;
 
 /// MIPI-assigned Device Characteristic Register value for an MCTP device.
 pub const MCTP_DCR: u8 = 0xCC;
+
+/// OCP Recovery v1.1 protocol version (`REC_PROT_VERSION`: Major = 1, Minor = 1).
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+const OCP_RECOVERY_VERSION_1_1: u32 = 0x0101;
+
+/// `PROT_CAP_2.AGENT_CAPS` bit 4: `DEVICE_STATUS` supported.
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+const AGENT_CAPS_DEVICE_STATUS_BIT: u32 = 1 << 4;
 
 /// I3C bus timing parameters, in clock units.
 ///
@@ -265,5 +280,113 @@ impl I3c {
         self.registers
             .sec_fw_recovery_if_recovery_status
             .write(RecoveryStatus::DevRecStatus.val(2)); // booting recovery image, so that the BMC knows that we might still want more images
+    }
+
+    /// Publish a boot failure with a recovery reason code over the I3C OCP
+    /// Secure Firmware Recovery interface.
+    #[cfg(hw_capability = "mci-boot-fsm-error")]
+    #[inline]
+    pub fn report_boot_failure(&self, reason: RecoveryReasonCode) {
+        let prot_cap_2 = &self.registers.sec_fw_recovery_if_prot_cap_2;
+        let mut cur = prot_cap_2.extract();
+        if cur.read(ProtCap2::RecProtVersion) == 0 {
+            cur.modify(ProtCap2::RecProtVersion.val(OCP_RECOVERY_VERSION_1_1));
+        }
+        cur.modify(
+            ProtCap2::AgentCaps.val(cur.read(ProtCap2::AgentCaps) | AGENT_CAPS_DEVICE_STATUS_BIT),
+        );
+        prot_cap_2.set(cur.get());
+        self.registers.sec_fw_recovery_if_device_status_0.write(
+            DeviceStatus0::DevStatus.val(DeviceStatusValue::BootFailure as u32)
+                + DeviceStatus0::ProtError.val(ProtocolError::NoError as u32)
+                + DeviceStatus0::RecReasonCode.val(u32::from(reason.to_u16())),
+        );
+        self.registers
+            .sec_fw_recovery_if_recovery_status
+            .write(RecoveryStatus::DevRecStatus.val(DeviceRecoveryStatus::Failed as u32));
+    }
+}
+
+/// Configure whichever I3C controller is selected by `straps.active_i3c`
+/// and return a mutable reference to it.
+pub(crate) fn configure_active<'a>(
+    i3c: &'a mut I3c,
+    i3c1: &'a mut I3c,
+    straps: &caliptra_mcu_config::McuStraps,
+    params: &crate::RomParameters,
+    recovery_enabled: bool,
+) -> &'a mut I3c {
+    let (active, static_addr, timings) = if straps.active_i3c == 1 {
+        caliptra_mcu_romtime::println!("[mcu-rom] Initializing I3C1 (active)");
+        (i3c1, straps.i3c1_static_addr, params.i3c1_timings.as_ref())
+    } else {
+        (i3c, straps.i3c_static_addr, params.i3c_timings.as_ref())
+    };
+    let mut config = I3cConfig {
+        static_addr,
+        recovery_enabled,
+        dcr: MCTP_DCR,
+        timings: Default::default(),
+    };
+    if let Some(timings) = timings {
+        config.timings = *timings;
+    }
+    active.configure(config);
+    active
+}
+
+#[cfg(all(test, hw_capability = "mci-boot-fsm-error"))]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::boxed::Box;
+
+    fn i3c() -> I3c {
+        let registers = Box::leak(Box::new(unsafe { core::mem::zeroed::<i3c::regs::I3c>() }));
+        I3c::new(unsafe { StaticRef::new(registers) })
+    }
+
+    #[test]
+    fn report_boot_failure_populates_ocp_status_and_prot_cap_from_reset() {
+        let i3c = i3c();
+        i3c.registers
+            .sec_fw_recovery_if_device_status_0
+            .set(0x0000_0402);
+
+        i3c.report_boot_failure(RecoveryReasonCode::GenericHardwareError);
+
+        assert_eq!(
+            i3c.registers.sec_fw_recovery_if_prot_cap_2.get(),
+            0x0010_0101
+        );
+        assert_eq!(
+            i3c.registers.sec_fw_recovery_if_device_status_0.get(),
+            0x0001_000e
+        );
+        assert_eq!(
+            i3c.registers.sec_fw_recovery_if_recovery_status.get(),
+            DeviceRecoveryStatus::Failed as u32
+        );
+    }
+
+    #[test]
+    fn report_boot_failure_preserves_existing_prot_cap_fields() {
+        let i3c = i3c();
+        i3c.registers.sec_fw_recovery_if_prot_cap_2.set(0x0001_0102);
+
+        i3c.report_boot_failure(RecoveryReasonCode::GenericHardwareError);
+
+        assert_eq!(
+            i3c.registers.sec_fw_recovery_if_prot_cap_2.get(),
+            0x0011_0102
+        );
+        assert_eq!(
+            i3c.registers.sec_fw_recovery_if_device_status_0.get(),
+            0x0001_000e
+        );
+        assert_eq!(
+            i3c.registers.sec_fw_recovery_if_recovery_status.get(),
+            DeviceRecoveryStatus::Failed as u32
+        );
     }
 }

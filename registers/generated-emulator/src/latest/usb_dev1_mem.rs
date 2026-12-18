@@ -18,6 +18,22 @@ pub trait UsbDev1MemPeripheral {
     fn poll(&mut self) {}
     fn warm_reset(&mut self) {}
     fn update_reset(&mut self) {}
+    /// Checked before a read at `addr` (relative to the block) is decoded, so a peripheral
+    /// can fail accesses that hardware filters out.
+    fn filter_read(
+        &mut self,
+        _addr: caliptra_emu_types::RvAddr,
+    ) -> Result<(), caliptra_emu_bus::BusError> {
+        Ok(())
+    }
+    /// Checked before a write at `addr` (relative to the block) is decoded, so a peripheral
+    /// can fail accesses that hardware filters out.
+    fn filter_write(
+        &mut self,
+        _addr: caliptra_emu_types::RvAddr,
+    ) -> Result<(), caliptra_emu_bus::BusError> {
+        Ok(())
+    }
     fn generated(&mut self) -> Option<&mut UsbDev1MemGenerated> {
         None
     }
@@ -104,6 +120,7 @@ impl caliptra_emu_bus::Bus for UsbDev1MemBus {
         if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
             return Err(caliptra_emu_bus::BusError::LoadAddrMisaligned);
         }
+        self.periph.filter_read(addr)?;
         match addr {
             0..0x1_0000 => Ok(self.periph.read_usb_dev1_mem(addr as usize / 4)),
             _ => Err(caliptra_emu_bus::BusError::LoadAccessFault),
@@ -118,6 +135,7 @@ impl caliptra_emu_bus::Bus for UsbDev1MemBus {
         if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
             return Err(caliptra_emu_bus::BusError::StoreAddrMisaligned);
         }
+        self.periph.filter_write(addr)?;
         match addr {
             0..0x1_0000 => {
                 self.periph.write_usb_dev1_mem(val, addr as usize / 4);

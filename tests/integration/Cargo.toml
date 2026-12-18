@@ -94,7 +94,9 @@ caliptra-mcu-usb-recovery.workspace = true
 caliptra-emu-periph.workspace = true
 caliptra-mcu-hw-model = { workspace = true, features = ["test-hooks"] }
 minicbor = { version = "0.24", features = ["std", "alloc"] }
+caliptra-mcu-rom-patch.workspace = true
 caliptra-ureg.workspace = true
+elf.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

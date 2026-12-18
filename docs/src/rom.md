@@ -45,10 +45,10 @@ policy](rom-fuses.md#fuse-field-reference) for the reference values and
 platform overrides. Zero reset values are not defaults for the OTP-controller
 layout.
 
-The SoC and owner manifest floors use the [four independent numeric SVN
-words](svn.md#core-register-handoff-on-22), not a 128-bit register bitmap or
-an owner-SVN field in generic strap 3. This register handoff does not change
-the physical OTP encoding or enable independent MCU Runtime SVN enforcement.
+The SoC, MCU Runtime, and owner manifest floors use the [four independent
+numeric SVN words](svn.md#core-register-handoff-on-22), not a 128-bit register
+bitmap or an owner-SVN field in generic strap 3. This register handoff does not
+change the physical OTP bitmap encoding.
 Generic strap 2 remains the entropy-configuration handoff.
 
 Complete the named configuration and SVN writes before asserting

@@ -266,6 +266,72 @@ fn test_lpcip_shared_driver_setup_and_reset_cancel_pending_address_changes() {
 }
 
 #[test]
+fn test_lpcip_shared_driver_leaves_hardware_owned_ocp_setup_untouched() {
+    let mut model = model(true);
+    connected(&mut model);
+    // Let firmware finish standard EP0 traffic so no old completion bit can
+    // masquerade as ownership of the subsequent hardware OCP request.
+    read(&mut model, 0, [0x80, 6, 0, 1, 0, 0, 8, 0]);
+    let host = model.lpcip_usb_host_controller.clone();
+    assert_eq!(
+        model
+            .mcu_bus_for_test()
+            .read(RvSize::Word, 0x2000_0020)
+            .unwrap()
+            & 3,
+        0
+    );
+    host.host_setup(0, &[0xa1, 0, 0x22, 0, 0, 0, 64, 0])
+        .unwrap();
+    let before: Vec<u32> = (0..4)
+        .map(|index| {
+            model
+                .mcu_bus_for_test()
+                .read(RvSize::Word, 0x3000_0000 + index * 4)
+                .unwrap()
+        })
+        .collect();
+    for _ in 0..3 {
+        advance(&mut model, 2000);
+        assert_ne!(
+            model
+                .mcu_bus_for_test()
+                .read(RvSize::Word, 0x2000_0000)
+                .unwrap()
+                & (1 << 8),
+            0,
+            "ROM cleared a hardware-owned SETUP"
+        );
+        assert_eq!(
+            model
+                .mcu_bus_for_test()
+                .read(RvSize::Word, 0x2000_0020)
+                .unwrap()
+                & 3,
+            0
+        );
+        let after: Vec<u32> = (0..4)
+            .map(|index| {
+                model
+                    .mcu_bus_for_test()
+                    .read(RvSize::Word, 0x3000_0000 + index * 4)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(after, before, "ROM mutated hardware-owned EP0 descriptors");
+    }
+    let caps = input(&mut model, 0).unwrap();
+    assert_eq!(&caps[..8], b"OCP RECV");
+    output(&mut model, 0, &[]).unwrap();
+    advance(&mut model, 2000);
+    // A following software-owned SETUP still completes normally.
+    assert_eq!(
+        read(&mut model, 0, [0x80, 6, 0, 1, 0, 0, 8, 0]),
+        [18, 1, 0, 2, 0, 0, 0, 64]
+    );
+}
+
+#[test]
 fn test_lpcip_shared_driver_standard_enumeration_coexists_with_hardware_ocp() {
     let mut model = model(true);
     connected(&mut model);

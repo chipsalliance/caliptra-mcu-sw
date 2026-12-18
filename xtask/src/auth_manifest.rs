@@ -67,6 +67,10 @@ pub enum AuthManifestCommands {
         /// Auth Manifest SVN value
         #[arg(long = "svn", value_name = "SVN")]
         svn: Option<u32>,
+
+        /// Independent MCU Runtime SVN value encoded in the MCU Runtime IME flags[23:16] (0..=128)
+        #[arg(long = "mcu-runtime-svn", value_name = "MCU_RUNTIME_SVN")]
+        mcu_runtime_svn: Option<u32>,
     },
     /// Attach signatures to an unsigned auth manifest file and verify all signatures
     AttachSignatures {
@@ -124,12 +128,14 @@ pub fn create(
     signing_request_path: Option<&str>,
     key_paths: &AuthManifestKeyPaths,
     svn: Option<u32>,
+    mcu_runtime_svn: Option<u32>,
 ) -> Result<()> {
     let mut builder = CaliptraBuilder::new(&CaliptraBuildArgs {
         mcu_firmware: Some(mcu_image.clone().path),
         soc_images: Some(soc_images.to_vec()),
         mcu_image_cfg: Some(mcu_image.clone()),
         soc_manifest_svn: svn,
+        mcu_runtime_svn,
         ..Default::default()
     })
     .with_command_auth_key_digests(
@@ -233,6 +239,12 @@ pub fn parse(file: &str) -> Result<()> {
         println!("      Component ID:    0x{:08X}", metadata.component_id);
         println!("      Classification:  0x{:08X}", metadata.classification);
         println!("      Flags:           0x{:08X}", metadata.flags);
+        if metadata.fw_id == caliptra_mcu_builder::MCU_RT_IDENTIFIER {
+            println!(
+                "      MCU Runtime SVN: {}",
+                caliptra_mcu_builder::mcu_runtime_svn_from_flags(metadata.flags)
+            );
+        }
         println!("      Load Address:    0x{:016X}", load_addr);
         println!("      Staging Address: 0x{:016X}", staging_addr);
         println!("      Digest:          {}", digest_hex);
@@ -293,6 +305,8 @@ mod tests {
             "owner.pem",
             "--svn",
             "5",
+            "--mcu-runtime-svn",
+            "12",
         ];
 
         let cli = Cli::parse_from(args);
@@ -302,6 +316,7 @@ mod tests {
                 signing_request,
                 key_paths,
                 svn,
+                mcu_runtime_svn,
                 ..
             } => {
                 assert_eq!(output, "out.bin");
@@ -309,6 +324,7 @@ mod tests {
                 assert_eq!(key_paths.vendor_man_pub_key, Some("vendor.pem".to_string()));
                 assert_eq!(key_paths.owner_man_pub_key, Some("owner.pem".to_string()));
                 assert_eq!(svn, Some(5));
+                assert_eq!(mcu_runtime_svn, Some(12));
             }
             _ => panic!("Expected AuthManifestCommands::Create"),
         }

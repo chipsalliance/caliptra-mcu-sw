@@ -906,7 +906,12 @@ impl DMAMapping for EmulatedDMAMap {
     }
 
     fn validate_image_load_range(&self, range: Range<AXIAddr>) -> Result<(), ErrorCode> {
-        validate_reference_image_load_range(range, 0x8000_0000..0x8010_0000)
+        // The window ends where the MCU's staging SRAM window ends, which is also where the AXI
+        // CDMA stops accepting transfers: the ROM patch blob after it is off limits.
+        const START: u64 = 0x8000_0000;
+        const SIZE: u64 =
+            caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP.staging_sram_size as u64;
+        validate_reference_image_load_range(range, START..START + SIZE)
     }
 }
 
@@ -993,12 +998,16 @@ mod tests {
 
     #[test]
     fn image_load_ranges_use_platform_external_sram_bounds() {
+        // Caliptra's External Test SRAM maps onto the MCU's staging SRAM, which stops short of the
+        // ROM patch blob.
+        let size = u64::from(caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP.staging_sram_size);
+        let end = 0x8000_0000 + size;
         assert_eq!(
-            EMULATED_DMA_MAPPING.validate_image_load_range(0x8000_0000..0x8010_0000),
+            EMULATED_DMA_MAPPING.validate_image_load_range(0x8000_0000..end),
             Ok(())
         );
         assert_eq!(
-            EMULATED_DMA_MAPPING.validate_image_load_range(0x800f_fffc..0x8010_0004),
+            EMULATED_DMA_MAPPING.validate_image_load_range(end - 4..end + 4),
             Err(ErrorCode::Invalid)
         );
         let map = &caliptra_mcu_config_fpga::FPGA_MEMORY_MAP;
