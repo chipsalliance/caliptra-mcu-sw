@@ -176,14 +176,14 @@ pub(crate) enum Fpga {
         #[arg(long)]
         test_output: bool,
         /// Boot with OpenBMC's recovery tool as the BMC. Builds the tool, then
-        /// runs only `test_boot_from_external_bmc`. Needs a C++23 compiler for
+        /// runs only `test_boot_from_external_recovery_agent`. Needs a C++23 compiler for
         /// aarch64 (aarch64-linux-gnu-g++ 14, or the one in CXX)
         #[arg(long, conflicts_with = "test_filter")]
         openbmc: bool,
     },
 }
 
-const OPENBMC_TEST: &str = "test(test_boot_from_external_bmc)";
+const OPENBMC_TEST: &str = "test(test_boot_from_external_recovery_agent)";
 
 pub fn fpga_install_kernel_modules(target_host: Option<&str>) -> Result<()> {
     disable_all_cpus_idle(target_host)?;

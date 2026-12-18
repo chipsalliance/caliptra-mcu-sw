@@ -564,7 +564,7 @@ impl McuHwModel for ModelFpgaRealtime {
         Self: Sized,
     {
         println!("ModelFpgaRealtime::new_unbooted");
-        params.check_external_bmc()?;
+        params.check_external_recovery_agent()?;
 
         // Install per-instance emulator state on this thread BEFORE any
         // worker thread is spawned below (start_i3c_socket etc. spawn via
@@ -764,7 +764,7 @@ impl McuHwModel for ModelFpgaRealtime {
             flash_boot: params.flash_boot,
             // Without firmware, boot() leaves the recovery to others.
             caliptra_firmware: Some(params.caliptra_firmware.to_vec())
-                .filter(|f| !f.is_empty() && !params.external_bmc),
+                .filter(|f| !f.is_empty() && !params.external_recovery_agent),
             soc_manifest: Some(params.soc_manifest.to_vec()).filter(|f| !f.is_empty()),
             mcu_firmware: Some(params.mcu_firmware.to_vec()).filter(|f| !f.is_empty()),
             check_booted_to_runtime: params.check_booted_to_runtime,

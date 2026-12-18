@@ -164,7 +164,7 @@ pub struct EmulatorArgs {
     /// Boot from the images that an external Recovery Agent sends over the
     /// I3C socket, instead of running the built-in BMC. Requires `--i3c-port`.
     #[arg(long, default_value_t = false)]
-    pub external_bmc: bool,
+    pub external_recovery_agent: bool,
 
     /// Device lifecycle value (0=Unprovisioned, 1=Manufacturing, 2=Reserved, 3=Production).
     #[arg(long, value_parser = maybe_hex::<u32>, default_value_t = DeviceLifecycle::Production as u32)]
@@ -366,7 +366,7 @@ impl Emulator {
         let test_feature = cli.test_feature.as_deref().unwrap_or("");
         let is_flash_based_boot = cli.flash_based_boot || test_feature == "test-flash-based-boot";
 
-        if cli.external_bmc {
+        if cli.external_recovery_agent {
             // The socket serves one client at a time, and the streaming boot
             // PLDM daemon stays connected to it.
             let problem = if cli.i3c_port.is_none() {
@@ -381,7 +381,7 @@ impl Emulator {
             if let Some(problem) = problem {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("External BMC mode {problem}"),
+                    format!("--external-recovery-agent {problem}"),
                 ));
             }
         }
@@ -467,7 +467,7 @@ impl Emulator {
             None
         };
 
-        let use_mcu_recovery_interface = is_flash_based_boot || cli.external_bmc;
+        let use_mcu_recovery_interface = is_flash_based_boot || cli.external_recovery_agent;
 
         let (mut caliptra_cpu, soc_to_caliptra, _, ext_mci) = start_caliptra(StartCaliptraArgs {
             rom: BytesOrPath::Path(cli.caliptra_rom),
@@ -1036,7 +1036,7 @@ impl Emulator {
         let mut bmc;
         if use_mcu_recovery_interface {
             println!("Emulator is using MCU recovery interface");
-            if cli.external_bmc {
+            if cli.external_recovery_agent {
                 if i3c_controller_join_handle.is_none() {
                     i3c_controller_join_handle = Some(i3c_controller.start());
                 }

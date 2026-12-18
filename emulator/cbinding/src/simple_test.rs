@@ -95,7 +95,7 @@ fn test_emulator_args_creation() {
         fuse_vendor_test_partition: None,
         stub_warnings: false,
         active_i3c1: false,
-        external_bmc: false,
+        external_recovery_agent: false,
     };
 
     println!("EmulatorArgs created successfully");

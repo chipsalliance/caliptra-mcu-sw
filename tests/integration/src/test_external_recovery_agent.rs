@@ -137,7 +137,7 @@ mod test {
     }
 
     #[test]
-    fn test_boot_from_external_bmc() {
+    fn test_boot_from_external_recovery_agent() {
         let lock = TEST_LOCK.lock().unwrap();
 
         let binaries = runtime_test_binaries(&TestParams::default());
@@ -149,7 +149,7 @@ mod test {
         let port = PortPicker::new().random(true).pick().unwrap();
         let mut hw = start_runtime_hw_model(TestParams {
             i3c_port: Some(port),
-            external_bmc: true,
+            external_recovery_agent: true,
             rom_only: true,
             ..Default::default()
         });
