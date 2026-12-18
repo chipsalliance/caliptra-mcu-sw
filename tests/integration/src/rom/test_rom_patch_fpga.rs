@@ -8,6 +8,7 @@
 //! `CPTRA_ROM_PATCH_TEST_DIR` optionally supplies prebuilt `.bin`/`.elf` pairs
 //! named `default`, `test-rom-patch-demo`, `test-rom-exception`,
 //! `test-rom-patch-demo+test-rom-exception`, and `test-rom-patch-hw`.
+//! FPGA latest `all_build` bundles include these pairs under `rom-patch-tests/`.
 
 use super::test_rom_patch::{demo_blob, symbol_addr};
 use crate::test::{compile_rom, start_runtime_hw_model, TestParams, TEST_LOCK};

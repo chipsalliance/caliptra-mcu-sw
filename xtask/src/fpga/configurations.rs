@@ -279,7 +279,16 @@ impl<'a> ActionHandler<'a> for Subsystem {
 
         let bundle = std::env::var("CPTRA_FIRMWARE_BUNDLE")
             .unwrap_or_else(|_| "$HOME/all-fw.zip".to_string());
-        let prelude = format!("CPTRA_FIRMWARE_BUNDLE={bundle}");
+        let mut prelude = format!("CPTRA_FIRMWARE_BUNDLE={bundle}");
+        if let Some(dir) = std::env::var_os("CPTRA_ROM_PATCH_TEST_DIR") {
+            let dir = dir
+                .to_str()
+                .context("CPTRA_ROM_PATCH_TEST_DIR is not valid UTF-8")?;
+            prelude.push_str(&format!(
+                " CPTRA_ROM_PATCH_TEST_DIR='{}'",
+                dir.replace('\'', "'\\''")
+            ));
+        }
         run_test_suite(
             "caliptra-mcu-sw",
             &prelude,
