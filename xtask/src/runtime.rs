@@ -15,7 +15,7 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
         hw_revision,
         trace,
         i3c_port,
-        external_bmc,
+        external_recovery_agent,
         openbmc,
         features,
         no_stdin,
@@ -202,11 +202,11 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
         soc_manifest.as_path(),
         tock_binary.as_path(),
     ];
-    if external_bmc || openbmc {
-        cargo_run_args.push("--external-bmc");
+    if external_recovery_agent || openbmc {
+        cargo_run_args.push("--external-recovery-agent");
     }
-    if external_bmc {
-        println!("Images for the external BMC to send, in order:");
+    if external_recovery_agent {
+        println!("Images for the Recovery Agent to send, in order:");
         for image in recovery_images {
             println!("  {}", image.display());
         }

@@ -215,10 +215,10 @@ The recovery FIFO of the I3C core holds 256 bytes. An agent has to:
   MCU ROM's watchdog restarts the MCU.
 
 The emulator connects the registers to Caliptra when it runs with
-`--external-bmc`, which disables the built-in BMC:
+`--external-recovery-agent`, which disables the built-in BMC:
 
 ```bash
-cargo xtask runtime --external-bmc --i3c-port 65500
+cargo xtask runtime --external-recovery-agent --i3c-port 65500
 ```
 
 This prints the paths of the three images to send, in order.
@@ -245,7 +245,7 @@ Each run fetches the head of the branch into `target/openbmc/src`. It needs
 `git` and a compiler with C++23 support: g++ 14 or later, or the one in `CXX`.
 
 To use the tool by itself, build it and start the emulator with
-`--external-bmc`:
+`--external-recovery-agent`:
 
 ```bash
 cargo xtask openbmc-build
@@ -263,7 +263,7 @@ cargo xtask-fpga fpga test --target-host $SSH-FPGA-NAME --openbmc --test-output
 ```
 
 This cross-compiles the tool, copies it to the FPGA, and runs
-`test_boot_from_external_bmc` with the tool as the BMC. It needs
+`test_boot_from_external_recovery_agent` with the tool as the BMC. It needs
 `aarch64-linux-gnu-g++` 14 or later, or the compiler in `CXX`. Without
 `--openbmc`, the test uses a Recovery Agent of its own.
 

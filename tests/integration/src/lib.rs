@@ -20,8 +20,8 @@ mod test_defmt_logging_vdm;
 mod test_dot;
 mod test_dpe_handle_store;
 mod test_exception_handler;
-mod test_external_bmc;
 mod test_external_otp;
+mod test_external_recovery_agent;
 mod test_firmware_update;
 mod test_fpga_flash_ctrl;
 mod test_i3c_constant_writes;
@@ -107,7 +107,7 @@ mod test {
         pub flash_boot: bool,
         /// Leave recovery to a Recovery Agent on the I3C socket. Needs
         /// `i3c_port`, and `rom_only` so that the test can run the agent.
-        pub external_bmc: bool,
+        pub external_recovery_agent: bool,
         /// Seed the primary flash with the built firmware bundle without
         /// requesting ROM flash boot. This lets runtime tests boot through the
         /// normal recovery path while user-app flash loaders read SoC images
@@ -167,7 +167,7 @@ mod test {
                 otp_memory: None,
                 caliptra_soc_axi_user: None,
                 flash_boot: false,
-                external_bmc: false,
+                external_recovery_agent: false,
                 seed_primary_flash_image: false,
                 force_fuse_owner_pk_hash: false,
                 rom_feature: None,
@@ -810,7 +810,7 @@ mod test {
             lifecycle_controller_state: params.lifecycle_controller_state,
             primary_flash_initial_contents,
             flash_boot: params.flash_boot,
-            external_bmc: params.external_bmc,
+            external_recovery_agent: params.external_recovery_agent,
             force_fuse_owner_pk_hash: params.force_fuse_owner_pk_hash,
             active_i3c1: params.active_i3c1,
             debug_intent: params.debug_intent,

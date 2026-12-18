@@ -128,7 +128,7 @@ impl McuHwModel for ModelEmulated {
     where
         Self: Sized,
     {
-        params.check_external_bmc()?;
+        params.check_external_recovery_agent()?;
 
         let hw_version = emulator_hw_revision(&params);
         // Install per-instance emulator state on this thread BEFORE any
@@ -356,8 +356,8 @@ impl McuHwModel for ModelEmulated {
         };
 
         // Caliptra reads the images from the MCU recovery interface when the
-        // MCU (flash-based boot) or an external BMC writes them there.
-        let use_mcu_recovery_interface = params.flash_boot || params.external_bmc;
+        // MCU (flash-based boot) or an external Recovery Agent writes them there.
+        let use_mcu_recovery_interface = params.flash_boot || params.external_recovery_agent;
 
         let caliptra_tb_services_cb = params.caliptra_uart_to_output.then(|| {
             let output_sink = output.sink().clone();

@@ -392,7 +392,7 @@ pub unsafe extern "C" fn emulator_init(
         fuse_vendor_test_partition: convert_optional_c_string(config.fuse_vendor_test_partition),
         stub_warnings: config.stub_warnings != 0,
         active_i3c1: config.active_i3c1 != 0,
-        external_bmc: false,
+        external_recovery_agent: false,
     };
 
     // Convert C callbacks to Rust callbacks if provided

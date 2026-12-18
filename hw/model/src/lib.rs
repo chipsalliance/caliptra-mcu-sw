@@ -240,7 +240,7 @@ pub struct InitParams<'a> {
     /// Leave OCP recovery to a Recovery Agent on the I3C socket instead of
     /// running the built-in BMC. The firmware images in these parameters are
     /// not used. Needs `i3c_port` and excludes `flash_boot`.
-    pub external_bmc: bool,
+    pub external_recovery_agent: bool,
 
     /// When true, drive the MCI generic input wire strap that forces the ROM
     /// to use the `CPTRA_SS_OWNER_PK_HASH` fuse as the owner, bypassing DOT.
@@ -257,12 +257,15 @@ pub struct InitParams<'a> {
 }
 
 impl InitParams<'_> {
-    fn check_external_bmc(&self) -> Result<()> {
-        if self.external_bmc {
-            ensure!(self.i3c_port.is_some(), "an external BMC needs an I3C port");
+    fn check_external_recovery_agent(&self) -> Result<()> {
+        if self.external_recovery_agent {
+            ensure!(
+                self.i3c_port.is_some(),
+                "an external Recovery Agent needs an I3C port"
+            );
             ensure!(
                 !self.flash_boot,
-                "an external BMC cannot be used with flash boot"
+                "an external Recovery Agent cannot be used with flash boot"
             );
         }
         Ok(())
@@ -341,7 +344,7 @@ impl Default for InitParams<'_> {
             check_booted_to_runtime: true,
             caliptra_soc_axi_user: None,
             flash_boot: false,
-            external_bmc: false,
+            external_recovery_agent: false,
             force_fuse_owner_pk_hash: false,
             active_i3c1: false,
             vendor_test_partition: None,

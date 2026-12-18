@@ -63,22 +63,22 @@ enum Commands {
         #[arg(long)]
         i3c_port: Option<u16>,
 
-        /// Wait for an external BMC to send the recovery images over the I3C
-        /// socket, instead of running the built-in one
+        /// Wait for an external Recovery Agent to send the recovery images
+        /// over the I3C socket, instead of running the built-in BMC
         #[arg(
             long,
             default_value_t = false,
             requires = "i3c_port",
             conflicts_with_all = ["streaming_boot", "flash_image"]
         )]
-        external_bmc: bool,
+        external_recovery_agent: bool,
 
-        /// Boot with OpenBMC's recovery tool as the external BMC. Builds the
-        /// tool first; see `openbmc-build`
+        /// Boot with OpenBMC's recovery tool as the external Recovery Agent.
+        /// Builds the tool first; see `openbmc-build`
         #[arg(
             long,
             default_value_t = false,
-            conflicts_with_all = ["external_bmc", "streaming_boot", "flash_image"]
+            conflicts_with_all = ["external_recovery_agent", "streaming_boot", "flash_image"]
         )]
         openbmc: bool,
 
