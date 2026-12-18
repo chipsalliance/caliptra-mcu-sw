@@ -42,7 +42,8 @@ Abstract:
       `#[inline(never)]`; only tiny helpers are `#[inline(always)]`.
     - No panics, no `memcpy`/`memset`, no jump tables, and no calls into
       patchable code (the UART printer and `fatal_error` included).
-    - Only 32-bit accesses to the patch SRAM.
+    - Only 32-bit writes to the patch SRAM (the hardware rejects narrower
+      ones).
 
 --*/
 
