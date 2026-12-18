@@ -223,11 +223,11 @@ fn recovery_status_reset_and_activation_are_shared_with_firmware() {
     assert_eq!(f.get(0x24), [3, 0, 0x34, 0x12, 0, 0, 0]);
     assert_eq!(f.get(0x27), [0x21, 0]);
     assert_eq!(f.get(0x28), [4, 0, 0x80, 0]);
-    f.put(0x25, &[0x10, 0x0e, 1]);
-    assert_eq!(f.read(0x38), 0x010e10);
+    f.put(0x25, &[0x01, 0x0e, 1]);
+    assert_eq!(f.read(0x38), 0x010e01);
     f.write(0x38, 0);
-    assert_eq!(f.get(0x25), [0, 0, 1]);
-    f.write(0x38, 0x0001_0000);
+    assert_eq!(f.get(0x25), [1, 0, 0]);
+    f.write(0x38, 0x0000_0001);
     assert_eq!(f.get(0x25), [0, 0, 0]);
     f.image(1);
     f.put(0x2f, &[0x89, 0xab, 0xcd]);
@@ -372,14 +372,14 @@ fn recovery_firmware_acknowledgments_are_w1c_but_host_writes_replace() {
     f.write(0x3c, 0x000e_0000);
     assert_eq!(f.read(0x3c), 0);
 
-    f.put(0x25, &[0x34, 0x12, 0x0f]);
-    assert_eq!(f.read(0x38), 0x000f_1234);
-    f.write(0x38, 0x0000_1234);
-    assert_eq!(f.read(0x38), 0x000f_1234);
-    f.write(0x38, 0x0001_1234);
-    assert_eq!(f.read(0x38), 0x000e_1234);
-    f.write(0x38, 0x000e_1234);
-    assert_eq!(f.read(0x38), 0x0000_1234);
+    f.put(0x25, &[0x0f, 0x34, 0x12]);
+    assert_eq!(f.read(0x38), 0x0012_340f);
+    f.write(0x38, 0x0056_7800);
+    assert_eq!(f.read(0x38), 0x0056_780f);
+    f.write(0x38, 0x0056_7801);
+    assert_eq!(f.read(0x38), 0x0056_780e);
+    f.write(0x38, 0x0012_340e);
+    assert_eq!(f.read(0x38), 0x0012_3400);
 
     f.put(0x26, &[0, 0, 3]);
     assert_eq!(f.read(0x3c), 0x0003_0000);

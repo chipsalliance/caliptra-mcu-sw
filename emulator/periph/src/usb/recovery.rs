@@ -210,8 +210,13 @@ impl Recovery {
             _ => panic!("Unsupported USB recovery register write: {offset:#x}"),
         };
         let register = &mut self.registers[offset as usize / 4];
-        if firmware && matches!(offset, 0x38 | 0x3c) {
-            let write_one_to_clear = mask & 0x00ff_0000;
+        // DEVICE_RESET.RESET_CTRL (byte 0) and RECOVERY_CTRL.ACTIVATE (byte 2) are W1C for firmware.
+        let write_one_to_clear = match offset {
+            0x38 => 0x0000_00ff,
+            0x3c => 0x00ff_0000,
+            _ => 0,
+        };
+        if firmware && write_one_to_clear != 0 {
             *register = (*register & !(mask & !write_one_to_clear))
                 | (value & (mask & !write_one_to_clear));
             *register &= !(value & write_one_to_clear);
