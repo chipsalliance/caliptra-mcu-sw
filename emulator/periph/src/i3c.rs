@@ -67,6 +67,7 @@ pub struct I3c {
     /// Framed answer to the last recovery command read, until a private read
     /// collects it.
     recovery_response: Option<Vec<u8>>,
+    recovery_trace: i3c_recovery::Trace,
     /// RX Command in u32
     tti_rx_desc_queue_raw: VecDeque<u32>,
     /// RX DATA in u8
@@ -179,6 +180,7 @@ impl I3c {
             i3c_target,
             recovery_target,
             recovery_response: None,
+            recovery_trace: i3c_recovery::Trace::from_env(),
             timer,
             tti_rx_desc_queue_raw: VecDeque::new(),
             tti_rx_data_raw: VecDeque::new(),
@@ -359,10 +361,12 @@ impl I3c {
             let result = frame.and_then(|request| match request {
                 Request::Read { command } => {
                     let payload = self.read_recovery_command(command)?;
+                    self.recovery_trace.read(command, &payload);
                     self.recovery_response = Some(i3c_recovery::encode_response(address, &payload));
                     Ok(())
                 }
                 Request::Write { command, payload } => {
+                    self.recovery_trace.write(command, payload);
                     self.write_recovery_command(command, payload)
                 }
             });

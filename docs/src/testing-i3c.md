@@ -223,6 +223,10 @@ cargo xtask runtime --external-recovery-agent --i3c-port 65500
 
 This prints the paths of the three images to send, in order.
 
+Set `CALIPTRA_MCU_EMULATOR_I3C_LOG=1` to print the recovery commands that the
+emulator receives. A repeated read is printed only when its answer changes, and
+the image data is printed as a byte count.
+
 ### Booting with OpenBMC
 
 ```bash

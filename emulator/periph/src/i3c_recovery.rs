@@ -12,6 +12,7 @@
 // `recovery_block_write_request` send the same transfers on the FPGA's I3C bus.
 
 use caliptra_mcu_testing_common::i3c_socket_server::CRC8_SMBUS;
+use std::collections::HashMap;
 
 pub const PROT_CAP: u8 = 0x22;
 pub const DEVICE_ID: u8 = 0x23;
@@ -73,6 +74,91 @@ pub fn encode_response(address: u8, payload: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(payload);
     frame.push(pec((address << 1) | 1, &frame));
     frame
+}
+
+/// Prints the commands of a Recovery Agent when the environment variable
+/// `CALIPTRA_MCU_EMULATOR_I3C_LOG` is set to anything but `0` or `false`.
+///
+/// An agent polls, so a read is printed only when its answer differs from
+/// the last one printed for that command. The bytes of an image are counted,
+/// and the FIFO status reads between its chunks are left out.
+pub struct Trace {
+    enabled: bool,
+    /// Last printed answer of each command, since the last write.
+    answers: HashMap<u8, Vec<u8>>,
+    image_bytes: usize,
+}
+
+impl Trace {
+    pub fn from_env() -> Self {
+        let enabled = std::env::var("CALIPTRA_MCU_EMULATOR_I3C_LOG")
+            .is_ok_and(|value| !matches!(value.trim(), "" | "0" | "false"));
+        Self {
+            enabled,
+            answers: HashMap::new(),
+            image_bytes: 0,
+        }
+    }
+
+    pub fn read(&mut self, command: u8, payload: &[u8]) {
+        if !self.enabled
+            || (command == INDIRECT_FIFO_STATUS && self.image_bytes != 0)
+            || self
+                .answers
+                .get(&command)
+                .is_some_and(|last| last == payload)
+        {
+            return;
+        }
+        self.print(format!(
+            "read {command:#04x} {} -> {payload:02x?}",
+            command_name(command)
+        ));
+        self.answers.insert(command, payload.to_vec());
+    }
+
+    pub fn write(&mut self, command: u8, payload: &[u8]) {
+        if !self.enabled {
+            return;
+        }
+        if command == INDIRECT_FIFO_DATA {
+            self.image_bytes += payload.len();
+            return;
+        }
+        self.print(format!(
+            "write {command:#04x} {} {payload:02x?}",
+            command_name(command)
+        ));
+        self.answers.clear();
+    }
+
+    fn print(&mut self, line: String) {
+        const PREFIX: &str = "[I3C-Emulator] recovery:";
+        if self.image_bytes != 0 {
+            println!(
+                "{PREFIX} wrote {} bytes of INDIRECT_FIFO_DATA",
+                self.image_bytes
+            );
+            self.image_bytes = 0;
+        }
+        println!("{PREFIX} {line}");
+    }
+}
+
+fn command_name(command: u8) -> &'static str {
+    match command {
+        PROT_CAP => "PROT_CAP",
+        DEVICE_ID => "DEVICE_ID",
+        DEVICE_STATUS => "DEVICE_STATUS",
+        DEVICE_RESET => "DEVICE_RESET",
+        RECOVERY_CTRL => "RECOVERY_CTRL",
+        RECOVERY_STATUS => "RECOVERY_STATUS",
+        HW_STATUS => "HW_STATUS",
+        INDIRECT_FIFO_CTRL => "INDIRECT_FIFO_CTRL",
+        INDIRECT_FIFO_STATUS => "INDIRECT_FIFO_STATUS",
+        INDIRECT_FIFO_DATA => "INDIRECT_FIFO_DATA",
+        _ => "(unknown)",
+    }
 }
 
 fn pec(address_byte: u8, data: &[u8]) -> u8 {
