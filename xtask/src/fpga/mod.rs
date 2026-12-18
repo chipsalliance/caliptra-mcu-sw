@@ -442,6 +442,7 @@ pub(crate) fn fpga_run(args: crate::Commands) -> Result<()> {
             caliptra_fw_svn128: blank.to_vec(),
             soc_manifest: blank.to_vec(),
             test_roms: vec![],
+            rom_patch_artifacts: vec![],
             network_roms: vec![],
             caliptra_test_roms: vec![],
             test_runtimes: vec![],
