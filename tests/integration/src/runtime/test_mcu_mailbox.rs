@@ -1232,7 +1232,7 @@ fn test_mcu_mbox_ecdh_commands() -> Result<()> {
         &mut hw,
         McuMailboxReq::EcdhFinish(McuEcdhFinishReq(CmEcdhFinishReq {
             context: generate.0.context,
-            key_usage: CmKeyUsage::Aes.into(),
+            key_usage: CmKeyUsage::Hmac.into(),
             incoming_exchange_data: generate.0.exchange_data,
             ..Default::default()
         })),
