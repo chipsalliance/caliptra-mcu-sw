@@ -69,10 +69,23 @@ const STABLE_OWNER_KEY_ENABLE: u32 = 1 << 0;
 const VENDOR_DEBUG_IMAGES_DISABLE: u32 = 1 << 31;
 
 #[cfg(hw_capability = "numeric-svn-floors")]
-fn soc_manifest_svn_fuse_words(bitmap: [u8; 16], owner_svn: u32) -> [u32; 4] {
+fn bitmap_svn_floor(bitmap: [u8; 16]) -> u32 {
     // Preserve the legacy bitmap's highest-programmed-bit floor.
-    let soc_svn = u128::BITS - u128::from_le_bytes(bitmap).leading_zeros();
-    [soc_svn, 0, owner_svn, 0]
+    u128::BITS - u128::from_le_bytes(bitmap).leading_zeros()
+}
+
+#[cfg(hw_capability = "numeric-svn-floors")]
+fn soc_manifest_svn_fuse_words(
+    soc_bitmap: [u8; 16],
+    mcu_bitmap: [u8; 16],
+    owner_svn: u32,
+) -> [u32; 4] {
+    [
+        bitmap_svn_floor(soc_bitmap),
+        bitmap_svn_floor(mcu_bitmap),
+        owner_svn,
+        0,
+    ]
 }
 
 #[cfg(all(test, hw_capability = "numeric-svn-floors"))]
@@ -80,29 +93,43 @@ mod numeric_svn_tests {
     use super::*;
 
     #[test]
-    fn converts_every_soc_floor_and_keeps_owner_floor_independent() {
-        for soc_svn in 0..=128 {
-            let bitmap = if soc_svn == 0 {
-                0
+    fn converts_every_soc_and_mcu_floor_and_keeps_owner_floor_independent() {
+        let make_bitmap = |svn: u32| -> [u8; 16] {
+            if svn == 0 {
+                0u128.to_le_bytes()
             } else {
-                u128::MAX >> (128 - soc_svn)
-            };
+                (u128::MAX >> (128 - svn)).to_le_bytes()
+            }
+        };
+        for soc_svn in 0..=128 {
+            let soc_bitmap = make_bitmap(soc_svn);
             for owner_svn in [0, 1, 7, 32, 64, 255, u32::MAX] {
                 assert_eq!(
-                    soc_manifest_svn_fuse_words(bitmap.to_le_bytes(), owner_svn),
+                    soc_manifest_svn_fuse_words(soc_bitmap, [0; 16], owner_svn),
                     [soc_svn, 0, owner_svn, 0]
                 );
             }
+        }
+        for mcu_svn in 0..=128 {
+            let mcu_bitmap = make_bitmap(mcu_svn);
+            assert_eq!(
+                soc_manifest_svn_fuse_words(make_bitmap(7), mcu_bitmap, 3),
+                [7, mcu_svn, 3, 0]
+            );
         }
     }
 
     #[test]
     fn sparse_bitmaps_do_not_lower_the_legacy_floor() {
-        for soc_svn in 1..=128 {
-            let bitmap = 1u128 << (soc_svn - 1);
+        for svn in 1..=128 {
+            let bitmap = (1u128 << (svn - 1)).to_le_bytes();
             assert_eq!(
-                soc_manifest_svn_fuse_words(bitmap.to_le_bytes(), 3),
-                [soc_svn, 0, 3, 0]
+                soc_manifest_svn_fuse_words(bitmap, [0; 16], 3),
+                [svn, 0, 3, 0]
+            );
+            assert_eq!(
+                soc_manifest_svn_fuse_words([0; 16], bitmap, 3),
+                [0, svn, 3, 0]
             );
         }
     }
@@ -666,16 +693,22 @@ impl Soc {
             self.registers.fuse_runtime_svn[i].set(word);
         }
 
-        // SoC and owner manifest SVN floors.
+        // SoC, MCU runtime, and owner manifest SVN floors.
         #[cfg(hw_capability = "numeric-svn-floors")]
         {
-            let bitmap = otp
+            let soc_bitmap = otp
                 .read_cptra_core_soc_manifest_svn()
                 .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+            let mcu_bitmap = otp
+                .read_mcu_runtime_svn()
+                .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
+            #[cfg(not(hw_capability = "mcu-rt-svn-fuse"))]
+            let mcu_bitmap = [0u8; 16];
             let owner_svn = otp
                 .read_owner_soc_manifest_min_svn()
                 .unwrap_or_else(|_| fatal_error(McuError::ROM_OTP_READ_ERROR));
-            let words = soc_manifest_svn_fuse_words(bitmap, owner_svn);
+            let words = soc_manifest_svn_fuse_words(soc_bitmap, mcu_bitmap, owner_svn);
             for (reg, word) in self.registers.fuse_soc_manifest_svn.iter().zip(words) {
                 reg.set(word);
             }

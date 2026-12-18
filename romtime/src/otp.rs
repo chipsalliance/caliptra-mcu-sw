@@ -580,6 +580,14 @@ impl Otp {
         Ok(val[0])
     }
 
+    /// Read mcu_runtime_svn (16 bytes).
+    #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+    pub fn read_mcu_runtime_svn(&self) -> McuResult<[u8; fuses::OTP_MCU_RUNTIME_SVN.byte_size]> {
+        let mut data = [0u8; fuses::OTP_MCU_RUNTIME_SVN.byte_size];
+        self.read_entry_raw(fuses::OTP_MCU_RUNTIME_SVN, &mut data)?;
+        Ok(data)
+    }
+
     /// Read cptra_core_runtime_svn (16 bytes).
     pub fn read_cptra_core_runtime_svn(
         &self,

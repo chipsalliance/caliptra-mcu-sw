@@ -17,6 +17,7 @@ use zerocopy::{transmute, FromBytes, IntoBytes};
 pub struct CaliptraSoC {
     _private: (), // ensure that this struct cannot be instantiated directly except through new
     soc_ifc_addr: *mut u32,
+    #[cfg(hw_rev = "2.1")]
     soc_ifc_trng_addr: *mut u32,
     soc_mbox_addr: *mut u32,
 }
@@ -25,6 +26,7 @@ impl SocManager for CaliptraSoC {
     // we override the methods that use these
     const SOC_MBOX_ADDR: u32 = 0;
     const SOC_IFC_ADDR: u32 = 0;
+    #[cfg(hw_rev = "2.1")]
     const SOC_IFC_TRNG_ADDR: u32 = 0;
 
     /// Maximum number of wait cycles.
@@ -56,6 +58,7 @@ impl SocManager for CaliptraSoC {
 
     /// A register block that can be used to manipulate the soc_ifc peripheral TRNG registers
     /// over the simulated SoC->Caliptra APB bus.
+    #[cfg(hw_rev = "2.1")]
     fn soc_ifc_trng(&mut self) -> caliptra_registers::soc_ifc_trng::RegisterBlock<Self::TMmio<'_>> {
         unsafe {
             caliptra_registers::soc_ifc_trng::RegisterBlock::new_with_mmio(
@@ -80,13 +83,14 @@ impl SocManager for CaliptraSoC {
 impl CaliptraSoC {
     pub fn new(
         soc_ifc_addr: Option<u32>,
-        soc_ifc_trng_addr: Option<u32>,
+        _soc_ifc_trng_addr: Option<u32>,
         soc_mbox_addr: Option<u32>,
     ) -> Self {
         CaliptraSoC {
             _private: (),
             soc_ifc_addr: soc_ifc_addr.unwrap_or(soc::SOC_IFC_REG_ADDR) as *mut u32,
-            soc_ifc_trng_addr: soc_ifc_trng_addr.unwrap_or(soc::SOC_IFC_REG_ADDR) as *mut u32,
+            #[cfg(hw_rev = "2.1")]
+            soc_ifc_trng_addr: _soc_ifc_trng_addr.unwrap_or(soc::SOC_IFC_REG_ADDR) as *mut u32,
             soc_mbox_addr: soc_mbox_addr.unwrap_or(mbox::MBOX_CSR_ADDR) as *mut u32,
         }
     }
@@ -646,6 +650,7 @@ mod tests {
         CaliptraSoC {
             _private: (),
             soc_ifc_addr: core::ptr::null_mut(),
+            #[cfg(hw_rev = "2.1")]
             soc_ifc_trng_addr: core::ptr::null_mut(),
             soc_mbox_addr: registers.as_mut_ptr(),
         }
