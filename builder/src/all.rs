@@ -1117,6 +1117,15 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
         .collect();
     test_roms.extend(feature_roms?);
 
+    // Keep matching binaries and ELFs in the firmware bundle so FPGA runners
+    // do not need a compiler to construct patches for the exact ROM under test.
+    if platform == "fpga"
+        && revision == caliptra_mcu_hw_revision::HardwareRevision::Latest
+        && shard_index == 0
+    {
+        test_roms.extend(build_fpga_rom_patch_test_pairs()?);
+    }
+
     let test_runtimes: Result<Vec<FeatureTestResource>> = maybe_par_iter(&separate_features)
         .map(|feature| {
             let target_dir = if cfg!(feature = "parallel-build")
@@ -1920,6 +1929,32 @@ mod tests {
             .all(|image| (0x1000..0x1_0000).contains(&image.image_id)));
         assert!(owner_images.iter().all(|image| image.image_id >= 0x1_0000));
     }
+}
+
+fn build_fpga_rom_patch_test_pairs() -> Result<Vec<(PathBuf, String)>> {
+    let mut pairs = Vec::new();
+    for (name, features) in [
+        ("default", None),
+        ("test-rom-patch-demo", Some("test-rom-patch-demo")),
+        ("test-rom-exception", Some("test-rom-exception")),
+        (
+            "test-rom-patch-demo+test-rom-exception",
+            Some("test-rom-patch-demo,test-rom-exception"),
+        ),
+        ("test-rom-patch-hw", Some("test-rom-patch-hw")),
+    ] {
+        let binary = crate::rom_build(&CaliptraBuildArgs {
+            platform: Some("fpga"),
+            features,
+            ..Default::default()
+        })?;
+        pairs.push((
+            binary.with_extension("elf"),
+            format!("rom-patch-tests/{name}.elf"),
+        ));
+        pairs.push((binary, format!("rom-patch-tests/{name}.bin")));
+    }
+    Ok(pairs)
 }
 
 // Helper function to retrieve the device UUID

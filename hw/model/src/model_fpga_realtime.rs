@@ -218,6 +218,8 @@ pub struct ModelFpgaRealtime {
     /// observe writes from step()/boot().
     state: Arc<EmulatorState>,
     next_spdm_readiness_poll_cycle: u64,
+    #[cfg(hw_rev = "latest")]
+    itrng_mode_checked: bool,
 }
 
 impl ModelFpgaRealtime {
@@ -271,6 +273,44 @@ impl ModelFpgaRealtime {
 
     pub fn set_subsystem_reset(&mut self, reset: bool) {
         self.base.set_subsystem_reset(reset);
+    }
+
+    /// Reset a stopped early-ROM probe without reading Core registers while
+    /// Core is still in reset. Call only after the probe reports completion.
+    #[cfg(hw_rev = "latest")]
+    pub fn reset_early_rom(&mut self, cold: bool) {
+        assert!(
+            !self
+                .base
+                .mmio
+                .mci()
+                .unwrap()
+                .regs()
+                .cptra_boot_go()
+                .read()
+                .go(),
+            "early-ROM reset requires Core to remain held in reset"
+        );
+        let wrapper = self.base.wrapper.clone();
+        let _pause = wrapper.pause_realtime();
+        self.base
+            .mmio
+            .mci()
+            .unwrap()
+            .regs()
+            .reset_request()
+            .write(|w| w.mcu_req(true));
+        std::thread::sleep(Duration::from_micros(10));
+        if cold {
+            self.base.set_subsystem_reset(true);
+            self.base.set_subsystem_reset(false);
+        } else {
+            self.base.set_cptra_ss_rst_b(false);
+            std::thread::sleep(Duration::from_millis(1));
+            self.base.set_cptra_ss_rst_b(true);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        self.itrng_mode_checked = false;
     }
 
     pub fn i3c_target_configured(&mut self) -> bool {
@@ -559,23 +599,34 @@ impl McuHwModel for ModelFpgaRealtime {
         // FPGA MCU tests publish no early SoC measurements. Wait for live Core
         // registers without delaying ROM-only tests.
         #[cfg(hw_rev = "latest")]
-        if self.base.mmio.caliptra_mmio().is_some()
-            && self
+        if self
+            .mci_boot_milestones()
+            .contains(McuBootMilestones::CPTRA_FUSES_WRITTEN)
+            && self.base.mmio.caliptra_mmio().is_some()
+        {
+            if !self.itrng_mode_checked {
+                self.base
+                    .check_itrng1_mode()
+                    .unwrap_or_else(|error| panic!("{error}"));
+                self.itrng_mode_checked = true;
+            }
+            if self
                 .base
                 .soc_ifc()
                 .cptra_flow_status()
                 .read()
                 .ready_for_mb_processing()
-            && !self.base.soc_ifc().stash_bank_status().read().end_stash()
-        {
-            self.base.assert_end_of_stash();
-            let status = self.base.soc_ifc().stash_bank_status().read();
-            assert!(
-                status.end_stash(),
-                "FPGA END_STASH notification did not latch: {:#010x}",
-                u32::from(status)
-            );
-            println!("[fpga-boot] END_STASH latched");
+                && !self.base.soc_ifc().stash_bank_status().read().end_stash()
+            {
+                self.base.assert_end_of_stash();
+                let status = self.base.soc_ifc().stash_bank_status().read();
+                assert!(
+                    status.end_stash(),
+                    "FPGA END_STASH notification did not latch: {:#010x}",
+                    u32::from(status)
+                );
+                println!("[fpga-boot] END_STASH latched");
+            }
         }
         self.handle_i3c();
         self.sync_spdm_responder_readiness();
@@ -760,8 +811,8 @@ impl McuHwModel for ModelFpgaRealtime {
         {
             println!("Taking subsystem out of reset");
             base.set_subsystem_reset(false);
-            // The base model skips this check while it holds the subsystem in reset.
-            base.check_itrng1_mode().map_err(|e| anyhow::anyhow!(e))?;
+            // Defer Core register reads until ROM has released Core and written
+            // its fuses. Negative ROM tests may stop before that point.
         }
 
         // In Manufacturing lifecycle, enable IDevID CSR generation by writing
@@ -775,7 +826,7 @@ impl McuHwModel for ModelFpgaRealtime {
             let mut timeout = true;
             while start.elapsed() < std::time::Duration::from_secs(5) {
                 let hw_flow = u32::from(base.mmio.mci().unwrap().regs().hw_flow_status().read());
-                if hw_flow >= MCU_BOOT_FSM_READY_FOR_FUSES {
+                if hw_flow & 0xf >= MCU_BOOT_FSM_READY_FOR_FUSES {
                     let ready = base.soc_ifc().cptra_flow_status().read().ready_for_fuses();
                     if ready {
                         timeout = false;
@@ -851,6 +902,8 @@ impl McuHwModel for ModelFpgaRealtime {
             usb_host_controller,
             state,
             next_spdm_readiness_poll_cycle: 0,
+            #[cfg(hw_rev = "latest")]
+            itrng_mode_checked: false,
         };
 
         // Set the FIPS zeroization PPD signal in the FPGA wrapper control
@@ -947,12 +1000,17 @@ impl McuHwModel for ModelFpgaRealtime {
             ];
             let start_cycle = self.cycle_count();
             self.step_until(|hw| {
-                hw.cycle_count() - start_cycle >= ROM_ONLY_WAIT_CYCLES
+                hw.mci_fw_fatal_error().is_some()
+                    || hw.cycle_count() - start_cycle >= ROM_ONLY_WAIT_CYCLES
                     || services_ready.contains(&hw.mci_boot_checkpoint())
                     || hw
                         .mci_boot_milestones()
                         .contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE)
             });
+            if self.mci_fw_fatal_error().is_some() {
+                self.base.recovery_started = false;
+                return Ok(());
+            }
             println!(
                 "ROM-only boot wait completed at cycle count {}, flow status {}",
                 self.cycle_count(),

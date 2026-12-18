@@ -308,8 +308,13 @@ jobs:
           sccache --show-stats
 
           mkdir -p /tmp/caliptra-binaries
-          tar -cvz -f /tmp/caliptra-binaries/caliptra-binaries.tar.gz \
-            all-fw.zip
+          if [ "${CALIPTRA_HW_REV}" = latest ]; then
+            tar -cvz -f /tmp/caliptra-binaries/caliptra-binaries.tar.gz \
+              all-fw.zip -C target/merged-fpga-fw rom-patch-tests
+          else
+            tar -cvz -f /tmp/caliptra-binaries/caliptra-binaries.tar.gz \
+              all-fw.zip
+          fi
 
           echo "Cross compiling test binaries"
           cargo xtask-fpga fpga build-test --configuration subsystem
@@ -410,6 +415,14 @@ jobs:
           export TEST_BIN=/tmp/caliptra-test-binaries
           export CPTRA_TEST_WORKSPACE=.
           export CPTRA_FIRMWARE_BUNDLE="${PWD}/all-fw.zip"
+          if [ "${CALIPTRA_HW_REV}" = latest ]; then
+            export CPTRA_ROM_PATCH_TEST_DIR="${PWD}/rom-patch-tests"
+            for name in default test-rom-patch-demo test-rom-exception \
+                test-rom-patch-demo+test-rom-exception test-rom-patch-hw; do
+              test -s "$CPTRA_ROM_PATCH_TEST_DIR/$name.bin"
+              test -s "$CPTRA_ROM_PATCH_TEST_DIR/$name.elf"
+            done
+          fi
 
           # Emit nextest metadata up front so test discovery is observable
           # even if the run itself fails.
@@ -420,6 +433,25 @@ jobs:
               --workspace-remap=. \
               --profile=nightly-ci \
               --message-format json > /tmp/nextest-list.json
+
+          if [ "${CALIPTRA_HW_REV}" = latest ]; then
+            cargo-nextest nextest list \
+                --cargo-metadata="${TEST_BIN}/target/nextest/cargo-metadata.json" \
+                --binaries-metadata="${TEST_BIN}/target/nextest/binaries-metadata.json" \
+                --target-dir-remap="${TEST_BIN}/target" \
+                --workspace-remap=. \
+                --profile=nightly-ci \
+                --color never \
+                -E 'package(caliptra-mcu-tests-integration) and test(rom::test_rom_patch_fpga::)' \
+                > /tmp/rom-patch-selected-tests.txt
+            cat /tmp/rom-patch-selected-tests.txt
+            selected=$(grep -Ec '^[[:space:]]+rom::test_rom_patch_fpga::[a-z0-9_]+$' \
+                /tmp/rom-patch-selected-tests.txt || true)
+            if [ "$selected" -ne 10 ]; then
+              echo "Expected 10 selected FPGA ROM patch tests, found $selected" >&2
+              exit 1
+            fi
+          fi
 
           # Run through xtask to keep the xtask FPGA flow exercised by CI;
           # the bootstrap step wrote `subsystem` into /dev/shm/fpga-config,
@@ -435,6 +467,7 @@ jobs:
           path: |
             /tmp/junit.xml
             /tmp/nextest-list.json
+            /tmp/rom-patch-selected-tests.txt
 
   test_artifacts:
     if: always()

@@ -12,8 +12,10 @@ mod test_otp_scramble_check;
 mod test_rom_hooks;
 #[cfg(not(feature = "fpga_realtime"))]
 mod test_rom_measurement;
-#[cfg(all(hw_capability = "rom-patching", not(feature = "fpga_realtime")))]
+#[cfg(hw_capability = "rom-patching")]
 mod test_rom_patch;
+#[cfg(all(hw_capability = "rom-patching", feature = "fpga_realtime"))]
+mod test_rom_patch_fpga;
 mod test_sw_digest_lock;
 mod test_vendor_key_policy;
 mod test_warm_reset;
