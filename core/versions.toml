@@ -5,4 +5,4 @@
 # through independent MCU runtime SVN enforcement (chipsalliance/caliptra-sw#4584).
 [versions]
 "2.1" = "757b7445b18483d624612f03b195cbff2b415963"
-latest = "98b6f3e3cbc5c16cda76c92f6a93728f4fe80064"
+latest = "2ffd1e8b4a5f0714bc0a3b2b97b69adb115fa8e7"
