@@ -364,7 +364,7 @@ pub mod test {
 
         /// Spawn test thread and run tests.
         pub fn run(
-            socket: MctpVdmSocket,
+            mut socket: MctpVdmSocket,
             debug_level: LevelFilter,
             caliptra_runtime_version: u32,
             core_capabilities: [u8; 16],
@@ -378,6 +378,9 @@ pub mod test {
 
                 // Initialize logger
                 let _ = SimpleLogger::new().with_level(debug_level).init();
+
+                // The runtime has started, so the first request needs no boot delay.
+                socket.set_boot_delay_ticks(0);
 
                 info!("Running MCTP VDM Command Tests");
                 let mut test = VdmCmdTest::new(socket, caliptra_runtime_version, core_capabilities);

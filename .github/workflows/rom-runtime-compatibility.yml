@@ -102,6 +102,7 @@ jobs:
     env:
       LABEL: ${{ matrix.label }}
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+      CURRENT_CORE_SHA: ${{ needs.resolve.outputs.core-sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -113,6 +114,9 @@ jobs:
           sudo apt-get update -qy
           sudo apt-get install -qy build-essential libclang-dev llvm pkg-config libssl-dev cmake
           rustup toolchain install "$RUSTUP_TOOLCHAIN" -c rust-src,llvm-tools,rustc-dev -t riscv32imc-unknown-none-elf
+      - name: Select pinned Caliptra 2.1 software for the current runtime
+        if: ${{ matrix.label == 'main-2.1' }}
+        run: CALIPTRA_HW_REV=latest cargo xtask switch-version "$CALIPTRA_HW_REV"
       - name: Build each selected image once without changing historical sources
         shell: bash
         run: |
@@ -223,9 +227,30 @@ jobs:
               cp "target/riscv32imc-unknown-none-elf/release/$mode.bin" output/
             done
             cp common/config/src/version.rs output/
+            rustc --edition=2021 --cfg "hw_rev=\"$CALIPTRA_HW_REV\"" -o target/compat-runtime-version - <<'RS'
+          #[path = "common/config/src/version.rs"]
+          mod version;
+
+          fn main() {
+              let packed = version::get_mcu_runtime_version();
+              println!("{}.{}.{}", packed >> 24, (packed >> 16) & 0xff, packed & 0xffff);
+          }
+          RS
+            target/compat-runtime-version > output/runtime-version.txt
             cp common/mcu-mbox/src/messages.rs output/
           fi
-          git diff --exit-code HEAD -- Cargo.lock rust-toolchain.toml
+          git diff --exit-code HEAD -- rust-toolchain.toml
+          if [ "$LABEL" = main-2.1 ]; then
+            actual_core_sha="$(git -C core/caliptra-sw rev-parse HEAD)"
+            if [ "$actual_core_sha" != "$CURRENT_CORE_SHA" ]; then
+              echo "Expected Caliptra 2.1 Core $CURRENT_CORE_SHA, found $actual_core_sha" >&2
+              exit 1
+            fi
+            cmp Cargo.lock core/locks/2.1/workspace.lock
+            cmp caliptra-util-host/Cargo.lock core/locks/2.1/util-host.lock
+          else
+            git diff --exit-code HEAD -- Cargo.lock
+          fi
           git submodule foreach --recursive 'git diff --exit-code HEAD --'
           python3 - <<'PY'
           import hashlib, json, os, pathlib, re
@@ -244,8 +269,8 @@ jobs:
           elif not os.environ["LABEL"].startswith("core"):
               data["embedded_configuration"] = {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
                   for pattern in ["*attestation_manifest.toml", "*soc_image_descriptors.toml"] for f in p.glob(pattern)}
-              text = (p/"version.rs").read_text()
-              data["version"] = ".".join(re.search(rf"MCU_RUNTIME_VERSION_{n}: u32 = (\d+);", text)[1] for n in ["MAJOR","MINOR","PATCH"])
+              data["version"] = (p/"runtime-version.txt").read_text().strip()
+              assert re.fullmatch(r"\d+\.\d+\.\d+", data["version"]), "Invalid runtime version"
               text = (p/"messages.rs").read_text()
               data["command_ids"] = {n: int(v.replace("_",""), 0) for n,v in re.findall(r"pub const (MC_\w+): Self = Self\((0x[0-9a-fA-F_]+|\d+)\);", text)}
               assert data["command_ids"], "No selected command IDs"
@@ -278,6 +303,8 @@ jobs:
           sudo apt-get install -qy build-essential libclang-dev llvm pkg-config libssl-dev cmake
           rustup toolchain install "$RUSTUP_TOOLCHAIN" -c rust-src,llvm-tools,rustc-dev -t riscv32imc-unknown-none-elf
           curl -LsSf https://get.nexte.st/0.9.118/linux | tar zxf - -C "$HOME/.cargo/bin"
+      - name: Select pinned Caliptra 2.1 software for the test archive
+        run: CALIPTRA_HW_REV=latest cargo xtask switch-version "$CALIPTRA_HW_REV"
       - uses: actions/download-artifact@v8
         with:
           pattern: compatibility-image-*

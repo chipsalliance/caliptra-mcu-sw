@@ -11,7 +11,7 @@ use zerocopy::IntoBytes;
 #[cfg(feature = "test-stress")]
 mod stress;
 #[cfg(feature = "test-stress")]
-pub use stress::UsbStressDriver;
+pub use stress::{UsbStressBuffers, UsbStressDriver};
 
 const PACKET_SIZE: usize = 64;
 const SETUP_OFFSET: usize = 0x100;
@@ -135,6 +135,8 @@ pub struct LpcipUsbDriver {
     connected: bool,
     status_only: bool,
     buffer_base: u32,
+    #[cfg(feature = "test-stress")]
+    nak_interrupts: u32,
 }
 
 impl LpcipUsbDriver {
@@ -148,6 +150,8 @@ impl LpcipUsbDriver {
             connected: false,
             status_only: false,
             buffer_base: 0,
+            #[cfg(feature = "test-stress")]
+            nak_interrupts: 0,
         }
     }
 
@@ -167,6 +171,10 @@ impl LpcipUsbDriver {
     /// Disconnect, initialize SRAM/ULPI, validate the reference PHY and wait for VBUS
     /// before asserting DCON. Errors leave Device 0 disconnected with its clock on.
     pub fn initialize(&mut self) -> Result<(), UsbError> {
+        #[cfg(feature = "test-stress")]
+        {
+            self.nak_interrupts = 0;
+        }
         if self.params.enable_logs {
             caliptra_mcu_romtime::println!(
                 "[usb] Initializing Device 0: hub={} force_full_speed={}",
@@ -323,6 +331,16 @@ impl LpcipUsbDriver {
     }
 
     fn command(&self, connected: bool, clear: u32) {
+        let nak_interrupts = {
+            #[cfg(feature = "test-stress")]
+            {
+                self.nak_interrupts
+            }
+            #[cfg(not(feature = "test-stress"))]
+            {
+                0
+            }
+        };
         self.params.registers.dev0_csr_devcmdstat.set(
             KEEP_CLOCK
                 | u32::from(self.address)
@@ -336,6 +354,7 @@ impl LpcipUsbDriver {
                 } else {
                     0
                 }
+                | nak_interrupts
                 | clear,
         );
     }
@@ -581,6 +600,15 @@ impl LpcipUsbDriver {
                 );
             }
             return Ok(UsbPoll::BusReset);
+        }
+        // SETUP is also asserted for hardware-owned OCP traffic. Only EP0 OUT
+        // INTSTAT hands it to firmware; leave EP0 buffers and SETUP untouched otherwise.
+        if command & DevcmdstatT::Setup::SET.value != 0
+            && self.params.registers.dev0_csr_intstat.get()
+                & usb_combo::bits::IntstatT::Ep0out::SET.value
+                == 0
+        {
+            return Ok(UsbPoll::Idle);
         }
         // A new SETUP may arrive after the previous status ACK but before polling.
         // Only an IN-completion interrupt proves that the deferred action committed.

@@ -98,6 +98,7 @@ pub struct ModelEmulated {
     otp_partitions: Rc<RefCell<Vec<u8>>>,
     otp_dai_log: Option<Rc<RefCell<Vec<String>>>>,
     mci_regs: Rc<RefCell<caliptra_emu_periph::mci::MciRegs>>,
+    mci_hw_error_fatal: Rc<Cell<u32>>,
     mcu_mailbox0: caliptra_mcu_emulator_periph::McuMailbox0Internal,
     mcu_mailbox1: caliptra_mcu_emulator_periph::McuMailbox0Internal,
     mcu_mbox_axi_user: u32,
@@ -115,7 +116,7 @@ pub struct ModelEmulated {
     /// (via spawn_with_emulator_state) observe writes from step()/boot().
     state: Arc<EmulatorState>,
     #[cfg(not(target_arch = "wasm32"))]
-    _flash_storage: tempfile::TempDir,
+    flash_storage: tempfile::TempDir,
 }
 
 fn hash_slice(slice: &[u8]) -> u64 {
@@ -451,6 +452,7 @@ impl McuHwModel for ModelEmulated {
             Rc::new(Cell::new(true)),
         );
         mci.set_fips_zeroization_cmd(fips_zeroization_cmd);
+        let mci_hw_error_fatal = mci.hw_error_fatal_handle();
 
         let usb_periph = caliptra_mcu_emulator_periph::UsbDevPeriph::new();
         let usb_host_controller = usb_periph.host_controller();
@@ -644,6 +646,7 @@ impl McuHwModel for ModelEmulated {
             otp_partitions,
             otp_dai_log,
             mci_regs,
+            mci_hw_error_fatal,
             mcu_mailbox0,
             mcu_mailbox1,
             mcu_mbox_axi_user: DEFAULT_MCU_MBOX_AXI_PAUSER,
@@ -656,7 +659,7 @@ impl McuHwModel for ModelEmulated {
             lpcip_usb_hub_host_controller,
             state,
             #[cfg(not(target_arch = "wasm32"))]
-            _flash_storage: flash_storage,
+            flash_storage,
         };
         // Turn tracing on if the trace path was set
         m.tracing_hint(true);
@@ -855,6 +858,12 @@ impl McuHwModel for ModelEmulated {
         Ok(())
     }
 
+    fn inject_mci_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        self.mci_hw_error_fatal
+            .set(self.mci_hw_error_fatal.get() | mask);
+        Ok(())
+    }
+
     fn read_dot_flash(&self) -> Vec<u8> {
         self.dot_flash.borrow().data().to_vec()
     }
@@ -938,6 +947,11 @@ impl McuHwModel for ModelEmulated {
 }
 
 impl ModelEmulated {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_primary_flash(&self) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.flash_storage.path().join("primary_flash"))
+    }
+
     /// Emulator-only handle for deterministic I3C target fault scenarios.
     pub fn i3c_target(&self) -> caliptra_mcu_emulator_periph::I3cTarget {
         self.i3c_controller
@@ -1074,6 +1088,7 @@ impl SocManager for &mut ModelEmulated {
     }
 
     const SOC_IFC_ADDR: u32 = 0x3003_0000;
+    #[cfg(hw_rev = "2.1")]
     const SOC_IFC_TRNG_ADDR: u32 = 0x3003_0000;
     const SOC_MBOX_ADDR: u32 = 0x3002_0000;
 

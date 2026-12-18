@@ -260,6 +260,9 @@ impl ImageDownloadRequest {
     }
 }
 
+/// Maximum ImageChunk payload size shared by the MCU ROM and the boot source provider.
+pub const MAX_IMAGE_CHUNK_SIZE: usize = 1024;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct ImageChunkHeader {

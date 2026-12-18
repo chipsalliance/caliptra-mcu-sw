@@ -391,6 +391,7 @@ pub unsafe extern "C" fn emulator_init(
         lc_offset: convert_optional_offset_size(config.lc_offset),
         lc_size: convert_optional_offset_size(config.lc_size),
         fuse_soc_manifest_svn: convert_optional_offset_size(config.fuse_soc_manifest_svn),
+        fuse_mcu_runtime_svn: None,
         fuse_soc_manifest_max_svn: convert_optional_offset_size(config.fuse_soc_manifest_max_svn),
         fuse_vendor_hashes_prod_partition: convert_optional_c_string(
             config.fuse_vendor_hashes_prod_partition,

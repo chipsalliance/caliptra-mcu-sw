@@ -174,6 +174,11 @@ const FEATURE_VARIANT_TESTS: &[FeatureVariantTest] = &[
         features: "mcu-caliptra-api/ocp-lock",
         latest_only: false,
     },
+    FeatureVariantTest {
+        packages: &["caliptra-mcu-rom-common"],
+        features: "caliptra-mcu-rom-common/network-boot",
+        latest_only: false,
+    },
 ];
 
 pub(crate) fn feature_variant_tests() -> Result<()> {

@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Result};
+use caliptra_mcu_hw_revision::Capability;
 use caliptra_mcu_tbf_header::TbfHeader;
 
 use crate::manifest::RuntimeVariant;
@@ -23,10 +24,20 @@ use crate::{
 };
 
 // The OBJCOPY flags to produce smaller binaries when translating to binary format.
-const ROM_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all";
+// `.patch_funcs` is linked at its patch SRAM address so the builder can read it from the ELF; it is
+// not part of the ROM image.
+const ROM_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all --remove-section=.patch_funcs";
 const KERNEL_OBJCOPY_FLAGS: &str =
     "--strip-sections --strip-all --remove-section .apps --remove-section .attributes";
 const APP_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all";
+
+/// Extra rustc flags for a ROM built for a hardware revision with the `rom-patching` capability.
+///
+/// `-align-all-functions=2` gives every function compiled from source a 4-byte aligned entry, so
+/// the NA4 PMP entry that redirects a patched function covers exactly the function's first
+/// instruction word. The precompiled `compiler_builtins` functions (`memcpy`, `memmove`, `memset`,
+/// `memcmp`) stay 2-byte aligned, so a patch builder must refuse them as targets.
+const ROM_PATCHING_RUSTFLAGS: &str = "-Cllvm-args=-align-all-functions=2";
 const RUNTIME_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all";
 
 fn user_app_defmt_log_level(features: &Option<String>) -> Option<&'static str> {
@@ -43,6 +54,44 @@ fn user_app_defmt_log_level(features: &Option<String>) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Returns the environment variable and value that add `flags` to the rustflags for `tuple`.
+///
+/// Cargo takes rustflags from the first source that is set: `CARGO_ENCODED_RUSTFLAGS`, then
+/// `RUSTFLAGS`, then `CARGO_TARGET_<TRIPLE>_RUSTFLAGS`. A variable counts as set even when it is
+/// empty, and Cargo then ignores the later ones, so the flags are appended to the
+/// highest-precedence variable that is set. `env` looks up an environment variable.
+fn merged_rustflags(
+    tuple: &str,
+    flags: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> (String, String) {
+    // Appends `extra` to `existing`, with no separator when `existing` is empty.
+    let append = |existing: String, sep: &str, extra: &str| {
+        if existing.is_empty() {
+            extra.to_string()
+        } else {
+            format!("{existing}{sep}{extra}")
+        }
+    };
+    if let Some(existing) = env("CARGO_ENCODED_RUSTFLAGS") {
+        // Encoded flags are separated by 0x1f, so each flag in `flags` is one entry.
+        let extra = flags.split_whitespace().collect::<Vec<_>>().join("\x1f");
+        return (
+            "CARGO_ENCODED_RUSTFLAGS".to_string(),
+            append(existing, "\x1f", &extra),
+        );
+    }
+    if let Some(existing) = env("RUSTFLAGS") {
+        return ("RUSTFLAGS".to_string(), append(existing, " ", flags));
+    }
+    let var = format!(
+        "CARGO_TARGET_{}_RUSTFLAGS",
+        tuple.to_uppercase().replace(['-', '.'], "_")
+    );
+    let value = append(env(&var).unwrap_or_default(), " ", flags);
+    (var, value)
 }
 
 /// A pairing of application name to the linker script it should be built with.
@@ -301,6 +350,20 @@ impl<'a> BuildPass<'a> {
             cmd.arg("--features").arg(f);
         }
 
+        let is_rom = self
+            .manifest
+            .rom
+            .as_ref()
+            .is_some_and(|rom| rom.name == app.name);
+        if is_rom && revision.supports(Capability::RomPatching) {
+            let (var, value) = merged_rustflags(
+                &self.manifest.platform.tuple,
+                ROM_PATCHING_RUSTFLAGS,
+                |name| std::env::var(name).ok(),
+            );
+            cmd.env(var, value);
+        }
+
         if app.name == "user-app" {
             if let Some(level) = user_app_defmt_log_level(features) {
                 cmd.env("DEFMT_LOG", level);
@@ -335,5 +398,76 @@ impl<'a> BuildPass<'a> {
             elf,
             binary,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TUPLE: &str = "riscv32imc-unknown-none-elf";
+    const FLAGS: &str = ROM_PATCHING_RUSTFLAGS;
+
+    fn merge(vars: &[(&str, &str)]) -> (String, String) {
+        merged_rustflags(TUPLE, FLAGS, |name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn rustflags_target_variable_when_nothing_else_is_set() {
+        assert_eq!(
+            merge(&[]),
+            (
+                "CARGO_TARGET_RISCV32IMC_UNKNOWN_NONE_ELF_RUSTFLAGS".into(),
+                FLAGS.into()
+            )
+        );
+        assert_eq!(
+            merge(&[(
+                "CARGO_TARGET_RISCV32IMC_UNKNOWN_NONE_ELF_RUSTFLAGS",
+                "-Cfoo"
+            )])
+            .1,
+            format!("-Cfoo {FLAGS}")
+        );
+    }
+
+    #[test]
+    fn rustflags_variable_wins_over_target_variable() {
+        let vars = [
+            ("RUSTFLAGS", "-Cbar"),
+            (
+                "CARGO_TARGET_RISCV32IMC_UNKNOWN_NONE_ELF_RUSTFLAGS",
+                "-Cfoo",
+            ),
+        ];
+        assert_eq!(merge(&vars), ("RUSTFLAGS".into(), format!("-Cbar {FLAGS}")));
+        // Cargo uses an empty `RUSTFLAGS` too, so the flags must go there.
+        assert_eq!(
+            merge(&[("RUSTFLAGS", "")]),
+            ("RUSTFLAGS".into(), FLAGS.into())
+        );
+        assert_eq!(
+            merge(&[("CARGO_ENCODED_RUSTFLAGS", "")]),
+            ("CARGO_ENCODED_RUSTFLAGS".into(), FLAGS.into())
+        );
+    }
+
+    #[test]
+    fn encoded_rustflags_win_and_use_unit_separator() {
+        let vars = [
+            ("CARGO_ENCODED_RUSTFLAGS", "-Cbar\x1f-Cbaz"),
+            ("RUSTFLAGS", "-Cfoo"),
+        ];
+        assert_eq!(
+            merge(&vars),
+            (
+                "CARGO_ENCODED_RUSTFLAGS".into(),
+                format!("-Cbar\x1f-Cbaz\x1f{FLAGS}")
+            )
+        );
     }
 }

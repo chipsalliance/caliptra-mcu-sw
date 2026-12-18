@@ -464,6 +464,15 @@ pub trait McuHwModel {
         );
     }
 
+    /// Latch MCI `HW_ERROR_FATAL` bits (`mci_pwrgood` domain) for ROM response
+    /// tests. Models without fault-injection support return an error.
+    fn inject_mci_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        bail!(
+            "MCI hardware-fatal injection {mask:#x} is unsupported by {}",
+            self.type_name()
+        );
+    }
+
     fn read_dot_flash(&self) -> Vec<u8>;
     fn write_dot_flash(&mut self, data: &[u8]) -> Result<()>;
 

@@ -890,6 +890,7 @@ fn main() {
                 signing_request,
                 key_paths,
                 svn,
+                mcu_runtime_svn,
             } => auth_manifest::create(
                 images,
                 mcu_image,
@@ -897,6 +898,7 @@ fn main() {
                 signing_request.as_deref(),
                 key_paths,
                 *svn,
+                *mcu_runtime_svn,
             ),
             AuthManifestCommands::AttachSignatures {
                 unsigned_manifest,

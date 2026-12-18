@@ -14,7 +14,7 @@ Abstract:
 
 use crate::{err_code, fatal_error};
 use caliptra_api::mailbox::{
-    CmShaFinalResp, CmShaInitResp, CommandId, CMB_SHA_CONTEXT_SIZE, MAX_CMB_DATA_SIZE,
+    CmShaInitResp, CommandId, MailboxRespHeaderVarSize, CMB_SHA_CONTEXT_SIZE, MAX_CMB_DATA_SIZE,
 };
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_romtime::{CaliptraSoC, HexWord};
@@ -110,7 +110,7 @@ fn cm_sha_init(
     }
 
     let mut resp_buf = [0u8; core::mem::size_of::<CmShaInitResp>()];
-    if let Err(err) = soc_manager.finish_mailbox_resp_bytes(&mut resp_buf) {
+    if let Err(err) = soc_manager.finish_mailbox_resp_bytes_exact(&mut resp_buf) {
         caliptra_mcu_romtime::println!(
             "[mcu-rom] CM_SHA_INIT finish error: {}",
             HexWord(err_code(&err))
@@ -161,7 +161,7 @@ fn cm_sha_update(
     }
 
     let mut resp_buf = [0u8; core::mem::size_of::<CmShaInitResp>()];
-    if let Err(err) = soc_manager.finish_mailbox_resp_bytes(&mut resp_buf) {
+    if let Err(err) = soc_manager.finish_mailbox_resp_bytes_exact(&mut resp_buf) {
         caliptra_mcu_romtime::println!(
             "[mcu-rom] CM_SHA_UPDATE finish error: {}",
             HexWord(err_code(&err))
@@ -209,8 +209,8 @@ fn cm_sha_final(
         fatal_error(McuError::ROM_COLD_BOOT_ROM_DIGEST_MISMATCH);
     }
 
-    let mut resp_buf = [0u8; core::mem::size_of::<CmShaFinalResp>()];
-    if let Err(err) = soc_manager.finish_mailbox_resp_bytes(&mut resp_buf) {
+    let mut resp_buf = [0u8; core::mem::size_of::<MailboxRespHeaderVarSize>() + 48];
+    if let Err(err) = soc_manager.finish_mailbox_resp_bytes_exact(&mut resp_buf) {
         caliptra_mcu_romtime::println!(
             "[mcu-rom] CM_SHA_FINAL finish error: {}",
             HexWord(err_code(&err))
@@ -218,7 +218,12 @@ fn cm_sha_final(
         fatal_error(McuError::ROM_COLD_BOOT_ROM_DIGEST_MISMATCH);
     }
 
-    // CmShaFinalResp: hdr(8) + data_len(4) + hash(64)
+    if u32::from_le_bytes([resp_buf[8], resp_buf[9], resp_buf[10], resp_buf[11]]) != 48 {
+        caliptra_mcu_romtime::println!("[mcu-rom] CM_SHA_FINAL invalid digest length");
+        fatal_error(McuError::ROM_COLD_BOOT_ROM_DIGEST_MISMATCH);
+    }
+
+    // SHA-384 response: hdr(8) + data_len(4) + hash(48)
     let mut digest = [0u8; 48];
     match resp_buf.get(12..12 + 48) {
         Some(src) => digest.copy_from_slice(src),

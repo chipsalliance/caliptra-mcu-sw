@@ -47,6 +47,8 @@ mod test {
     #[test]
     fn test_numeric_svn_fuse_handoff() {
         use caliptra_api::SocManager;
+        #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+        use caliptra_mcu_registers_generated::fuses::OTP_MCU_RUNTIME_SVN;
         use caliptra_mcu_registers_generated::fuses::{
             OTP_CPTRA_CORE_SOC_MANIFEST_MAX_SVN, OWNER_SOC_MANIFEST_MIN_SVN,
         };
@@ -55,11 +57,19 @@ mod test {
         lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let soc_bitmap = (u128::MAX >> 31).to_le_bytes();
+        #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+        let mcu_bitmap = ((1u128 << 52) | 0b101).to_le_bytes();
         let owner_bitmap = ((1u64 << 63) | 0b1010).to_le_bytes();
         let mut otp =
             vec![0; OWNER_SOC_MANIFEST_MIN_SVN.byte_offset + OWNER_SOC_MANIFEST_MIN_SVN.byte_size];
         let soc_start = OTP_CPTRA_CORE_SOC_MANIFEST_SVN.byte_offset;
         otp[soc_start..soc_start + soc_bitmap.len()].copy_from_slice(&soc_bitmap);
+        #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+        let mcu_start = {
+            let start = OTP_MCU_RUNTIME_SVN.byte_offset;
+            otp[start..start + mcu_bitmap.len()].copy_from_slice(&mcu_bitmap);
+            start
+        };
         let owner_start = OWNER_SOC_MANIFEST_MIN_SVN.byte_offset;
         otp[owner_start..owner_start + owner_bitmap.len()].copy_from_slice(&owner_bitmap);
         let runtime_start = OTP_CPTRA_CORE_RUNTIME_SVN.byte_offset;
@@ -111,7 +121,15 @@ mod test {
             let mut soc_manager = hw.caliptra_soc_manager();
             let soc_ifc = soc_manager.soc_ifc();
             assert!(soc_ifc.cptra_fuse_wr_done().read().done());
-            assert_eq!(soc_ifc.fuse_soc_manifest_svn().read(), [97, 0, 3, 0]);
+            let expected_mcu_svn = if cfg!(hw_capability = "mcu-rt-svn-fuse") {
+                53
+            } else {
+                0
+            };
+            assert_eq!(
+                soc_ifc.fuse_soc_manifest_svn().read(),
+                [97, expected_mcu_svn, 3, 0]
+            );
             assert_eq!(soc_ifc.fuse_runtime_svn().read(), [7, 0, 0, 0]);
             assert_eq!(
                 soc_ifc.fuse_soc_manifest_max_svn().read().svn(),
@@ -138,6 +156,8 @@ mod test {
         }
         let otp = hw.read_otp_memory();
         assert_eq!(&otp[soc_start..soc_start + soc_bitmap.len()], &soc_bitmap);
+        #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+        assert_eq!(&otp[mcu_start..mcu_start + mcu_bitmap.len()], &mcu_bitmap);
         assert_eq!(
             &otp[owner_start..owner_start + owner_bitmap.len()],
             &owner_bitmap

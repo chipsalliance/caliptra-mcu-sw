@@ -77,6 +77,14 @@ impl MctpVdmSocket {
         }
     }
 
+    /// Sets the delay before the first request, in emulator ticks.
+    ///
+    /// The default covers a boot from reset. A caller that has already waited for the
+    /// runtime to start can use a shorter delay.
+    pub fn set_boot_delay_ticks(&mut self, ticks: u32) {
+        self.mctp_util.set_boot_delay_ticks(ticks);
+    }
+
     /// Send a VDM request and receive the response.
     ///
     /// The request should contain the full VDM payload (header + data).

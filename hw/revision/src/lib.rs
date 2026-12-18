@@ -10,11 +10,13 @@ pub const DEFAULT: HardwareRevision = HardwareRevision::Latest;
 pub enum Capability {
     UsbSupport,
     RecoveryInterfaceSelect,
+    MciBootFsmError,
     OwnerPkHashMailbox,
     OwnerPkHashRegisters,
     MboxTargetDone,
     MboxStatusCompletion,
     NumericSvnFloors,
+    McuRtSvnFuse,
     NamedSocIfcConfig,
     DedicatedItrngConfig,
     VendorPkHashLockMasks,
@@ -26,11 +28,13 @@ impl Capability {
     pub const ALL: &'static [Self] = &[
         Self::UsbSupport,
         Self::RecoveryInterfaceSelect,
+        Self::MciBootFsmError,
         Self::OwnerPkHashMailbox,
         Self::OwnerPkHashRegisters,
         Self::MboxTargetDone,
         Self::MboxStatusCompletion,
         Self::NumericSvnFloors,
+        Self::McuRtSvnFuse,
         Self::NamedSocIfcConfig,
         Self::DedicatedItrngConfig,
         Self::VendorPkHashLockMasks,
@@ -42,11 +46,13 @@ impl Capability {
         match self {
             Self::UsbSupport => "usb-support",
             Self::RecoveryInterfaceSelect => "recovery-interface-select",
+            Self::MciBootFsmError => "mci-boot-fsm-error",
             Self::OwnerPkHashMailbox => "owner-pk-hash-mailbox",
             Self::OwnerPkHashRegisters => "owner-pk-hash-registers",
             Self::MboxTargetDone => "mbox-target-done",
             Self::MboxStatusCompletion => "mbox-status-completion",
             Self::NumericSvnFloors => "numeric-svn-floors",
+            Self::McuRtSvnFuse => "mcu-rt-svn-fuse",
             Self::NamedSocIfcConfig => "named-soc-ifc-config",
             Self::DedicatedItrngConfig => "dedicated-itrng-config",
             Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
@@ -73,9 +79,11 @@ impl HardwareRevision {
             Self::Latest => &[
                 Capability::UsbSupport,
                 Capability::RecoveryInterfaceSelect,
+                Capability::MciBootFsmError,
                 Capability::OwnerPkHashRegisters,
                 Capability::MboxStatusCompletion,
                 Capability::NumericSvnFloors,
+                Capability::McuRtSvnFuse,
                 Capability::NamedSocIfcConfig,
                 Capability::DedicatedItrngConfig,
                 Capability::VendorPkHashLockMasks,
@@ -221,9 +229,11 @@ mod tests {
             &[
                 UsbSupport,
                 RecoveryInterfaceSelect,
+                MciBootFsmError,
                 OwnerPkHashRegisters,
                 MboxStatusCompletion,
                 NumericSvnFloors,
+                McuRtSvnFuse,
                 NamedSocIfcConfig,
                 DedicatedItrngConfig,
                 VendorPkHashLockMasks,
@@ -231,6 +241,10 @@ mod tests {
             ]
         );
         for revision in [HardwareRevision::V2_1, HardwareRevision::Latest] {
+            assert_eq!(
+                revision.supports(MciBootFsmError),
+                revision == HardwareRevision::Latest
+            );
             assert_ne!(
                 revision.supports(OwnerPkHashMailbox),
                 revision.supports(OwnerPkHashRegisters)
@@ -241,6 +255,10 @@ mod tests {
             );
             assert_eq!(
                 revision.supports(NumericSvnFloors),
+                revision == HardwareRevision::Latest
+            );
+            assert_eq!(
+                revision.supports(McuRtSvnFuse),
                 revision == HardwareRevision::Latest
             );
             assert_eq!(

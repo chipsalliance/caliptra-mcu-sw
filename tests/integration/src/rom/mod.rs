@@ -5,11 +5,15 @@ mod test_hitless_update;
 #[cfg(hw_capability = "rom-i3c-dot-recovery")]
 mod test_i3c_services;
 mod test_lc_ctrl;
+#[cfg(all(not(feature = "fpga_realtime"), hw_capability = "mci-boot-fsm-error"))]
+mod test_mci_boot_fsm_error;
 mod test_otp_blank_check;
 mod test_otp_scramble_check;
 mod test_rom_hooks;
 #[cfg(not(feature = "fpga_realtime"))]
 mod test_rom_measurement;
+#[cfg(all(hw_capability = "rom-patching", not(feature = "fpga_realtime")))]
+mod test_rom_patch;
 mod test_sw_digest_lock;
 mod test_vendor_key_policy;
 mod test_warm_reset;

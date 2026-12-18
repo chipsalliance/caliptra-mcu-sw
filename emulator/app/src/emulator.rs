@@ -326,6 +326,9 @@ pub struct EmulatorArgs {
     /// SoC Manifest SVN Fuse Value
     #[arg(long, value_parser=maybe_hex::<u32>)]
     pub fuse_soc_manifest_svn: Option<u32>,
+    /// MCU Runtime SVN Fuse Value (0..=128)
+    #[arg(long, value_parser=maybe_hex::<u32>)]
+    pub fuse_mcu_runtime_svn: Option<u32>,
     #[arg(long, value_parser=maybe_hex::<u32>)]
     /// Soc Manifest Max SVN Fuse Value
     pub fuse_soc_manifest_max_svn: Option<u32>,
@@ -1047,6 +1050,20 @@ impl Emulator {
         // The lifecycle state was already resolved above from fuses or CLI arg.
         let lc = LcCtrl::with_state(lc_state_index, lc_transition_cnt);
 
+        let fuse_mcu_runtime_svn = cli
+            .fuse_mcu_runtime_svn
+            .map(|v| {
+                if v > 128 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("MCU runtime SVN fuse {} exceeds maximum 128", v),
+                    ))
+                } else {
+                    Ok(v as u8)
+                }
+            })
+            .transpose()?;
+
         let otp = Otp::new(
             &clock.clone(),
             OtpArgs {
@@ -1055,6 +1072,7 @@ impl Emulator {
                 vendor_pk_hash,
                 vendor_pqc_type: Some(cli.vendor_pqc_type),
                 soc_manifest_svn: cli.fuse_soc_manifest_svn.map(|v| v as u8),
+                mcu_runtime_svn: fuse_mcu_runtime_svn,
                 soc_manifest_max_svn: cli.fuse_soc_manifest_max_svn.map(|v| v as u8),
                 vendor_hashes_prod_partition: fuse_vendor_hashes_prod_partition,
                 vendor_test_partition: fuse_vendor_test_partition,

@@ -49,7 +49,7 @@ mod test_owner_stable_key;
 mod test_pldm_fw_update;
 mod test_pmp_rom_patching;
 mod test_raw_lifecycle_boot;
-#[cfg(all(test, not(feature = "fpga_realtime")))]
+#[cfg(all(test, not(feature = "fpga_realtime"), not(target_arch = "wasm32")))]
 mod test_rom_runtime_compatibility;
 mod test_soc_boot;
 mod test_svn_manifest;
@@ -81,6 +81,7 @@ mod test {
     use caliptra_mcu_emulator_periph::TapDevice;
     use caliptra_mcu_hw_model::{DefaultHwModel, Fuses, InitParams, McuHwModel, McuManager};
     use caliptra_mcu_testing_common::{i3c::DynamicI3cAddress, DeviceLifecycle, EmulatorState};
+    use caliptra_ureg::MmioMut;
     use random_port::PortPicker;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::AtomicU32;
@@ -160,6 +161,10 @@ mod test {
         pub example_app: bool,
         /// Cargo profile to use for a from-source runtime build.
         pub profile: Option<&'a str>,
+        /// `(address, bytes)` pairs written over the model's bus after the model
+        /// is created and before it boots, e.g. a ROM patch blob in staging SRAM
+        /// or a preloaded MCI ROM Patch SRAM. Each length must be a multiple of 4.
+        pub sram_preload: Vec<(u32, Vec<u8>)>,
         /// Override the Caliptra firmware SVN. Forces a from-source
         /// Caliptra FW + SoC manifest build (ignoring any prebuilt
         /// Caliptra FW) so the reported `FW_INFO.fw_svn` is known. Only
@@ -209,6 +214,7 @@ mod test {
                 seeded_log_entries: None,
                 example_app: false,
                 profile: None,
+                sram_preload: Vec::new(),
                 caliptra_svn: None,
                 unprovisioned_idevid_otp: false,
                 capture_mcu_exit: false,
@@ -302,7 +308,7 @@ mod test {
         }
     }
 
-    fn compile_rom(feature: &str) -> PathBuf {
+    pub(crate) fn compile_rom(feature: &str) -> PathBuf {
         let requested_feature = feature;
         let feature = if TEST_HW_REVISION == "2.1.0" {
             if feature.is_empty() {
@@ -987,7 +993,7 @@ mod test {
             params.seeded_log_entries,
         );
 
-        caliptra_mcu_hw_model::new(InitParams {
+        let mut hw = caliptra_mcu_hw_model::new_unbooted(InitParams {
             fuses: Fuses {
                 fuse_pqc_key_type: params.vendor_pqc_type.map(|t| t as u32).unwrap_or(0),
                 vendor_pk_hash,
@@ -1028,7 +1034,28 @@ mod test {
             capture_mcu_exit: params.capture_mcu_exit,
             ..Default::default()
         })
-        .unwrap()
+        .unwrap();
+        for (addr, bytes) in &params.sram_preload {
+            write_words(&mut hw, *addr, bytes);
+        }
+        hw.boot().unwrap();
+        hw
+    }
+
+    /// Writes `bytes` as 32-bit words at bus address `addr` (staging SRAM, MCI ROM Patch SRAM,
+    /// ...).
+    pub(crate) fn write_words(hw: &mut DefaultHwModel, addr: u32, bytes: &[u8]) {
+        assert!(
+            bytes.len().is_multiple_of(4),
+            "SRAM preload must be whole words"
+        );
+        let mut mcu = hw.mcu_manager();
+        let mmio = mcu.mmio_mut();
+        for (i, word) in bytes.chunks_exact(4).enumerate() {
+            let word = u32::from_le_bytes(word.try_into().unwrap());
+            // SAFETY: the model's bus decodes the address.
+            unsafe { mmio.write_volatile((addr as usize + i * 4) as *mut u32, word) };
+        }
     }
 
     pub(crate) fn write_valid_partition_table_for_runtime_flash_load(flash: &mut Vec<u8>) {
@@ -1118,6 +1145,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
     ) -> i32 {
@@ -1135,6 +1163,7 @@ mod test {
             caliptra_builder,
             hw_revision,
             fuse_soc_manifest_svn,
+            fuse_mcu_runtime_svn,
             fuse_soc_manifest_max_svn,
             fuse_vendor_test_partition,
         );
@@ -1157,6 +1186,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
     ) -> Command {
@@ -1353,6 +1383,13 @@ mod test {
                 emulator_args.extend([
                     "--fuse-soc-manifest-svn".to_string(),
                     soc_manifest_svn.to_string(),
+                ]);
+            }
+
+            if let Some(mcu_runtime_svn) = fuse_mcu_runtime_svn {
+                emulator_args.extend([
+                    "--fuse-mcu-runtime-svn".to_string(),
+                    mcu_runtime_svn.to_string(),
                 ]);
             }
 
@@ -1584,6 +1621,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
         primary_flash_file: Option<tempfile::NamedTempFile>,
@@ -1607,6 +1645,7 @@ mod test {
             caliptra_builder,
             hw_revision,
             fuse_soc_manifest_svn,
+            fuse_mcu_runtime_svn,
             fuse_soc_manifest_max_svn,
             fuse_vendor_test_partition,
         );
@@ -1747,6 +1786,7 @@ mod test {
             secondary_flash_path,
             Some(caliptra_builder),
             Some("2.1.0".to_string()),
+            None,
             None,
             None,
             None,
@@ -1934,6 +1974,7 @@ mod test {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(0, test);
 
@@ -1944,7 +1985,22 @@ mod test {
         lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Starts the flash service with the ECC and ML-DSA IDevID certificates in the external
+    /// OTP partition.
     pub fn run_imaginary_flash_controller_service(hw: &mut DefaultHwModel) {
+        start_imaginary_flash_controller_service(hw, true)
+    }
+
+    /// Starts the flash service with an erased external OTP partition.
+    ///
+    /// For tests that do not use the IDevID certificates. When the certificates are present
+    /// the runtime reads them at start with one flash page request per word, about 2,000
+    /// requests.
+    pub fn run_imaginary_flash_controller_service_without_idevid_certs(hw: &mut DefaultHwModel) {
+        start_imaginary_flash_controller_service(hw, false)
+    }
+
+    fn start_imaginary_flash_controller_service(hw: &mut DefaultHwModel, seed_idevid_certs: bool) {
         #[cfg(feature = "fpga_realtime")]
         {
             use crate::test::{
@@ -1952,8 +2008,8 @@ mod test {
             };
             let primary_flash_initial_contents = build_primary_flash_initial_contents(
                 hw.primary_flash_initial_contents().map(Vec::from),
-                Some(&ECC_DEVID_CERT_DER),
-                Some(&MLDSA_IDEVID_CERT),
+                seed_idevid_certs.then_some(&ECC_DEVID_CERT_DER[..]),
+                seed_idevid_certs.then_some(&MLDSA_IDEVID_CERT[..]),
                 None,
             );
             let mci_ptr = hw.base.mmio.mci().unwrap().ptr as u64;
@@ -1964,7 +2020,8 @@ mod test {
         }
         #[cfg(not(feature = "fpga_realtime"))]
         {
-            let _ = hw; // suppress unused variable warning
+            // The emulator's flash is part of the model.
+            let _ = (hw, seed_idevid_certs);
         }
     }
 
@@ -2056,6 +2113,7 @@ mod test {
             None,
             None,
             None,
+            None,
         )
         .arg("--flash-storage-dir")
         .arg(flash_storage.path())
@@ -2118,6 +2176,7 @@ mod test {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(0, test);
 
@@ -2147,6 +2206,7 @@ mod test {
             None,
             None,
             caliptra_builder,
+            None,
             None,
             None,
             None,
@@ -2197,6 +2257,7 @@ mod test {
             i3c_port,
             true,
             DeviceLifecycle::Production,
+            None,
             None,
             None,
             None,
