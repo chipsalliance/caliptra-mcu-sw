@@ -3,7 +3,7 @@
 use anyhow::{anyhow, bail, Result};
 use caliptra_mcu_builder::PROJECT_ROOT;
 use caliptra_mcu_fusegen::{HEADER_PREFIX, HEADER_SUFFIX};
-use caliptra_mcu_hw_revision::HardwareRevision;
+use caliptra_mcu_hw_revision::{Capability, HardwareRevision};
 use caliptra_mcu_registers_generator::{
     camel_case, has_single_32_bit_field, hex_const, snake_case, FieldType, OnWriteSemantics,
     Register, RegisterBlock, RegisterBlockInstance, RegisterWidth, ValidatedRegisterBlock,
@@ -223,6 +223,7 @@ pub(crate) fn autogen(
     let _defines = generate_defines(check, header.clone(), registers_dest_dir, sub_dir)?;
     generate_emulator_types(
         check,
+        revision,
         &scopes,
         bus_dest_dir,
         header.clone(),
@@ -239,6 +240,7 @@ pub(crate) fn autogen(
 /// Generate types used by the emulator.
 fn generate_emulator_types(
     check: bool,
+    revision: HardwareRevision,
     scopes: &[(ParentScope, OnWriteSemantics)],
     dest_dir: &Path,
     header: String,
@@ -296,11 +298,16 @@ fn generate_emulator_types(
             use tock_registers::interfaces::{Readable, Writeable};
         });
         //code.extend(emu_make_data_types(block)?);
+        let sub_word_reads = serves_sub_word_reads(revision, &rblock.name);
         code.extend(emu_make_peripheral_trait(
             rblock.clone(),
             register_types_to_crates,
+            sub_word_reads,
         )?);
-        code.extend(emu_make_peripheral_bus_impl(rblock.clone())?);
+        code.extend(emu_make_peripheral_bus_impl(
+            rblock.clone(),
+            sub_word_reads,
+        )?);
 
         let dest_file = dest_dir.join(format!("{}.rs", rblock.name));
         file_action(&dest_file, &rustfmt(&(header.clone() + &code.to_string()))?)?;
@@ -384,10 +391,20 @@ fn flatten_registers(
     registers
 }
 
+/// Whether the generated bus for `block_name` hands reads narrower than a word, or not word
+/// aligned, to the peripheral instead of failing them.
+///
+/// Only MCI gets this: the MCU ROM Patch SRAM inside MCI is the one region whose hardware allows
+/// reads narrower than a word, and it exists only on revisions with ROM patching.
+fn serves_sub_word_reads(revision: HardwareRevision, block_name: &str) -> bool {
+    block_name == "mci" && revision.supports(Capability::RomPatching)
+}
+
 /// Make a peripheral trait that the emulator code can implement.
 fn emu_make_peripheral_trait(
     block: RegisterBlock,
     register_types_to_crates: &HashMap<String, Vec<String>>,
+    sub_word_reads: bool,
 ) -> Result<TokenStream> {
     let base = camel_ident(block.name.as_str());
     let periph = format_ident!("{}Peripheral", base);
@@ -697,6 +714,17 @@ fn emu_make_peripheral_trait(
     }
 
     let mut tokens = TokenStream::new();
+    let read_sub_word_fn = if sub_word_reads {
+        quote! {
+            /// Called instead of failing a read that is narrower than a word or not word aligned, so a
+            /// peripheral can serve such reads where hardware allows them.
+            fn read_sub_word(&mut self, _size: caliptra_emu_types::RvSize, _addr: caliptra_emu_types::RvAddr) -> Result<caliptra_emu_types::RvData, caliptra_emu_bus::BusError> {
+                Err(caliptra_emu_bus::BusError::LoadAddrMisaligned)
+            }
+        }
+    } else {
+        TokenStream::new()
+    };
     tokens.extend(quote! {
         pub trait #periph {
             fn set_dma_ram(&mut self, _ram: std::rc::Rc<std::cell::RefCell<caliptra_emu_bus::Ram>>) {}
@@ -722,6 +750,7 @@ fn emu_make_peripheral_trait(
             fn filter_write(&mut self, _addr: caliptra_emu_types::RvAddr) -> Result<(), caliptra_emu_bus::BusError> {
                 Ok(())
             }
+            #read_sub_word_fn
             fn generated(&mut self) -> Option<&mut #generated_struct> {
                 None
             }
@@ -849,7 +878,7 @@ fn field_accepts_writes(ty: &FieldType) -> bool {
 }
 
 /// Make a peripheral Bus implementation that can be hooked up to a root bus.
-fn emu_make_peripheral_bus_impl(block: RegisterBlock) -> Result<TokenStream> {
+fn emu_make_peripheral_bus_impl(block: RegisterBlock, sub_word_reads: bool) -> Result<TokenStream> {
     let base = camel_ident(block.name.as_str());
     let periph = format_ident!("{}Peripheral", base);
     let bus = format_ident!("{}Bus", base);
@@ -1005,6 +1034,11 @@ fn emu_make_peripheral_bus_impl(block: RegisterBlock) -> Result<TokenStream> {
         }
     });
 
+    let sub_word_read = if sub_word_reads {
+        quote! { return self.periph.read_sub_word(size, addr); }
+    } else {
+        quote! { return Err(caliptra_emu_bus::BusError::LoadAddrMisaligned); }
+    };
     let mut tokens = TokenStream::new();
     tokens.extend(quote! {
         pub struct #bus {
@@ -1013,7 +1047,7 @@ fn emu_make_peripheral_bus_impl(block: RegisterBlock) -> Result<TokenStream> {
         impl caliptra_emu_bus::Bus for #bus {
             fn read(&mut self, size: caliptra_emu_types::RvSize, addr: caliptra_emu_types::RvAddr) -> Result<caliptra_emu_types::RvData, caliptra_emu_bus::BusError> {
                 if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
-                    return Err(caliptra_emu_bus::BusError::LoadAddrMisaligned);
+                    #sub_word_read
                 }
                 self.periph.filter_read(addr)?;
                 match addr {

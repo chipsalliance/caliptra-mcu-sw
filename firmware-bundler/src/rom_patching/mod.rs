@@ -249,13 +249,13 @@ mod tests {
             }),
             ..test_platform(0x1000, 0x1000, 0x1000, 0x1000)
         };
-        assert!(enabled(HardwareRevision::Latest, &platform(0x400)));
+        assert!(enabled(HardwareRevision::Latest, &platform(0xfb8)));
         assert!(!enabled(HardwareRevision::Latest, &platform(0)));
         assert!(!enabled(
             HardwareRevision::Latest,
             &test_platform(0x1000, 0x1000, 0x1000, 0x1000)
         ));
-        assert!(!enabled(HardwareRevision::V2_1, &platform(0x400)));
+        assert!(!enabled(HardwareRevision::V2_1, &platform(0xfb8)));
     }
 
     #[test]

@@ -206,8 +206,10 @@ fn build(baseline: &(RomElf, RomIr), modified: &(RomElf, RomIr)) -> Result<RomPa
     let blob = encode(&regions, &redirects, &image)?;
     ensure!(
         blob.len() <= BLOB_AREA_SIZE,
-        "the blob is {} bytes, more than the {BLOB_AREA_SIZE}-byte blob area",
-        blob.len()
+        "the blob is {} bytes, {} more than the {BLOB_AREA_SIZE}-byte blob area: use fewer \
+         redirects or less code in {PATCH_FUNCS}",
+        blob.len(),
+        blob.len() - BLOB_AREA_SIZE
     );
     verify(&blob, &regions, &redirects, &image)?;
     Ok(RomPatch {
@@ -875,7 +877,7 @@ mod tests {
         for (name, value) in [
             ("ROM_START", ROM),
             ("PATCH_FUNCS_START", FUNCS),
-            ("PATCH_FUNCS_LENGTH", 0x400),
+            ("PATCH_FUNCS_LENGTH", 0xfb8),
         ] {
             rom.symbols
                 .push(symbol(name, value, 0, SymbolKind::NoType, None));
@@ -1118,7 +1120,7 @@ mod tests {
         // Start Header, 5 Redirects, a Write of the 12 words of `.patch_funcs`, End Header.
         assert_eq!(patch.blob.len(), WORD_BYTES * (1 + 10 + 13 + 1));
         assert!(patch.to_string().starts_with(
-            "ROM patch: 5 redirect(s), blob 100 of 4096 bytes, .patch_funcs 48 of 1024 bytes\n  \
+            "ROM patch: 5 redirect(s), blob 100 of 4096 bytes, .patch_funcs 48 of 4024 bytes\n  \
              caliptra_mcu_rom_common::rom::f3 0x80000070 -> \
              caliptra_mcu_rom_common::rom::f3::__rom_patch 0x21200048\n"
         ));
@@ -1258,7 +1260,10 @@ mod tests {
             section.size = size as u32;
             format!("{:#}", build(&base, &modi).unwrap_err())
         };
-        assert!(with_size(4096).contains("more than the 4096-byte blob area"));
+        assert!(with_size(4096).contains(
+            "the blob is 4132 bytes, 36 more than the 4096-byte blob area: use fewer redirects or \
+             less code in .patch_funcs"
+        ));
         assert!(with_size(20).contains(&format!(
             ".patch_funcs ends at {:#x}, not padded to 8",
             FUNCS + 20
