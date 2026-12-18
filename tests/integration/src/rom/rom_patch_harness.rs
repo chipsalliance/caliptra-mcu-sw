@@ -3,12 +3,19 @@
 //! Patch-test inputs come from all-fw.zip on execution runners. Only standalone
 //! local runs without a firmware bundle may invoke the shared builder.
 
-use caliptra_mcu_builder::{FirmwareBinaries, RomPatch};
+use caliptra_mcu_builder::FirmwareBinaries;
+#[cfg(not(feature = "fpga_realtime"))]
+use caliptra_mcu_builder::RomPatch;
+#[cfg(not(feature = "fpga_realtime"))]
 use std::collections::HashMap;
+#[cfg(not(feature = "fpga_realtime"))]
 use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
+#[cfg(not(feature = "fpga_realtime"))]
+use std::sync::Mutex;
 
+#[cfg(not(feature = "fpga_realtime"))]
 pub(super) fn memo<K: Eq + Hash, V: Clone>(
     cache: &Mutex<HashMap<K, V>>,
     key: K,
@@ -46,6 +53,7 @@ pub(super) fn artifact(name: &str) -> Vec<u8> {
     }
 }
 
+#[cfg(not(feature = "fpga_realtime"))]
 fn materialize(name: &str) -> PathBuf {
     // Keep extracted ELFs alive for the process; callers also read sibling IR.
     static DIRECTORY: LazyLock<tempfile::TempDir> =
@@ -62,10 +70,12 @@ fn materialize(name: &str) -> PathBuf {
     dir.join("rom.bin")
 }
 
+#[cfg(not(feature = "fpga_realtime"))]
 pub(super) fn baseline_rom(feature: &str) -> PathBuf {
     materialize(&format!("baseline-{feature}"))
 }
 
+#[cfg(not(feature = "fpga_realtime"))]
 pub(super) fn patch_case(name: &str) -> RomPatch {
     let bytes = artifact(&format!("{name}/patch.json"));
     serde_json::from_slice(&bytes).expect("reading prepared ROM patch case")

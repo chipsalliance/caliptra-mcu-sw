@@ -1,0 +1,203 @@
+// Licensed under the Apache-2.0 license
+
+//! FPGA counterparts of the emulator patch tests, using the same shared
+//! artifact preparation and firmware-bundle reader. Execution runners supply
+//! an FPGA `CPTRA_FIRMWARE_BUNDLE`; only local runs without it may build inputs.
+//! Fault-injection and builder-refusal tests stay on the build host/emulator.
+
+use super::rom_patch_harness::artifact;
+use crate::test::{start_runtime_hw_model, TestParams, TEST_LOCK};
+use caliptra_mcu_error::McuError;
+use caliptra_mcu_hw_model::{DefaultHwModel, McuHwModel, McuManager};
+use caliptra_mcu_rom_patch::{EndHeader, StartHeader};
+use caliptra_mcu_romtime::{LifecycleControllerState, McuBootMilestones};
+use caliptra_ureg::Mmio;
+use std::time::{Duration, Instant};
+use zerocopy::IntoBytes;
+
+const ORIGINAL: &str = "[mcu-rom] Hello from ROM";
+const PATCHED: &str = "[mcu-rom] Hello from patched ROM";
+const ACTIVE: u32 = 1 << 4;
+
+fn start(feature: &str, patched: bool, lifecycle: LifecycleControllerState) -> DefaultHwModel {
+    let rom = artifact(&format!("baseline-{feature}/rom.bin"));
+    let blob = patched.then(|| artifact(&format!("demo-{feature}/patch.bin")));
+    start_with_blob(rom, blob, lifecycle)
+}
+
+fn start_with_blob(
+    rom: Vec<u8>,
+    blob: Option<Vec<u8>>,
+    lifecycle: LifecycleControllerState,
+) -> DefaultHwModel {
+    start_runtime_hw_model(TestParams {
+        custom_mcu_rom: Some(rom),
+        rom_patch_blob: blob,
+        lifecycle_controller_state: Some(lifecycle),
+        flash_boot: true,
+        rom_only: true,
+        ..Default::default()
+    })
+}
+
+fn active(hw: &mut DefaultHwModel) -> bool {
+    // The host model's bus uses canonical MCI addresses, not FPGA CPU addresses.
+    unsafe {
+        hw.mcu_manager()
+            .mmio_mut()
+            .read_volatile(0x2100_0034 as *const u32)
+            & ACTIVE
+            != 0
+    }
+}
+
+fn wait(
+    hw: &mut DefaultHwModel,
+    expected: Option<McuError>,
+    mut done: impl FnMut(&mut DefaultHwModel, &str) -> bool,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut output = String::new();
+    loop {
+        output.push_str(&hw.output().take(usize::MAX));
+        if let Some(error) = hw.mci_fw_fatal_error() {
+            assert_eq!(
+                Some(error),
+                expected.map(u32::from),
+                "unexpected fatal error:\n{output}"
+            );
+        }
+        if done(hw, &output) {
+            println!("{output}");
+            return output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "FPGA patch test timed out:\n{output}"
+        );
+        hw.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn booted(hw: &mut DefaultHwModel) -> bool {
+    hw.mci_boot_milestones()
+        .contains(McuBootMilestones::FIRMWARE_OS_INITIALIZED)
+}
+
+#[test]
+fn rom_patch_fpga_demo() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut hw = start("", true, LifecycleControllerState::TestUnlocked0);
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw) && out.matches(PATCHED).count() >= 2
+    });
+    assert!(!output.contains(ORIGINAL), "{output}");
+    assert!(output.contains("Cold boot detected"), "{output}");
+    assert!(output.contains("Firmware boot reset detected"), "{output}");
+    assert!(active(&mut hw));
+}
+
+#[test]
+fn rom_patch_fpga_unpatched() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut hw = start("", false, LifecycleControllerState::TestUnlocked0);
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw) && out.matches(ORIGINAL).count() >= 2
+    });
+    assert!(!output.contains(PATCHED), "{output}");
+    assert!(!active(&mut hw));
+}
+
+fn exception(patched: bool) {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut hw = start(
+        "test-rom-exception",
+        patched,
+        LifecycleControllerState::TestUnlocked0,
+    );
+    let output = wait(&mut hw, Some(McuError::GENERIC_EXCEPTION), |hw, out| {
+        hw.mci_fw_fatal_error().is_some() && out.contains("EXCEPTION")
+    });
+    assert_eq!(output.contains(PATCHED), patched, "{output}");
+    assert_eq!(output.contains(ORIGINAL), !patched, "{output}");
+    assert_eq!(active(&mut hw), patched);
+}
+
+#[test]
+fn rom_patch_fpga_exception_with_patch() {
+    exception(true);
+}
+
+#[test]
+fn rom_patch_fpga_exception_without_patch() {
+    exception(false);
+}
+
+#[test]
+fn rom_patch_fpga_malformed_blob() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let rom = artifact("baseline-/rom.bin");
+    let mut blob = StartHeader::new(9, 2).as_bytes().to_vec();
+    blob.extend_from_slice(EndHeader::new().as_bytes());
+    let mut hw = start_with_blob(rom, Some(blob), LifecycleControllerState::TestUnlocked0);
+    let output = wait(
+        &mut hw,
+        Some(McuError::ROM_PATCH_TOO_MANY_REDIRECTS),
+        |hw, _| hw.mci_fw_fatal_error().is_some(),
+    );
+    assert!(!output.contains("[mcu-rom]"), "{output}");
+    assert!(!active(&mut hw));
+}
+
+#[test]
+fn rom_patch_fpga_prod_ignores_blob() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut hw = start("", true, LifecycleControllerState::Prod);
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw) && out.matches(ORIGINAL).count() >= 2
+    });
+    assert!(!output.contains(PATCHED), "{output}");
+    assert!(!active(&mut hw));
+}
+
+#[test]
+fn rom_patch_fpga_hitless_update_pass() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut hw = start(
+        "test-fw-manifest-dot-hitless",
+        true,
+        LifecycleControllerState::TestUnlocked0,
+    );
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw) && out.contains("Starting fw hitless update flow")
+    });
+    assert_eq!(output.matches(PATCHED).count(), 2, "{output}");
+    assert!(!output.contains(ORIGINAL), "{output}");
+    assert!(active(&mut hw));
+}
+
+#[test]
+fn rom_patch_fpga_eight_redirects() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut hw = start_with_blob(
+        artifact("baseline-/rom.bin"),
+        Some(artifact("redirects/patch.bin")),
+        LifecycleControllerState::TestUnlocked0,
+    );
+    let output = wait(&mut hw, None, |hw, _| booted(hw));
+    for (name, count) in [
+        ("configure_wdt", 1),
+        ("lifecycle_init", 1),
+        ("verify_mcu_mbox_axi_users", 1),
+        ("read_mbox0_valid_axi_user", 2),
+        ("fw_boot_run", 1),
+        ("owner_pk_hash_matches", 2),
+        ("pk_hash_volatile_lock", 1),
+        ("reset_reason_enum", 2),
+    ] {
+        let marker = format!("[mcu-rom-patch] {name} ");
+        assert_eq!(output.matches(&marker).count(), count, "{name}:\n{output}");
+    }
+    assert!(active(&mut hw));
+}

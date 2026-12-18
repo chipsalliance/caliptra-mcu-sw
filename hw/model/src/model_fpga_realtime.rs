@@ -218,6 +218,8 @@ pub struct ModelFpgaRealtime {
     /// observe writes from step()/boot().
     state: Arc<EmulatorState>,
     next_spdm_readiness_poll_cycle: u64,
+    #[cfg(hw_rev = "latest")]
+    itrng_mode_checked: bool,
 }
 
 impl ModelFpgaRealtime {
@@ -559,23 +561,34 @@ impl McuHwModel for ModelFpgaRealtime {
         // FPGA MCU tests publish no early SoC measurements. Wait for live Core
         // registers without delaying ROM-only tests.
         #[cfg(hw_rev = "latest")]
-        if self.base.mmio.caliptra_mmio().is_some()
-            && self
+        if self
+            .mci_boot_milestones()
+            .contains(McuBootMilestones::CPTRA_FUSES_WRITTEN)
+            && self.base.mmio.caliptra_mmio().is_some()
+        {
+            if !self.itrng_mode_checked {
+                self.base
+                    .check_itrng1_mode()
+                    .unwrap_or_else(|error| panic!("{error}"));
+                self.itrng_mode_checked = true;
+            }
+            if self
                 .base
                 .soc_ifc()
                 .cptra_flow_status()
                 .read()
                 .ready_for_mb_processing()
-            && !self.base.soc_ifc().stash_bank_status().read().end_stash()
-        {
-            self.base.assert_end_of_stash();
-            let status = self.base.soc_ifc().stash_bank_status().read();
-            assert!(
-                status.end_stash(),
-                "FPGA END_STASH notification did not latch: {:#010x}",
-                u32::from(status)
-            );
-            println!("[fpga-boot] END_STASH latched");
+                && !self.base.soc_ifc().stash_bank_status().read().end_stash()
+            {
+                self.base.assert_end_of_stash();
+                let status = self.base.soc_ifc().stash_bank_status().read();
+                assert!(
+                    status.end_stash(),
+                    "FPGA END_STASH notification did not latch: {:#010x}",
+                    u32::from(status)
+                );
+                println!("[fpga-boot] END_STASH latched");
+            }
         }
         self.handle_i3c();
         self.sync_spdm_responder_readiness();
@@ -754,14 +767,63 @@ impl McuHwModel for ModelFpgaRealtime {
                 .fill(0);
             otp_backdoor.write(&otp_data);
         }
+        #[cfg(hw_rev = "latest")]
+        {
+            use caliptra_mcu_config_fpga::FPGA_MEMORY_MAP;
+            const BLOB_AREA_SIZE: usize = 4096;
+            let blob = params.rom_patch_blob.unwrap_or_default();
+            anyhow::ensure!(
+                blob.len() <= BLOB_AREA_SIZE && blob.len().is_multiple_of(4),
+                "ROM patch blob must fit the reserved area and contain whole words"
+            );
+            let offset = (FPGA_MEMORY_MAP.staging_sram_offset + FPGA_MEMORY_MAP.staging_sram_size
+                - 0xb008_0000) as usize;
+            let device = &base.devs[0];
+            let size = device
+                .map_size(4)
+                .map_err(|e| anyhow::anyhow!("staging mapping size: {e:?}"))?;
+            anyhow::ensure!(
+                offset + BLOB_AREA_SIZE <= size,
+                "UIO mapping does not cover the reserved ROM patch blob"
+            );
+            let mapping = device
+                .map_mapping(4)
+                .map_err(|e| anyhow::anyhow!("mapping staging SRAM: {e:?}"))?;
+            for i in 0..BLOB_AREA_SIZE / 4 {
+                let word = blob
+                    .get(i * 4..i * 4 + 4)
+                    .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                    .unwrap_or(0);
+                // SAFETY: the mapped source region was bounds checked. Only
+                // word-wide writes are used, while the subsystem is in reset.
+                unsafe {
+                    mapping
+                        .cast::<u32>()
+                        .add(offset / 4 + i)
+                        .write_volatile(word)
+                };
+            }
+            // SAFETY: mapping and length are from this UIO mapping.
+            anyhow::ensure!(
+                unsafe { libc::munmap(mapping.cast(), size) } == 0,
+                "unmapping staging SRAM: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        #[cfg(not(hw_rev = "latest"))]
+        anyhow::ensure!(
+            params.rom_patch_blob.is_none(),
+            "ROM patch blobs require latest hardware"
+        );
+
         // The first boot starts here. Resetting the subsystem again once the MCU ROM runs
         // can cut one of its bus transactions short, and its next bus access then hangs.
         #[cfg(hw_rev = "latest")]
         {
             println!("Taking subsystem out of reset");
             base.set_subsystem_reset(false);
-            // The base model skips this check while it holds the subsystem in reset.
-            base.check_itrng1_mode().map_err(|e| anyhow::anyhow!(e))?;
+            // Core stays in reset if a patch fails before rom_entry. Its
+            // registers are checked from step() only after ROM writes its fuses.
         }
 
         // In Manufacturing lifecycle, enable IDevID CSR generation by writing
@@ -775,7 +837,7 @@ impl McuHwModel for ModelFpgaRealtime {
             let mut timeout = true;
             while start.elapsed() < std::time::Duration::from_secs(5) {
                 let hw_flow = u32::from(base.mmio.mci().unwrap().regs().hw_flow_status().read());
-                if hw_flow >= MCU_BOOT_FSM_READY_FOR_FUSES {
+                if hw_flow & 0xf >= MCU_BOOT_FSM_READY_FOR_FUSES {
                     let ready = base.soc_ifc().cptra_flow_status().read().ready_for_fuses();
                     if ready {
                         timeout = false;
@@ -851,6 +913,8 @@ impl McuHwModel for ModelFpgaRealtime {
             usb_host_controller,
             state,
             next_spdm_readiness_poll_cycle: 0,
+            #[cfg(hw_rev = "latest")]
+            itrng_mode_checked: false,
         };
 
         // Set the FIPS zeroization PPD signal in the FPGA wrapper control
@@ -947,12 +1011,17 @@ impl McuHwModel for ModelFpgaRealtime {
             ];
             let start_cycle = self.cycle_count();
             self.step_until(|hw| {
-                hw.cycle_count() - start_cycle >= ROM_ONLY_WAIT_CYCLES
+                hw.mci_fw_fatal_error().is_some()
+                    || hw.cycle_count().wrapping_sub(start_cycle) >= ROM_ONLY_WAIT_CYCLES
                     || services_ready.contains(&hw.mci_boot_checkpoint())
                     || hw
                         .mci_boot_milestones()
                         .contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE)
             });
+            if self.mci_fw_fatal_error().is_some() {
+                self.base.recovery_started = false;
+                return Ok(());
+            }
             println!(
                 "ROM-only boot wait completed at cycle count {}, flow status {}",
                 self.cycle_count(),
