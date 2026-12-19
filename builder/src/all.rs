@@ -1021,7 +1021,14 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     let caliptra_fw = caliptra_builder.get_caliptra_fw()?;
     let vendor_pk_hash = caliptra_builder.get_vendor_pk_hash()?.to_string();
     println!("Vendor PK hash: {:x?}", vendor_pk_hash);
-    let soc_manifest = caliptra_builder.get_soc_manifest(None)?;
+    // A standalone test can replace target/soc-manifest before the ZIP is written.
+    // Keep this manifest private to the build, just like its runtime.
+    let manifest_file = tempfile::NamedTempFile::new()?;
+    let manifest_path = manifest_file
+        .path()
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("SoC manifest path is not UTF-8"))?;
+    let soc_manifest = caliptra_builder.get_soc_manifest(Some(manifest_path))?;
     let owner_auth_manifest = caliptra_builder.get_owner_auth_manifest(None)?;
     let owner_measurement_policy = caliptra_builder.get_owner_measurement_policy(None)?;
 
