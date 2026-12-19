@@ -12,8 +12,9 @@ use caliptra_emu_types::RvAddr;
 use caliptra_emu_types::RvData;
 use caliptra_mcu_emulator_registers_generated::mci::{MciGenerated, MciPeripheral};
 use caliptra_mcu_registers_generated::mci::bits::{
-    Error0IntrT, Error0IntrTrigT, HwErrorFatal, Notif0IntrEnT, Notif0IntrT, ResetReason,
-    ResetRequest, SecurityState, WdtStatus, WdtTimer1Ctrl, WdtTimer1En, WdtTimer2Ctrl, WdtTimer2En,
+    Error0IntrT, Error0IntrTrigT, FwSramExecRegionSize, HwErrorFatal, Notif0IntrEnT, Notif0IntrT,
+    ResetReason, ResetRequest, SecurityState, WdtStatus, WdtTimer1Ctrl, WdtTimer1En, WdtTimer2Ctrl,
+    WdtTimer2En,
 };
 use caliptra_registers::soc_ifc::RegisterBlock;
 use std::{
@@ -252,8 +253,6 @@ impl MciPeripheral for Mci {
         self.generated.write_mci_reg_cap_lock(0.into());
         self.generated.write_mci_reg_ss_config_done(0.into());
         self.generated.write_mci_reg_cptra_boot_go(0.into());
-        self.generated
-            .write_mci_reg_fw_sram_exec_region_size(0.into());
         self.generated.write_mci_reg_mcu_nmi_vector(0);
         self.generated.write_mci_reg_mcu_reset_vector(0);
         for index in 0..2 {
@@ -271,6 +270,7 @@ impl MciPeripheral for Mci {
         }
         {
             let mut regs = self.ext_mci_regs.regs.borrow_mut();
+            regs.fw_sram_exec_region_size = 0;
             regs.flow_status = 0;
             regs.reset_request = 0;
             regs.reset_status = 0;
@@ -490,6 +490,19 @@ impl MciPeripheral for Mci {
 
     fn read_mci_reg_reset_request(&mut self) -> ReadWriteRegister<u32, ResetRequest::Register> {
         ReadWriteRegister::new(self.ext_mci_regs.regs.borrow().reset_request)
+    }
+
+    fn read_mci_reg_fw_sram_exec_region_size(
+        &mut self,
+    ) -> ReadWriteRegister<u32, FwSramExecRegionSize::Register> {
+        ReadWriteRegister::new(self.ext_mci_regs.regs.borrow().fw_sram_exec_region_size)
+    }
+
+    fn write_mci_reg_fw_sram_exec_region_size(
+        &mut self,
+        val: ReadWriteRegister<u32, FwSramExecRegionSize::Register>,
+    ) {
+        self.ext_mci_regs.regs.borrow_mut().fw_sram_exec_region_size = val.reg.get();
     }
 
     fn write_mci_reg_wdt_timer1_en(&mut self, val: ReadWriteRegister<u32, WdtTimer1En::Register>) {
@@ -1719,6 +1732,8 @@ mod tests {
         mci.generated.write_mci_reg_hw_capabilities(u32::MAX.into());
         ext.regs.borrow_mut().fw_error_non_fatal = 0x1234;
         ext.regs.borrow_mut().flow_status = u32::MAX;
+        mci.write_mci_reg_fw_sram_exec_region_size(0x7f.into());
+        assert_eq!(ext.regs.borrow().fw_sram_exec_region_size, 0x7f);
         mci.write_mci_reg_wdt_timer1_en(1.into());
         assert!(mci.op_wdt_timer1_expired_action.is_some());
         let mtimecmp = mci.mtimecmp;
@@ -1732,6 +1747,7 @@ mod tests {
 
         assert_eq!(mci.reset_reason.get(), 4);
         assert_eq!(ext.regs.borrow().flow_status, 0);
+        assert_eq!(ext.regs.borrow().fw_sram_exec_region_size, 0);
         assert_eq!(ext.regs.borrow().fw_error_non_fatal, 0x1234);
         assert_eq!(ext.regs.borrow().generic_input_wires, [0x1234, 0x5678]);
         assert_eq!(
