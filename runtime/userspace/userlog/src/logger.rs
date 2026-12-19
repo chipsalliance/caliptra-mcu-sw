@@ -10,15 +10,13 @@ use crate::ring::ByteRing;
 use crate::FRAME_MAX;
 use caliptra_mcu_libsyscall_caliptra::logging::LoggingSyscall;
 use caliptra_mcu_libsyscall_caliptra::DefaultSyscalls;
-use caliptra_mcu_libtock_platform::{Syscalls, YieldNoWaitReturn};
+use caliptra_mcu_libtock_platform::{ErrorCode, Syscalls, YieldNoWaitReturn};
 use portable_atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Largest single defmt frame that can be staged; larger frames are dropped.
 const STAGE_LEN: usize = FRAME_MAX;
 
-/// Upper bound on `yield_no_wait` calls `flush` makes to let an in-flight async
-/// append complete before it starts synchronous appends. Bounded so a
-/// panic-time flush can never hang.
+/// Maximum pending callbacks delivered before attempting synchronous appends.
 const MAX_FLUSH_DRAIN_YIELDS: usize = 8;
 
 /// Byte capacity of the frame ring between the logger and the drain task.
@@ -92,24 +90,7 @@ unsafe impl defmt::Logger for Logger {
     }
 
     unsafe fn flush() {
-        // Point of no return: the async drain task will not run again. Let any
-        // append it left in flight drain first (bounded, never hangs), then
-        // synchronously push the frames still staged in RING to flash.
-        for _ in 0..MAX_FLUSH_DRAIN_YIELDS {
-            if DefaultSyscalls::yield_no_wait() == YieldNoWaitReturn::NoUpcall {
-                break;
-            }
-        }
-
-        let log = LoggingSyscall::<DefaultSyscalls>::default();
-        if log.exists().is_err() {
-            return;
-        }
-        let mut frame = [0u8; STAGE_LEN];
-        while let Some(n) = RING.pop_frame(&mut frame) {
-            // Best-effort: drop a frame that fails to append rather than spin.
-            let _ = log.append_entry_sync(&frame[..n]);
-        }
+        flush_frames(LoggingSyscall::append_entry_sync);
     }
 
     unsafe fn release() {
@@ -126,7 +107,7 @@ unsafe impl defmt::Logger for Logger {
         TAKEN.store(false, Ordering::Relaxed);
         let restore = CS_RESTORE;
         critical_section::release(restore);
-        // Wake the drain task to ship the frame(s) to flash.
+        // Wake the drain task to ship the frame(s) to the default log.
         WAKE.signal(());
     }
 
@@ -134,5 +115,36 @@ unsafe impl defmt::Logger for Logger {
         // SAFETY: inside the critical section established by `acquire`.
         #[allow(static_mut_refs)]
         ENCODER.write(bytes, stage);
+    }
+}
+
+/// Flushes staged frames before process termination.
+///
+/// # Safety
+///
+/// The caller must terminate without resuming the async executor or any
+/// suspended logging operation.
+pub unsafe fn flush_on_exit() {
+    flush_frames(|log, frame| {
+        // SAFETY: the caller guarantees suspended logging operations cannot resume.
+        unsafe { log.append_entry_sync_on_exit(frame) }
+    });
+}
+
+fn flush_frames(append: impl Fn(&LoggingSyscall<DefaultSyscalls>, &[u8]) -> Result<(), ErrorCode>) {
+    for _ in 0..MAX_FLUSH_DRAIN_YIELDS {
+        if DefaultSyscalls::yield_no_wait() == YieldNoWaitReturn::NoUpcall {
+            break;
+        }
+    }
+
+    let log = LoggingSyscall::<DefaultSyscalls>::default();
+    if log.exists().is_err() {
+        return;
+    }
+    let mut frame = [0u8; STAGE_LEN];
+    while let Some(n) = RING.pop_frame(&mut frame) {
+        // Best-effort: drop a frame that fails to append rather than spin.
+        let _ = append(&log, &frame[..n]);
     }
 }

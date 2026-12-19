@@ -87,11 +87,17 @@ pub mod test {
     enum McuMboxTestSuite {
         All,
         AesCommandValidation,
+        LogCommands,
     }
 
     #[test]
     pub fn test_mcu_mbox_cmds() {
         start_mcu_mbox_tests("test-mcu-mbox-cmds", McuMboxTestSuite::All);
+    }
+
+    #[test]
+    pub fn test_mcu_mbox_cmds_ram_logs() {
+        start_mcu_mbox_tests("test-mcu-mbox-cmds-ram", McuMboxTestSuite::LogCommands);
     }
 
     #[test]
@@ -242,6 +248,34 @@ pub mod test {
 
         hw.start_i3c_controller();
         let mci_ptr = hw.base.mmio.mci().unwrap().ptr as u64;
+        // Spawn the host-side emulated flash controller service. At boot, the MCU's
+        // logging capsule immediately attempts to read its log header from flash by
+        // sending a command over mbox0. If this host service is not running to process
+        // the read, the MCU will hold the mailbox lock forever, causing the integration
+        // test thread to time out waiting for the lock.
+        // The flash file outlives a test run, so write the contents this test expects: an
+        // erased flash with the seeded log entries.
+        let flash_entries = if feature == "test-mcu-mbox-cmds-ram"
+            || caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
+                == caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
+        {
+            &[][..]
+        } else {
+            caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES
+        };
+        let partition = caliptra_mcu_config_emulator::flash::LOGGING_PARTITION;
+        let seeded =
+            caliptra_mcu_testing_common::logging_seed::splice_logging_partition_into_flash_image(
+                None,
+                flash_entries,
+                partition.offset,
+                partition.size,
+                256,
+            );
+        crate::test_fpga_flash_ctrl::test::run_imaginary_flash_controller_service_with_init(
+            mci_ptr,
+            Some(seeded),
+        );
         let caliptra_runtime_version = hw
             .caliptra_soc_manager()
             .soc_ifc()
@@ -282,6 +316,7 @@ pub mod test {
                     .direct_test_process_and_check(&feature)
                     .and_then(|_| test.test_send_receive(&feature)),
                 McuMboxTestSuite::AesCommandValidation => test.add_aes_command_validation_tests(),
+                McuMboxTestSuite::LogCommands => test.add_log_cmds_tests(),
             };
             if result.is_err() {
                 println!("Failed");
@@ -3512,7 +3547,6 @@ pub mod test {
             Ok(())
         }
 
-        #[allow(dead_code)] // disabled on FPGA pending flash arbitration
         fn add_log_cmds_tests(&mut self) -> Result<(), ()> {
             println!("Running MC_GET_LOG / MC_CLEAR_LOG tests");
 

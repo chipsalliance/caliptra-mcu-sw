@@ -64,6 +64,11 @@ default-filter = """
 (package(caliptra-mcu-tests-integration) and test(test_rom_hooks_fire_in_order)) |
 (package(caliptra-mcu-tests-integration) and test(jtag::test_uds)) |
 (package(caliptra-mcu-tests-integration) and test(jtag::test_manuf_debug_unlock)) |
+(package(caliptra-mcu-tests-integration) and test(/::test_defmt_logging_vdm$/)) |
+(package(caliptra-mcu-tests-integration) and test(test_log_ram_usermode)) |
+(package(caliptra-mcu-tests-integration) and test(test_log_ram_linear)) |
+(package(caliptra-mcu-tests-integration) and test(test_defmt_logging_vdm_ram)) |
+(package(caliptra-mcu-tests-integration) and test(test_mcu_mbox_cmds_ram_logs)) |
 (package(caliptra-mcu-tests-integration) and test(test_command_authorized_runtime_installs_owner_key)) |
 (package(caliptra-mcu-tests-integration) and test(test_sw_digest_lock)) |
 (package(caliptra-mcu-tests-integration) and test(test_bootfsm_timeout)) |

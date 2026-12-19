@@ -20,6 +20,7 @@ pub struct TockSubscribe {
     result: Cell<Option<(u32, u32, u32)>>,
     waker: Cell<Option<Waker>>,
     error: Option<ErrorCode>,
+    completion_hook: Option<(u32, fn(u32))>,
 }
 
 impl TockSubscribe {
@@ -28,11 +29,22 @@ impl TockSubscribe {
             result: Cell::new(None),
             waker: Cell::new(None),
             error: None,
+            completion_hook: None,
         }
     }
 
     fn set_err(&mut self, err: ErrorCode) {
         self.error = Some(err);
+    }
+
+    /// Returns any error from allow/subscription registration.
+    pub fn registration_result(&self) -> Result<(), ErrorCode> {
+        self.error.map_or(Ok(()), Err)
+    }
+
+    /// Runs on upcall delivery, before waking the future. The hook must not yield.
+    pub fn set_completion_hook(&mut self, context: u32, hook: fn(u32)) {
+        self.completion_hook = Some((context, hook));
     }
 
     pub fn subscribe_allow_rw<S: Syscalls, C: allow_rw::Config>(
@@ -301,7 +313,13 @@ extern "C" fn kernel_upcall<S: Syscalls>(arg0: u32, arg1: u32, arg2: u32, data: 
     // If the reference to the TockSubscribe is dropped before the upcall, then we panic
     // in the Drop instead of dereferencing into an invalid pointer.
     unsafe { (*upcall).result.set(Some((arg0, arg1, arg2))) };
-    if let Some(waker) = unsafe { (*upcall).waker.take() } {
+    let hook = unsafe { (*upcall).completion_hook };
+    let waker = unsafe { (*upcall).waker.take() };
+    // The hook or waker may drop the future; do not dereference it afterward.
+    if let Some((context, hook)) = hook {
+        hook(context);
+    }
+    if let Some(waker) = waker {
         waker.wake();
     }
     core::mem::forget(exit);

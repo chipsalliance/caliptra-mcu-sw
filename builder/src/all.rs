@@ -80,6 +80,9 @@ const FEATURES_WITH_EXAMPLE_APP: &[&str] = &[
     "test-fpga-flash-ctrl",
     "test-get-device-state",
     "test-log-flash-usermode",
+    "test-logging-driver",
+    "test-log-ram-usermode",
+    "test-log-ram-linear",
     "test-mbox-sram",
     "test-mci",
     "test-mctp-user-loopback",
@@ -1744,6 +1747,33 @@ mod tests {
             let updated = generated_user_app_config_fingerprint(target_dir.path()).unwrap();
             assert_ne!(fingerprint, updated, "{file_name}");
             fingerprint = updated;
+        }
+    }
+
+    #[test]
+    fn registered_runtimes_are_named_cargo_features() {
+        for (contents, runtime_features) in [
+            (
+                include_str!("../../platforms/emulator/runtime/Cargo.toml"),
+                crate::features::EMULATOR_RUNTIME_TEST_FEATURES,
+            ),
+            (
+                include_str!("../../platforms/emulator/runtime/Cargo.toml"),
+                crate::features::RELEASE_RUNTIME_TEST_FEATURES,
+            ),
+            (
+                include_str!("../../platforms/fpga/runtime/Cargo.toml"),
+                crate::features::FPGA_RUNTIME_TEST_FEATURES,
+            ),
+        ] {
+            let manifest: toml::Value = toml::from_str(contents).unwrap();
+            let features = manifest["features"].as_table().unwrap();
+            for feature in runtime_features {
+                assert!(
+                    features.contains_key(*feature),
+                    "runtime registration must name a Cargo feature: {feature}"
+                );
+            }
         }
     }
 

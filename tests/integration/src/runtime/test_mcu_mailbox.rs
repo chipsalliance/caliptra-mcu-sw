@@ -622,13 +622,28 @@ fn test_device_capabilities_cmd() -> Result<()> {
 
 #[test]
 fn test_get_and_clear_log_cmds() -> Result<()> {
-    const ISOLATED_PROCESS_ENV: &str = "CALIPTRA_MCU_ISOLATED_LOG_CMD_TEST";
-    const TEST_NAME: &str = "runtime::test_mcu_mailbox::test_get_and_clear_log_cmds";
+    run_get_and_clear_log_cmds(
+        "runtime::test_mcu_mailbox::test_get_and_clear_log_cmds",
+        "test-defmt-logging-release",
+        Some("release"),
+    )
+}
 
+#[test]
+fn test_get_and_clear_log_cmds_ram() -> Result<()> {
+    run_get_and_clear_log_cmds(
+        "runtime::test_mcu_mailbox::test_get_and_clear_log_cmds_ram",
+        "test-mcu-mbox-cmds-ram",
+        None,
+    )
+}
+
+fn run_get_and_clear_log_cmds(test_name: &str, feature: &str, profile: Option<&str>) -> Result<()> {
+    const ISOLATED_PROCESS_ENV: &str = "CALIPTRA_MCU_ISOLATED_LOG_CMD_TEST";
     if std::env::var_os(ISOLATED_PROCESS_ENV).is_none() {
         let working_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
         let status = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", TEST_NAME, "--nocapture"])
+            .args(["--exact", test_name, "--nocapture"])
             .env(ISOLATED_PROCESS_ENV, "1")
             .current_dir(working_dir.path())
             .status()?;
@@ -637,8 +652,8 @@ fn test_get_and_clear_log_cmds() -> Result<()> {
     }
 
     let mut hw = start_runtime_hw_model(TestParams {
-        feature: Some("test-defmt-logging-release"),
-        profile: Some("release"),
+        feature: Some(feature),
+        profile,
         seeded_log_entries: Some(caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES),
         ..Default::default()
     });

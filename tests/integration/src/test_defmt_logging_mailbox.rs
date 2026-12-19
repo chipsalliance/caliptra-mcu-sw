@@ -108,9 +108,9 @@ mod test {
     /// access to the build tree because firmware is prebuilt by a separate
     /// job and shipped as artifacts), then falls back to the build's on-disk
     /// path (typical local emulator runs that build firmware on demand).
-    fn user_app_elf() -> Vec<u8> {
+    fn user_app_elf(feature: &str) -> Vec<u8> {
         if let Ok(binaries) = caliptra_mcu_builder::FirmwareBinaries::from_env() {
-            if let Some(bytes) = binaries.test_user_app_elf(FEATURE) {
+            if let Some(bytes) = binaries.test_user_app_elf(feature) {
                 return bytes.to_vec();
             }
         }
@@ -120,7 +120,7 @@ mod test {
             .join("devel")
             .join("user-app");
         if !path.exists() {
-            let _ = compile_runtime(Some(FEATURE), false);
+            let _ = compile_runtime(Some(feature), false);
         }
         std::fs::read(&path)
             .unwrap_or_else(|e| panic!("failed to read user-app ELF {}: {}", path.display(), e))
@@ -149,7 +149,7 @@ mod test {
         let cmd = req.cmd_code().0;
         let payload = req.as_bytes().expect("as_bytes").to_vec();
 
-        // Retry until the appended frame is drained from flash. Issuing the
+        // Retry until the appended frame is drained from the selected log. Issuing the
         // command steps the emulator, which also lets the drain task run.
         let mut log_bytes: Vec<u8> = Vec::new();
         const HDR_LEN: usize = size_of::<MailboxRespHeaderVarSize>();
@@ -186,7 +186,7 @@ mod test {
             "GetLog returned no defmt frame bytes"
         );
         // Decode the rzCOBS stream against the user-app ELF.
-        let elf = user_app_elf();
+        let elf = user_app_elf(FEATURE);
         let table = defmt_decoder::Table::parse(&elf)
             .expect("failed to parse .defmt table")
             .expect("user-app ELF has no .defmt section");
@@ -224,6 +224,69 @@ mod test {
             messages
         );
 
+        lock.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn test_defmt_logging_panic() {
+        run_panic_test("test-defmt-logging-panic");
+    }
+
+    #[test]
+    fn test_defmt_logging_panic_ram() {
+        run_panic_test("test-defmt-logging-panic-ram");
+    }
+
+    fn run_panic_test(feature: &str) {
+        let lock = TEST_LOCK.lock().unwrap();
+        let mut hw = start_runtime_hw_model(TestParams {
+            feature: Some(feature),
+            ..Default::default()
+        });
+        let started = std::time::Instant::now();
+        while !hw.output().peek().contains("[panic-log] done") {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(120),
+                "Panic readback timed out; UART:\n{}",
+                hw.output().peek()
+            );
+            hw.step();
+        }
+        let output = hw.output().peek();
+        let mut bytes = Vec::new();
+        for line in output.lines() {
+            if let Some((_, hex)) = line.split_once("[panic-log] frame=") {
+                let hex = hex.trim();
+                assert_eq!(hex.len() % 2, 0, "Incomplete panic frame: {hex}");
+                for pair in hex.as_bytes().chunks_exact(2) {
+                    bytes.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+                }
+            }
+        }
+        assert!(
+            !bytes.is_empty(),
+            "Panic flush wrote no frames; UART:\n{output}"
+        );
+        let elf = user_app_elf(feature);
+        let table = defmt_decoder::Table::parse(&elf)
+            .expect("parse panic fixture ELF")
+            .expect("panic fixture has no defmt table");
+        let mut decoder = table.new_stream_decoder();
+        decoder.received(&bytes);
+        let mut messages = Vec::new();
+        loop {
+            match decoder.decode() {
+                Ok(frame) => messages.push(frame.display_message().to_string()),
+                Err(defmt_decoder::DecodeError::UnexpectedEof) => break,
+                Err(error) => panic!("Panic frame decode failed: {error:?}; {messages:?}"),
+            }
+        }
+        assert!(
+            messages.iter().any(|message| {
+                message.starts_with("panic: ") && message.contains("panic logging regression")
+            }),
+            "Panic reason missing from stored frames: {messages:?}"
+        );
         lock.fetch_add(1, Ordering::Relaxed);
     }
 }
