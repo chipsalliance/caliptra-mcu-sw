@@ -713,12 +713,9 @@ impl McuHwModel for ModelFpgaRealtime {
         // (buffered secret partitions latch at power-up); mutating the OTP
         // backing while the controller is live corrupts its background
         // integrity/consistency checks. The subsystem is in reset while the
-        // requested fuses are ORed in, so the OTP controller latches them
-        // cleanly. OTP is one-time programmable (bits only go 0->1), and
-        // the DOT/vendor-secret partitions are zero in the base image, so the
-        // standard fuses are preserved. Backdoor accesses must stay word-wide
-        // and volatile: byte or vector accesses can fault with SIGBUS.
-        if let Some(otp_memory) = params.otp_memory {
+        // requested bytes replace any residual RAM contents. Backdoor accesses
+        // must stay word-wide and volatile: byte or vector accesses can fault with SIGBUS.
+        if params.otp_memory.is_some() || params.otp_overlay.is_some() {
             // For hw 2.1 the base model has no `hold_in_reset` and has powered the subsystem
             // up, so it is reset again around the write.
             #[cfg(not(hw_rev = "latest"))]
@@ -727,23 +724,11 @@ impl McuHwModel for ModelFpgaRealtime {
                 std::thread::sleep(Duration::from_micros(1));
             }
             let mut otp_data = otp_backdoor.read();
-            if otp_memory.len() > otp_data.len() {
-                bail!(
-                    "otp_memory ({} bytes) is larger than the OTP backing memory ({} bytes)",
-                    otp_memory.len(),
-                    otp_data.len()
-                );
+            if let Some(otp_memory) = params.otp_memory {
+                crate::overlay_otp(&mut otp_data, 0, otp_memory)?;
             }
-            // Zero the overlay region first, then copy test data on top.
-            // The FPGA OTP backing RAM is NOT zero-initialized (it may
-            // contain a counting pattern or other residual data).  A plain
-            // OR would merge test bits with that residual data, producing
-            // wrong fuse values.
-            for dst in otp_data[..otp_memory.len()].iter_mut() {
-                *dst = 0;
-            }
-            for (dst, src) in otp_data.iter_mut().zip(otp_memory.iter()) {
-                *dst |= *src;
+            if let Some((offset, data)) = params.otp_overlay {
+                crate::overlay_otp(&mut otp_data, offset, data)?;
             }
             apply_vendor_key_overrides(
                 &mut otp_data,
