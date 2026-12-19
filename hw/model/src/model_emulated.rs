@@ -119,6 +119,22 @@ pub struct ModelEmulated {
     flash_storage: tempfile::TempDir,
 }
 
+impl ModelEmulated {
+    /// Snapshot the MCU instruction address and ABI registers for host-side
+    /// replacement tracing without changing the replacement's memory effects.
+    pub fn mcu_execution_state(&self) -> (u32, [u32; 3]) {
+        use caliptra_emu_cpu::xreg_file::XReg;
+        (
+            self.cpu.read_pc(),
+            [XReg::X10, XReg::X11, XReg::X1].map(|reg| {
+                self.cpu
+                    .read_xreg(reg)
+                    .expect("reading a valid MCU register")
+            }),
+        )
+    }
+}
+
 fn hash_slice(slice: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     std::hash::Hash::hash_slice(slice, &mut hasher);

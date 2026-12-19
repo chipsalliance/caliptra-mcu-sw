@@ -9,9 +9,6 @@
 #[link_section = ".patch_funcs"]
 #[inline(never)]
 fn __rom_patch(_1_0_0: &soc::regs::Soc, _1_4_0: &[u32; 12]) -> bool {
-    #[link_section = ".patch_funcs.owner_pk_hash_matches"]
-    static MARKER: [u8; 37] = *b"[mcu-rom-patch] owner_pk_hash_matches";
-    caliptra_mcu_romtime::patch_println(&MARKER, &[_1_4_0[0], _1_0_0.cptra_owner_pk_hash[0].get()]);
     let mut i = 0;
     while i < _1_4_0.len() {
         match (_1_0_0.cptra_owner_pk_hash.get(i), _1_4_0.get(i)) {

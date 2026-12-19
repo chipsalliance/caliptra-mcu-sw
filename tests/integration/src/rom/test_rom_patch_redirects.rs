@@ -6,14 +6,15 @@
 //!
 //! The replacements, in `tests/integration/rom_patches/redirects/`, are also the reference for how
 //! to write one; each says which rule it shows. Each keeps its original's behaviour and output, and
-//! also prints a marker line with some of its arguments, through one helper in `.patch_funcs`.
+//! is observed through a UART helper when its original permits writes, or through
+//! emulator-side entry/return tracing when its original's memory contract forbids them.
 //!
 //! Also: the demo patch on the firmware hitless update pass.
 
 use super::rom_patch_harness::{baseline_rom, rom_with_replacements};
 use super::test_rom_patch::{
-    demo_patch, lock, read_word, run, start, start_in, BLOB_ADDR, HW_FLOW_STATUS, MAX_CYCLES,
-    ORIGINAL_BANNER, PATCHED_BANNER, ROM_PATCH_ACTIVE, SETTLE_CYCLES,
+    demo_patch, lock, read_word, run, run_observed, start, start_in, BLOB_ADDR, HW_FLOW_STATUS,
+    MAX_CYCLES, ORIGINAL_BANNER, PATCHED_BANNER, ROM_PATCH_ACTIVE, SETTLE_CYCLES,
 };
 use crate::test::{build_lock, build_runtime, write_words};
 use caliptra_mcu_hw_model::{DefaultHwModel, McuHwModel};
@@ -26,7 +27,7 @@ const MARKER: &str = "[mcu-rom-patch] ";
 /// The ROM passes of the test, in order.
 const PASSES: [&str; 4] = ["cold", "firmware boot", "warm", "firmware boot after warm"];
 
-/// Each replacement: its original, its marker name, and how many times it runs on each of
+/// Each replacement: its original, its UART/host trace marker, and how many times it runs on each of
 /// [`PASSES`].
 const REPLACEMENTS: [(&str, &str, [usize; 4]); 8] = [
     (
@@ -97,7 +98,7 @@ fn marker_values(pass: &str, name: &str) -> Vec<Vec<u32>> {
         .filter_map(|line| line.strip_prefix(&start))
         .map(|values| {
             values
-                .split(' ')
+                .split_whitespace()
                 .map(|v| u32::from_str_radix(v, 16).expect("a marker value"))
                 .collect()
         })
@@ -105,13 +106,18 @@ fn marker_values(pass: &str, name: &str) -> Vec<Vec<u32>> {
 }
 
 /// Runs until `passes` ROM passes have started and the runtime has booted after the last.
-fn boot_to_runtime(hw: &mut DefaultHwModel, out: &mut String, passes: usize) {
+fn boot_to_runtime(
+    hw: &mut DefaultHwModel,
+    out: &mut String,
+    passes: usize,
+    observe: &mut impl FnMut(&mut DefaultHwModel, &mut String),
+) {
     let booted = |m: &mut DefaultHwModel| {
         m.mci_boot_milestones()
             .contains(McuBootMilestones::FIRMWARE_OS_INITIALIZED)
     };
     let limit = hw.cycle_count() + MAX_CYCLES;
-    run(hw, out, limit, |m, out| {
+    run_observed(hw, out, limit, observe, |m, out| {
         out.matches(ORIGINAL_BANNER).count() >= passes && booted(m)
     });
     assert_eq!(hw.mci_fw_fatal_error(), None, "fatal error; output:\n{out}");
@@ -150,6 +156,56 @@ fn rom_patch_eight_redirects() {
     expected.sort();
     assert_eq!(redirects, expected, "redirects");
 
+    #[cfg(not(feature = "fpga_realtime"))]
+    let traced: Vec<_> = patch
+        .redirects
+        .iter()
+        .filter_map(|redirect| {
+            let marker = REPLACEMENTS
+                .iter()
+                .find(|(original, _, _)| *original == redirect.target_name)?
+                .1;
+            matches!(
+                marker,
+                "read_mbox0_valid_axi_user" | "reset_reason_enum" | "owner_pk_hash_matches"
+            )
+            .then_some((redirect.replacement_addr, marker))
+        })
+        .collect();
+    #[cfg(not(feature = "fpga_realtime"))]
+    let mut pending: Vec<(u32, &str, u32)> = Vec::new();
+    #[cfg(not(feature = "fpga_realtime"))]
+    let mut observe = |hw: &mut DefaultHwModel, out: &mut String| {
+        let (pc, [a0, a1, ra]) = hw.mcu_execution_state();
+        if let Some(index) = pending
+            .iter()
+            .rposition(|(return_pc, _, _)| *return_pc == pc)
+        {
+            out.push_str(&hw.output().take(usize::MAX));
+            let (_, marker, input) = pending.remove(index);
+            let value = if marker == "read_mbox0_valid_axi_user" {
+                a1
+            } else {
+                a0
+            };
+            out.push_str(&format!("{MARKER}{marker} {input:08x} {value:08x}\n"));
+        }
+        if let Some((_, marker)) = traced.iter().find(|(entry, _)| *entry == pc) {
+            out.push_str(&hw.output().take(usize::MAX));
+            match *marker {
+                "owner_pk_hash_matches" => out.push_str(&format!("{MARKER}{marker} \n")),
+                "read_mbox0_valid_axi_user" => pending.push((ra, marker, a1)),
+                "reset_reason_enum" => {
+                    let raw = read_word(hw, HW_FLOW_STATUS + 4);
+                    pending.push((ra, marker, raw));
+                }
+                _ => unreachable!(),
+            }
+        }
+    };
+    #[cfg(feature = "fpga_realtime")]
+    let mut observe = |_: &mut DefaultHwModel, _: &mut String| {};
+
     // The release runtime boots faster, as it prints nothing.
     let runtime = {
         let lock = build_lock();
@@ -167,15 +223,17 @@ fn rom_patch_eight_redirects() {
     // Once a replacement runs, the cold pass has written the patch SRAM: wipe the blob, so that the
     // later passes can only use the patch SRAM.
     let mut out = String::new();
-    run(&mut hw, &mut out, MAX_CYCLES, |_, out| out.contains(MARKER));
+    run_observed(&mut hw, &mut out, MAX_CYCLES, &mut observe, |_, out| {
+        out.contains(MARKER)
+    });
     assert!(out.contains(MARKER), "no replacement ran:\n{out}");
     write_words(&mut hw, BLOB_ADDR, &[0u8; BLOB_AREA_SIZE]);
-    boot_to_runtime(&mut hw, &mut out, 2);
+    boot_to_runtime(&mut hw, &mut out, 2, &mut observe);
 
     let settle = hw.cycle_count() + SETTLE_CYCLES;
-    run(&mut hw, &mut out, settle, |_, _| false);
+    run_observed(&mut hw, &mut out, settle, &mut observe, |_, _| false);
     hw.warm_reset();
-    boot_to_runtime(&mut hw, &mut out, 4);
+    boot_to_runtime(&mut hw, &mut out, 4, &mut observe);
     assert_eq!(
         read_word(&mut hw, HW_FLOW_STATUS) & ROM_PATCH_ACTIVE,
         ROM_PATCH_ACTIVE,
