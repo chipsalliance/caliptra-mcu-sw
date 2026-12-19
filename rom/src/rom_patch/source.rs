@@ -16,7 +16,7 @@ pub struct SramPatchSource {
 impl SramPatchSource {
     /// # Safety
     /// `base` must be word-aligned and readable for `words` words without address
-    /// overflow. The integrator must keep the bytes stable through loading.
+    /// overflow. The ROM reads each word once before validation.
     #[inline(always)]
     pub const unsafe fn new(base: *const u32, words: usize) -> Self {
         Self { base, words }
@@ -35,7 +35,7 @@ impl RomPatchSource for SramPatchSource {
             return Err(McuError::ROM_PATCH_INVALID_SIZE);
         }
         // SAFETY: the constructor guarantees a readable, aligned range.
-        Ok(unsafe { self.base.add(word_index).read_volatile() })
+        Ok(unsafe { self.base.wrapping_add(word_index).read_volatile() })
     }
 }
 
