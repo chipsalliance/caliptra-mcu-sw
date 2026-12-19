@@ -9,18 +9,27 @@ on:
         description: Commit or ref whose recursive checkout and Cargo fetch should be reproduced
         type: string
         default: ""
+      transport-comparison:
+        description: Compare repeated default and HTTP/1.1 recursive fetches on one GCP runner
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       checkout-ref:
         description: Commit or ref to reproduce (empty uses the workflow ref)
         type: string
         default: ""
+      transport-comparison:
+        description: Compare transports (checkout-ref must be a full commit SHA)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   diagnose:
+    if: ${{ !inputs.transport-comparison }}
     name: Network diagnostics (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -151,3 +160,42 @@ jobs:
           test "$PREPARE_OUTCOME" = success
           test "$CHECKOUT_OUTCOME" = success
           test "$FETCH_OUTCOME" = success
+
+  compare_transports:
+    if: inputs.transport-comparison
+    name: Repeated Git HTTP comparison (one GCP runner)
+    runs-on: e2-standard-8-big-disk
+    timeout-minutes: 50
+    env:
+      SOURCE_COMMIT: ${{ inputs.checkout-ref }}
+      GIT_TERMINAL_PROMPT: "0"
+      GIT_LFS_SKIP_SMUDGE: "1"
+    steps:
+      - name: Prepare traceroute and evidence directory
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/network-diagnostics"
+          git --version > "$RUNNER_TEMP/network-diagnostics/setup.txt"
+          if ! command -v traceroute; then
+            timeout --kill-after=5s 90s sudo -A apt-get update -qy
+            timeout --kill-after=5s 90s sudo -A apt-get install -qy traceroute
+          fi
+      - name: Checkout diagnostic tools only
+        uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Run three alternating-order pairs of fresh recursive fetches
+        timeout-minutes: 40
+        shell: bash
+        run: bash .github/scripts/compare-git-transports.sh
+      - name: Upload experiment results even after failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-http-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/network-diagnostics/
+          retention-days: 7
+          if-no-files-found: error

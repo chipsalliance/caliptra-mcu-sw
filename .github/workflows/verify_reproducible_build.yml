@@ -15,6 +15,10 @@ on:
         description: Commit or ref to reproduce when network diagnostics are enabled
         type: string
         default: ""
+      diagnostics-transport-comparison:
+        description: In diagnostic mode, compare repeated pinned fetches on one GCP runner
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -28,6 +32,7 @@ jobs:
     uses: ./.github/workflows/github-network-diagnostics.yml
     with:
       checkout-ref: ${{ inputs.diagnostics-ref }}
+      transport-comparison: ${{ inputs.diagnostics-transport-comparison }}
 
   changes:
     if: github.event_name != 'workflow_dispatch' || !inputs.network-diagnostics
