@@ -186,6 +186,35 @@ fn rom_patch_fpga_hitless_update_pass() {
 }
 
 #[test]
+fn rom_patch_fpga_clears_stale_blob() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    {
+        let mut hw = start("", true, LifecycleControllerState::TestUnlocked0);
+        wait(&mut hw, None, |hw, out| {
+            booted(hw) && out.matches(PATCHED).count() >= 2
+        });
+        assert!(active(&mut hw));
+    }
+    let mut hw = start("", false, LifecycleControllerState::TestUnlocked0);
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw) && out.matches(ORIGINAL).count() >= 2
+    });
+    assert!(!output.contains(PATCHED), "{output}");
+    assert!(!active(&mut hw));
+}
+
+#[test]
+fn rom_patch_fpga_test_locked_allows_patch() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut hw = start("", true, LifecycleControllerState::TestLocked0);
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw) && out.matches(PATCHED).count() >= 2
+    });
+    assert!(!output.contains(ORIGINAL), "{output}");
+    assert!(active(&mut hw));
+}
+
+#[test]
 fn rom_patch_fpga_eight_redirects() {
     let _lock = TEST_LOCK.lock().unwrap();
     let patch: caliptra_mcu_builder::RomPatch =
