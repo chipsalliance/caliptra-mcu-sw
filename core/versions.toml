@@ -4,4 +4,4 @@
 # 2.1 preserves main-2.1's Core baseline. Latest pins caliptra-2.2-dev.
 [versions]
 "2.1" = "757b7445b18483d624612f03b195cbff2b415963"
-latest = "87eb089cf804239f7d98858c82baa6ff6f2ed7ce"
+latest = "ba31ac1138718397e0e61b519cf70e586374e518"
