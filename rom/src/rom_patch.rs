@@ -62,9 +62,7 @@ use caliptra_mcu_rom_patch::{
 use core::mem::offset_of;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 
-/// Size of the reference staging SRAM source.
-pub use caliptra_mcu_rom_patch::BLOB_AREA_SIZE;
-pub use caliptra_mcu_rom_patch::{validate_source, RomPatchSource, ValidatedPatch};
+pub use caliptra_mcu_rom_patch::{RomPatchSource, BLOB_AREA_SIZE};
 
 pub mod source;
 

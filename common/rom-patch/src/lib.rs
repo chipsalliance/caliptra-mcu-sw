@@ -74,11 +74,12 @@ Abstract:
 
 #![no_std]
 
+use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 
 use caliptra_mcu_error::McuError;
-use zerocopy::little_endian::U16;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+use zerocopy::little_endian::{U16, U32};
+use zerocopy::{transmute_ref, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// Start Header opcode.
 pub const OP_START: u8 = 0xA1;
@@ -93,8 +94,8 @@ pub const OP_WRITE_PATCH_FUNCTION: u8 = 0xB2;
 pub const WORD_BYTES: usize = 4;
 /// Most redirects one patch can hold; each takes one PMP entry.
 pub const MAX_REDIRECTS: usize = 8;
-/// Size in bytes of the reference staging SRAM source. Other integrator sources
-/// advertise their own capacity; the ROM reads only the declared patch size.
+/// Maximum blob size in bytes, including both headers. The ROM copies only
+/// the declared words into a DCCM stack buffer of this size.
 pub const BLOB_AREA_SIZE: usize = 4096;
 
 /// Patch SRAM byte offset of the `total_words` word. It is pushed first, so it
@@ -295,92 +296,132 @@ pub trait PatchSram {
 }
 
 /// Integrator-selected patch storage, addressed in little-endian 32-bit words.
-///
 /// ROM implementations must not panic or call patchable code. Implement methods
 /// with `#[inline(always)]` or place them in `.text.nonpatchable`.
-/// Storage must remain unchanged from validation through loading. An integrator
-/// may snapshot mutable storage in `validate`, provided subsequent reads use
-/// that snapshot. Neither the default validator nor the loader makes a copy.
 pub trait RomPatchSource {
     fn capacity_words(&self) -> usize;
     fn read_word(&mut self, word_index: usize) -> Result<u32, McuError>;
-
-    /// Validate the source using the shared format and region checks.
-    /// Overrides can prepare a stable view before calling [`validate_source`].
-    #[inline(always)]
-    fn validate(
-        &mut self,
-        regions: &Regions,
-    ) -> Result<Option<ValidatedPatch<'_, Self>>, McuError> {
-        validate_source(self, regions)
-    }
 }
 
-/// Validated metadata borrowing the source that will be loaded.
+/// Read the declared words once, in order. All source I/O finishes before
+/// `apply` validates and loads the same bytes. The first SRAM push is irreversible.
+#[cfg_attr(feature = "rom", link_section = ".text.nonpatchable")]
+#[inline(never)]
+pub fn apply_source<R: RomPatchSource, S: PatchSram>(
+    source: &mut R,
+    regions: &Regions,
+    sram: &mut S,
+) -> Result<Option<NonZeroUsize>, McuError> {
+    let capacity = source.capacity_words();
+    if capacity == 0 {
+        return Ok(None);
+    }
+    let first = source.read_word(0)?;
+    let header: StartHeader = zerocopy::transmute!(first.to_le_bytes());
+    if header.opcode != OP_START {
+        return Ok(None);
+    }
+    let count = usize::from(header.patch_size_words.get());
+    if count < 2 || count > capacity {
+        return Err(McuError::ROM_PATCH_INVALID_SIZE);
+    }
+    // Avoid a memset in early ROM. Only the initialized prefix is passed to apply.
+    let mut buffer = [MaybeUninit::<u32>::uninit(); BLOB_AREA_SIZE / WORD_BYTES];
+    let words = buffer
+        .get_mut(..count)
+        .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+    let (head, tail) = words
+        .split_first_mut()
+        .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+    head.write(first.to_le());
+    for (index, word) in tail.iter_mut().enumerate() {
+        word.write(source.read_word(index.wrapping_add(1))?.to_le());
+    }
+    // SAFETY: word zero and every subsequent word were written, or we returned early.
+    let blob = unsafe { words.assume_init_ref() };
+    apply(blob.as_bytes(), regions, sram)
+}
+
+/// A fully validated ROM patch borrowing directly from its input blob.
 ///
-/// Fields are private so source implementations must use [`validate_source`]
-/// to obtain this proof of the common format, bounds, and region checks.
-pub struct ValidatedPatch<'a, R: RomPatchSource + ?Sized> {
-    source: &'a mut R,
-    patch_words: usize,
+/// Constructing a `ValidatedPatch` proves all headers, bounds, regions,
+/// uniqueness, and replacement offsets before any write reaches [`PatchSram`].
+/// `load` is therefore infallible.
+struct ValidatedPatch<'a> {
+    redirects: &'a [RedirectOp],
+    writes_bytes: &'a [u8],
     rom_base: u32,
     patch_funcs_base: u32,
     total_words: u32,
     redirect_count: NonZeroUsize,
 }
 
-impl<'a, R: RomPatchSource + ?Sized> ValidatedPatch<'a, R> {
+impl<'a> ValidatedPatch<'a> {
     /// Parses and validates a patch blob without writing to patch SRAM.
     ///
     /// Returns `Ok(None)` if `blob` is empty or does not start with [`OP_START`].
     /// Returns `Err(McuError::ROM_PATCH_*)` if the blob or `regions` is invalid.
     #[inline(always)]
-    fn parse(source: &'a mut R, regions: &Regions) -> Result<Option<Self>, McuError> {
-        if source.capacity_words() == 0 {
-            return Ok(None);
-        }
-        let start = source.read_word(0)?;
-        if start as u8 != OP_START {
+    fn parse(blob: &'a [u8], regions: &Regions) -> Result<Option<Self>, McuError> {
+        if !matches!(blob.first(), Some(&OP_START)) {
             return Ok(None);
         }
         let regions = regions.validate()?;
 
-        let redirect_count = ((start >> 8) & 0xff) as usize;
+        let (start_chunk, _) = blob
+            .split_first_chunk::<WORD_BYTES>()
+            .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+        let start: &StartHeader = transmute_ref!(start_chunk);
+        let redirect_count = usize::from(start.redirect_count);
         if redirect_count > MAX_REDIRECTS {
             return Err(McuError::ROM_PATCH_TOO_MANY_REDIRECTS);
         }
         let redirect_count =
             NonZeroUsize::new(redirect_count).ok_or(McuError::ROM_PATCH_NO_REDIRECTS)?;
 
-        let patch_size_words = (start >> 16) as usize;
-        if patch_size_words < 2 || patch_size_words > source.capacity_words() {
+        let patch_size_words = usize::from(start.patch_size_words.get());
+        if patch_size_words < 2 {
             return Err(McuError::ROM_PATCH_INVALID_SIZE);
         }
-        let end = source.read_word(patch_size_words - 1)?;
-        if end as u8 != OP_END {
+        // `patch_size_words <= 0xFFFF`, so `patch_size_words * WORD_BYTES <= 0x3_FFFC`.
+        let patch_bytes = patch_size_words.wrapping_mul(WORD_BYTES);
+        let (patch, _) = blob
+            .split_at_checked(patch_bytes)
+            .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+
+        // Slice off the Start Header at the front and End Header at the back.
+        let (_, after_start) = patch
+            .split_first_chunk::<WORD_BYTES>()
+            .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+        let (body, end_chunk) = after_start
+            .split_last_chunk::<WORD_BYTES>()
+            .ok_or(McuError::ROM_PATCH_MISSING_END_HEADER)?;
+        let end: &EndHeader = transmute_ref!(end_chunk);
+        if end.opcode != OP_END {
             return Err(McuError::ROM_PATCH_MISSING_END_HEADER);
         }
-        if end >> 8 != 0 {
+        if end.reserved != [0; 3] {
             return Err(McuError::ROM_PATCH_RESERVED_NOT_ZERO);
         }
 
-        let writes_start = 1 + redirect_count.get() * 2;
-        if writes_start > patch_size_words - 1 {
-            return Err(McuError::ROM_PATCH_OP_OVERRUN);
-        }
+        let redirects_bytes_len = redirect_count
+            .get()
+            .wrapping_mul(core::mem::size_of::<RedirectOp>());
+        let (redirects_bytes, writes_bytes) = body
+            .split_at_checked(redirects_bytes_len)
+            .ok_or(McuError::ROM_PATCH_OP_OVERRUN)?;
+        let redirects = <[RedirectOp]>::ref_from_bytes(redirects_bytes)
+            .map_err(|_| McuError::ROM_PATCH_OP_OVERRUN)?;
 
         let mut replacement_end_words: usize = 0;
-        for idx in 0..redirect_count.get() {
-            let op = source.read_word(1 + idx * 2)?;
-            if op as u8 != OP_REDIRECT {
+        for (idx, op) in redirects.iter().enumerate() {
+            if op.opcode != OP_REDIRECT {
                 return Err(McuError::ROM_PATCH_UNEXPECTED_OPCODE);
             }
-            if op >> 8 != 0 {
+            if op.reserved != [0; 3] {
                 return Err(McuError::ROM_PATCH_RESERVED_NOT_ZERO);
             }
-            let data = source.read_word(2 + idx * 2)?;
-            let target_words = data & 0xffff;
-            let target_offset = target_words.wrapping_mul(WORD_BYTES as u32);
+            let target_offset = u32::from(op.target_words.get()).wrapping_mul(WORD_BYTES as u32);
             let target = regions
                 .rom_base
                 .checked_add(target_offset)
@@ -391,42 +432,46 @@ impl<'a, R: RomPatchSource + ?Sized> ValidatedPatch<'a, R> {
             if target < regions.patchable_start || target_end > regions.patchable_end {
                 return Err(McuError::ROM_PATCH_TARGET_OUT_OF_RANGE);
             }
-            for prev in 0..idx {
-                if source.read_word(2 + prev * 2)? & 0xffff == target_words {
-                    return Err(McuError::ROM_PATCH_DUPLICATE_TARGET);
-                }
+            if redirects
+                .iter()
+                .take(idx)
+                .any(|prev| prev.target_words == op.target_words)
+            {
+                return Err(McuError::ROM_PATCH_DUPLICATE_TARGET);
             }
-            let rep_end_words = ((data >> 16) as usize).wrapping_add(1);
+            // `replacement_words <= 0xFFFF`, so `+ 1` fits in `usize`.
+            let rep_end_words = usize::from(op.replacement_words.get()).wrapping_add(1);
             if rep_end_words > replacement_end_words {
                 replacement_end_words = rep_end_words;
             }
         }
 
-        let mut cursor = writes_start;
+        let mut cursor = writes_bytes;
         let mut write_end_words: usize = 0;
-        while cursor < patch_size_words - 1 {
-            let hdr = source.read_word(cursor)?;
-            if hdr as u8 != OP_WRITE_PATCH_FUNCTION {
+        while !cursor.is_empty() {
+            let (hdr_chunk, rest) = cursor
+                .split_first_chunk::<WORD_BYTES>()
+                .ok_or(McuError::ROM_PATCH_OP_OVERRUN)?;
+            let hdr: &WriteOpHeader = transmute_ref!(hdr_chunk);
+            if hdr.opcode != OP_WRITE_PATCH_FUNCTION {
                 return Err(McuError::ROM_PATCH_UNEXPECTED_OPCODE);
             }
-            let data_words = ((hdr >> 8) & 0xff) as usize;
+            let data_words = usize::from(hdr.data_words);
             if data_words == 0 {
                 return Err(McuError::ROM_PATCH_EMPTY_WRITE);
             }
-            if (hdr >> 16) as usize != write_end_words {
+            if usize::from(hdr.offset_words.get()) != write_end_words {
                 return Err(McuError::ROM_PATCH_WRITE_NOT_CONTIGUOUS);
             }
-            if data_words > patch_size_words - 2 - cursor {
-                return Err(McuError::ROM_PATCH_OP_OVERRUN);
-            }
+            let data_bytes = data_words.wrapping_mul(WORD_BYTES);
+            let (_, next) = rest
+                .split_at_checked(data_bytes)
+                .ok_or(McuError::ROM_PATCH_OP_OVERRUN)?;
             write_end_words = write_end_words
                 .checked_add(data_words)
                 .filter(|&w| w <= regions.patch_funcs_capacity_words)
                 .ok_or(McuError::ROM_PATCH_PATCH_FUNCS_OVERFLOW)?;
-            for word in cursor + 1..cursor + 1 + data_words {
-                source.read_word(word)?;
-            }
-            cursor += 1 + data_words;
+            cursor = next;
         }
 
         if replacement_end_words > write_end_words {
@@ -435,8 +480,8 @@ impl<'a, R: RomPatchSource + ?Sized> ValidatedPatch<'a, R> {
 
         let total_words = PATCH_FUNCS_OFFSET_WORDS.wrapping_add(write_end_words) as u32;
         Ok(Some(Self {
-            source,
-            patch_words: patch_size_words,
+            redirects,
+            writes_bytes,
             rom_base: regions.rom_base,
             patch_funcs_base: regions.patch_funcs_base,
             total_words,
@@ -446,87 +491,44 @@ impl<'a, R: RomPatchSource + ?Sized> ValidatedPatch<'a, R> {
 
     /// Pushes the validated patch SRAM image into `sram` in sequential order.
     ///
-    /// Source I/O failures remain fatal even after successful validation.
+    /// Infallible: all format, region, and capacity checks have already passed.
+    /// Returns the number of redirects pushed.
     #[inline(always)]
-    fn load<S: PatchSram>(self, sram: &mut S) -> Result<NonZeroUsize, McuError> {
+    fn load<S: PatchSram>(self, sram: &mut S) -> NonZeroUsize {
         sram.push(self.total_words);
         sram.push(self.redirect_count.get() as u32);
 
-        for idx in 0..self.redirect_count.get() {
-            let data = self.source.read_word(2 + idx * 2)?;
+        for op in self.redirects {
             let target = self
                 .rom_base
-                .wrapping_add((data & 0xffff).wrapping_mul(WORD_BYTES as u32));
-            let replacement = self
-                .patch_funcs_base
-                .wrapping_add((data >> 16).wrapping_mul(WORD_BYTES as u32));
+                .wrapping_add(u32::from(op.target_words.get()).wrapping_mul(WORD_BYTES as u32));
+            let replacement = self.patch_funcs_base.wrapping_add(
+                u32::from(op.replacement_words.get()).wrapping_mul(WORD_BYTES as u32),
+            );
             sram.push(target);
             sram.push(replacement);
         }
-        for _ in self.redirect_count.get()..MAX_REDIRECTS {
+        for _ in self.redirects.len()..MAX_REDIRECTS {
             sram.push(0);
             sram.push(0);
         }
 
-        let mut cursor = 1 + self.redirect_count.get() * 2;
-        while cursor < self.patch_words - 1 {
-            let hdr = self.source.read_word(cursor)?;
-            let data_words = ((hdr >> 8) & 0xff) as usize;
-            if data_words == 0 || data_words > self.patch_words - 2 - cursor {
-                return Err(McuError::ROM_PATCH_OP_OVERRUN);
+        let mut cursor = self.writes_bytes;
+        while let Some((hdr_chunk, rest)) = cursor.split_first_chunk::<WORD_BYTES>() {
+            let hdr: &WriteOpHeader = transmute_ref!(hdr_chunk);
+            let data_bytes = usize::from(hdr.data_words).wrapping_mul(WORD_BYTES);
+            let Some((data, next)) = rest.split_at_checked(data_bytes) else {
+                break;
+            };
+            if let Ok(words) = <[U32]>::ref_from_bytes(data) {
+                for word in words {
+                    sram.push(word.get());
+                }
             }
-            for word in cursor + 1..cursor + 1 + data_words {
-                sram.push(self.source.read_word(word)?);
-            }
-            cursor += 1 + data_words;
+            cursor = next;
         }
 
-        Ok(self.redirect_count)
-    }
-}
-
-/// Shared validator used by source implementations, including custom overrides.
-#[inline(always)]
-pub fn validate_source<'a, R: RomPatchSource + ?Sized>(
-    source: &'a mut R,
-    regions: &Regions,
-) -> Result<Option<ValidatedPatch<'a, R>>, McuError> {
-    ValidatedPatch::parse(source, regions)
-}
-
-/// Validate and load the integrator's single source, without copying its blob.
-#[cfg_attr(feature = "rom", link_section = ".text.nonpatchable")]
-#[inline(never)]
-pub fn apply_source<R: RomPatchSource, S: PatchSram>(
-    source: &mut R,
-    regions: &Regions,
-    sram: &mut S,
-) -> Result<Option<NonZeroUsize>, McuError> {
-    match source.validate(regions)? {
-        Some(patch) => Ok(Some(patch.load(sram)?)),
-        None => Ok(None),
-    }
-}
-
-struct SliceSource<'a>(&'a [u8]);
-
-impl RomPatchSource for SliceSource<'_> {
-    #[inline(always)]
-    fn capacity_words(&self) -> usize {
-        self.0.len() / WORD_BYTES
-    }
-
-    #[inline(always)]
-    fn read_word(&mut self, word_index: usize) -> Result<u32, McuError> {
-        let offset = word_index
-            .checked_mul(WORD_BYTES)
-            .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
-        let bytes = self
-            .0
-            .get(offset..)
-            .and_then(|b| b.first_chunk::<WORD_BYTES>())
-            .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
-        Ok(u32::from_le_bytes(*bytes))
+        self.redirect_count
     }
 }
 
@@ -549,13 +551,10 @@ pub fn apply<S: PatchSram>(
     regions: &Regions,
     sram: &mut S,
 ) -> Result<Option<NonZeroUsize>, McuError> {
-    if !matches!(blob.first(), Some(&OP_START)) {
-        return Ok(None);
+    match ValidatedPatch::parse(blob, regions)? {
+        Some(patch) => Ok(Some(patch.load(sram))),
+        None => Ok(None),
     }
-    if blob.len() < WORD_BYTES {
-        return Err(McuError::ROM_PATCH_INVALID_SIZE);
-    }
-    apply_source(&mut SliceSource(blob), regions, sram)
 }
 
 #[cfg(test)]
@@ -618,49 +617,39 @@ mod tests {
     }
 
     #[test]
-    fn source_validation_and_read_failures() {
-        struct Source {
-            words: Vec<u32>,
-            validated: bool,
+    fn source_is_read_once_before_any_push() {
+        struct Source<'a> {
+            words: &'a [U32],
+            next: usize,
             fail_at: Option<usize>,
         }
-        impl RomPatchSource for Source {
+        impl RomPatchSource for Source<'_> {
             fn capacity_words(&self) -> usize {
                 self.words.len()
             }
             fn read_word(&mut self, index: usize) -> Result<u32, McuError> {
+                assert_eq!(index, self.next);
+                self.next += 1;
                 if self.fail_at == Some(index) {
                     return Err(McuError::ROM_OTP_READ_ERROR);
                 }
-                self.words
-                    .get(index)
-                    .copied()
-                    .ok_or(McuError::ROM_PATCH_INVALID_SIZE)
-            }
-            fn validate(
-                &mut self,
-                regions: &Regions,
-            ) -> Result<Option<ValidatedPatch<'_, Self>>, McuError> {
-                self.validated = true;
-                validate_source(self, regions)
+                Ok(self.words[index].get())
             }
         }
         let blob = patch(
             1,
             &[RedirectOp::new(0x40, 0).as_bytes(), &write(0, &[9; 4])],
         );
-        for fail_at in [None, Some(4)] {
+        let words = <[U32]>::ref_from_bytes(&blob).unwrap();
+        for fail_at in [None, Some(words.len() - 1)] {
             let mut source = Source {
-                words: blob
-                    .chunks_exact(4)
-                    .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-                    .collect(),
-                validated: false,
+                words,
+                next: 0,
                 fail_at,
             };
             let mut sram = Vec::new();
             let result = apply_source(&mut source, &REGIONS, &mut sram);
-            assert!(source.validated);
+            assert_eq!(source.next, words.len());
             if fail_at.is_some() {
                 assert_eq!(result, Err(McuError::ROM_OTP_READ_ERROR));
                 assert!(sram.is_empty());
