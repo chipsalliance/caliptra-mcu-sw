@@ -241,6 +241,9 @@ pub struct InitParams<'a> {
     /// Optional ROM patch source blob, preloaded before the FPGA MCU starts.
     /// FPGA initialization clears the reserved source area when absent.
     pub rom_patch_blob: Option<&'a [u8]>,
+    /// Optional `(byte_offset, bytes)` slice overlaid onto OTP memory without
+    /// disturbing fuses outside `[byte_offset..byte_offset + bytes.len()]`.
+    pub otp_overlay: Option<(usize, &'a [u8])>,
     /// Send Caliptra's UART output to this model's `Output` (alongside the
     /// MCU's) instead of printing it to stdout. Caliptra's test pass/fail
     /// bytes then set the `Output` exit status rather than exiting the
@@ -295,6 +298,16 @@ pub struct InitParams<'a> {
 
     /// Target provisioning stage. The harness will provision OTP up to (but not including) this stage.
     pub target_provisioning_stage: ProvisioningStage,
+}
+
+/// Replace only the requested bytes, preserving the rest of the provisioned image.
+fn overlay_otp(image: &mut [u8], offset: usize, data: &[u8]) -> Result<()> {
+    let dest = image
+        .get_mut(offset..)
+        .and_then(|tail| tail.get_mut(..data.len()))
+        .ok_or_else(|| anyhow!("{} OTP bytes at offset {offset:#x} do not fit", data.len()))?;
+    dest.copy_from_slice(data);
+    Ok(())
 }
 
 impl InitParams<'_> {
@@ -369,6 +382,7 @@ impl Default for InitParams<'_> {
             i3c_port: None,
             capture_mcu_exit: false,
             rom_patch_blob: None,
+            otp_overlay: None,
             caliptra_uart_to_output: false,
             log_otp_dai: false,
             dot_flash_initial_contents: None,
