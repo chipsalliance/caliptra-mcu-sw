@@ -19,6 +19,10 @@ on:
         description: In diagnostic mode, compare repeated pinned fetches on one GCP runner
         type: boolean
         default: false
+      diagnostics-submodule-retry-test:
+        description: In diagnostic mode, test bounded retries reusing partial checkouts
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -33,6 +37,7 @@ jobs:
     with:
       checkout-ref: ${{ inputs.diagnostics-ref }}
       transport-comparison: ${{ inputs.diagnostics-transport-comparison }}
+      submodule-retry-test: ${{ inputs.diagnostics-submodule-retry-test }}
 
   changes:
     if: github.event_name != 'workflow_dispatch' || !inputs.network-diagnostics

@@ -13,6 +13,10 @@ on:
         description: Compare repeated default and HTTP/1.1 recursive fetches on one GCP runner
         type: boolean
         default: false
+      submodule-retry-test:
+        description: Test bounded retries that reuse partial submodule checkouts
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       checkout-ref:
@@ -23,13 +27,26 @@ on:
         description: Compare transports (checkout-ref must be a full commit SHA)
         type: boolean
         default: false
+      submodule-retry-test:
+        description: Test retry recovery (checkout-ref must be a full commit SHA)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  reject_conflicting_modes:
+    if: inputs.transport-comparison && inputs.submodule-retry-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: |
+          echo "::error::Select either transport comparison or submodule retry testing, not both."
+          exit 2
+
   diagnose:
-    if: ${{ !inputs.transport-comparison }}
+    if: ${{ !inputs.transport-comparison && !inputs.submodule-retry-test }}
     name: Network diagnostics (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -162,7 +179,7 @@ jobs:
           test "$FETCH_OUTCOME" = success
 
   compare_transports:
-    if: inputs.transport-comparison
+    if: inputs.transport-comparison && !inputs.submodule-retry-test
     name: Repeated Git HTTP comparison (one GCP runner)
     runs-on: e2-standard-8-big-disk
     timeout-minutes: 50
@@ -196,6 +213,45 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: git-http-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/network-diagnostics/
+          retention-days: 7
+          if-no-files-found: error
+
+  test_submodule_retries:
+    if: inputs.submodule-retry-test && !inputs.transport-comparison
+    name: Submodule retry recovery (one GCP runner)
+    runs-on: e2-standard-8-big-disk
+    timeout-minutes: 60
+    env:
+      SOURCE_COMMIT: ${{ inputs.checkout-ref }}
+      GIT_TERMINAL_PROMPT: "0"
+      GIT_LFS_SKIP_SMUDGE: "1"
+    steps:
+      - name: Prepare traceroute and evidence directory
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/network-diagnostics"
+          git --version > "$RUNNER_TEMP/network-diagnostics/setup.txt"
+          if ! command -v traceroute; then
+            timeout --kill-after=5s 90s sudo -A apt-get update -qy
+            timeout --kill-after=5s 90s sudo -A apt-get install -qy traceroute
+          fi
+      - name: Checkout diagnostic tools only
+        uses: actions/checkout@v7
+        timeout-minutes: 3
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Run three resumable recursive-fetch trials
+        timeout-minutes: 45
+        shell: bash
+        run: bash .github/scripts/test-submodule-retries.sh
+      - name: Upload attempt history and recovery results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: submodule-retry-test-${{ github.run_attempt }}
           path: ${{ runner.temp }}/network-diagnostics/
           retention-days: 7
           if-no-files-found: error
