@@ -1467,7 +1467,8 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
 
     // The fixture builder acquires the same lock for its source edits.
     drop(rom_lock);
-    let rom_patch_files = if shard_index == 0
+    let rom_patch_files = if !is_release
+        && shard_index == 0
         && crate::hardware_revision()?.supports(caliptra_mcu_hw_revision::Capability::RomPatching)
     {
         crate::rom_patch_tests::build_rom_patch_test_artifacts(platform)?
