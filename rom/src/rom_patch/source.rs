@@ -64,10 +64,9 @@ impl OtpPatchSource {
     #[inline(always)]
     fn wait_for_idle(&self) -> Result<(), McuError> {
         for _ in 0..1_000_000 {
-            if self
-                .registers
-                .otp_status
-                .is_set(otp_ctrl::bits::OtpStatus::DaiIdle)
+            let status = self.registers.otp_status.extract();
+            if status.is_set(otp_ctrl::bits::OtpStatus::DaiIdle)
+                && !status.is_set(otp_ctrl::bits::OtpStatus::CheckPending)
             {
                 return Ok(());
             }
@@ -91,12 +90,16 @@ impl RomPatchSource for OtpPatchSource {
             .first_word
             .checked_add(word_index)
             .and_then(|word| word.checked_mul(4))
-            .filter(|&byte| byte <= u32::MAX as usize)
+            .filter(|&byte| byte <= otp_ctrl::bits::DirectAccessAddress::Address.mask as usize)
             .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
         // Early patch loading cannot call the ordinary, patchable OTP driver.
         self.wait_for_idle()?;
-        self.registers.direct_access_address.set(address as u32);
-        self.registers.direct_access_cmd.set(1);
+        self.registers
+            .direct_access_address
+            .write(otp_ctrl::bits::DirectAccessAddress::Address.val(address as u32));
+        self.registers
+            .direct_access_cmd
+            .write(otp_ctrl::bits::DirectAccessCmd::Rd::SET);
         self.wait_for_idle()?;
         // All bits below DAI_IDLE (30) and CHECK_PENDING (31) report errors.
         if self.registers.otp_status.get() & ((1 << 30) - 1) != 0 {
