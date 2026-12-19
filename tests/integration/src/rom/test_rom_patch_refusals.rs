@@ -4,18 +4,12 @@
 //! cannot patch, on real ROM builds. The bad replacements are in
 //! `tests/integration/rom_patches/refusals/` and `ninth_redirect/`. No test boots the ROM.
 
-use super::rom_patch_harness::{baseline_rom, rom_with_replacements};
+use super::rom_patch_harness::artifact;
 use super::test_rom_patch::lock;
-use std::path::Path;
 
-/// The builder's error for the patch from `baseline` to `modified`.
-fn refusal(baseline: &Path, modified: &Path) -> String {
-    let err = caliptra_mcu_builder::rom_patch_build(
-        &baseline.with_extension("elf"),
-        &modified.with_extension("elf"),
-    )
-    .expect_err("the patch builder accepted the patch");
-    let err = format!("{err:#}");
+/// The builder's recorded error for an incompatible patch.
+fn refusal(name: &str) -> String {
+    let err = String::from_utf8(artifact(name)).expect("reading prebuilt builder refusal");
     println!("{err}");
     err
 }
@@ -37,7 +31,7 @@ fn assert_line(err: &str, needles: &[&str]) {
 )]
 fn rom_patch_refuses_bad_replacements() {
     let _lock = lock();
-    let err = refusal(&baseline_rom(""), &rom_with_replacements(&["refusals"]));
+    let err = refusal("refusals/refusal.txt");
     assert!(err.starts_with("refused:\n"), "{err}");
     assert_eq!(
         err.lines().count(),
@@ -99,10 +93,7 @@ fn rom_patch_refuses_bad_replacements() {
 )]
 fn rom_patch_refuses_nine_redirects() {
     let _lock = lock();
-    let err = refusal(
-        &baseline_rom(""),
-        &rom_with_replacements(&["redirects", "ninth_redirect"]),
-    );
+    let err = refusal("redirects_ninth_redirect/refusal.txt");
     assert!(
         err.starts_with("9 redirects, more than the 8 the ROM has PMP entries for"),
         "{err}"
@@ -110,7 +101,7 @@ fn rom_patch_refuses_nine_redirects() {
 }
 
 /// ROMs built with different Cargo features differ outside `.patch_funcs`. Reuses the ROMs that
-/// the other tests build.
+/// the build stage prepares for the other tests.
 #[test]
 #[cfg_attr(
     feature = "fpga_realtime",
@@ -118,7 +109,7 @@ fn rom_patch_refuses_nine_redirects() {
 )]
 fn rom_patch_refuses_roms_with_different_features() {
     let _lock = lock();
-    let err = refusal(&baseline_rom(""), &baseline_rom("test-rom-exception"));
+    let err = refusal("different-features.txt");
     assert!(
         err.starts_with("the modified ROM differs from the baseline outside .patch_funcs"),
         "{err}"
