@@ -197,14 +197,21 @@ fn rom_patch_fpga_eight_redirects() {
         Some(patch.blob),
         LifecycleControllerState::TestUnlocked0,
     );
-    let output = wait(&mut hw, None, |hw, _| booted(hw));
-    for (name, count) in [
+    let expected_markers = [
         ("configure_wdt", 1),
         ("lifecycle_init", 1),
         ("verify_mcu_mbox_axi_users", 1),
         ("fw_boot_run", 1),
         ("pk_hash_volatile_lock", 1),
-    ] {
+    ];
+    // The boot milestone can arrive before the last UART message.
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw)
+            && expected_markers
+                .iter()
+                .all(|(name, _)| out.contains(&format!("[mcu-rom-patch] {name} ")))
+    });
+    for (name, count) in expected_markers {
         let marker = format!("[mcu-rom-patch] {name} ");
         assert_eq!(output.matches(&marker).count(), count, "{name}:\n{output}");
     }
