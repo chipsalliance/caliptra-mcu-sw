@@ -18,7 +18,6 @@ use anyhow::{Context, Result};
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 const LICENSE: &str = "// Licensed under the Apache-2.0 license";
 const INSERT: &str = "// insert: ";
@@ -29,9 +28,19 @@ const LEFTOVER: &str = "restoring the ROM source that a killed run left edited";
 const WRITTEN: &str = ".written";
 const PARTIAL: &str = ".partial";
 
-/// Prepare immutable ROM-patch test inputs for one platform. All source edits
-/// and compilations happen here, under the firmware-build lock, not on runners.
-pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<PathBuf> {
+/// Keep this file open while compiling ROMs. Fixture builds temporarily edit
+/// the same sources, and a killed build may have left those edits behind.
+pub(crate) fn lock_and_restore() -> Result<std::fs::File> {
+    std::fs::create_dir_all(PROJECT_ROOT.join("target"))?;
+    let lock = std::fs::File::create(PROJECT_ROOT.join("target/firmware-build.lock"))?;
+    lock.lock()?;
+    restore().context(LEFTOVER)?;
+    Ok(lock)
+}
+
+/// Return the same named inputs for a firmware bundle or a standalone run.
+/// No caller keeps paths into the build directory after releasing the lock.
+pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<Vec<(String, Vec<u8>)>> {
     anyhow::ensure!(
         matches!(platform, "emulator" | "fpga"),
         "unsupported ROM patch test platform: {platform}"
@@ -40,18 +49,20 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<PathBuf> {
         crate::hardware_revision()?.supports(caliptra_mcu_hw_revision::Capability::RomPatching),
         "ROM patch test artifacts require patch-capable hardware"
     );
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::create_dir_all(PROJECT_ROOT.join("target"))?;
-    let lock = std::fs::File::create(PROJECT_ROOT.join("target/firmware-build.lock"))?;
-    lock.lock()?;
-    restore().context(LEFTOVER)?;
-    let output = work_dir(platform);
-    std::fs::create_dir_all(&output)?;
+    let _lock = lock_and_restore()?;
+    let tempdir = tempfile::tempdir_in(PROJECT_ROOT.join("target"))?;
+    let output = tempdir.path();
     std::fs::write(output.join("platform.txt"), platform)?;
     for feature in ["", "test-rom-exception", "test-fw-manifest-dot-hitless"] {
-        let baseline = patchable_rom(platform, feature, &[], &format!("baseline-{feature}"))?;
-        let modified = patchable_rom(
+        let baseline = build_and_keep(
+            output,
+            platform,
+            feature,
+            &[],
+            &format!("baseline-{feature}"),
+        )?;
+        let modified = build_and_keep(
+            output,
             platform,
             feature,
             &["rom_patch_demo"],
@@ -64,14 +75,14 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<PathBuf> {
         save_patch(&output.join(format!("demo-{feature}")), &patch)?;
     }
     let baseline = output.join("baseline-/rom.elf");
-    let redirects = rom_with_replacements(platform, &["redirects"])?;
+    let redirects = rom_with_replacements(output, platform, &["redirects"])?;
     let patch = crate::rom_patch_build(&baseline, &redirects.with_extension("elf"))?;
     save_patch(&output.join("redirects"), &patch)?;
 
     // Refusal tests consume these reports; their deliberately incompatible
     // builds also belong to the build stage, never to hardware execution.
     for sets in [&["refusals"][..], &["redirects", "ninth_redirect"][..]] {
-        let modified = rom_with_replacements(platform, sets)?;
+        let modified = rom_with_replacements(output, platform, sets)?;
         let error = crate::rom_patch_build(&baseline, &modified.with_extension("elf"))
             .err()
             .context("invalid patch fixture was unexpectedly accepted")?;
@@ -89,6 +100,8 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<PathBuf> {
     std::fs::write(output.join("different-features.txt"), format!("{error:#}"))?;
     let runtime = crate::runtime_build_with_apps(&CaliptraBuildArgs {
         platform: Some(platform),
+        features: Some("hw-2-1,release"),
+        output_name: Some(format!("runtime-rom-patch-release-{platform}.bin")),
         profile: Some("release"),
         no_default_features: true,
         ..Default::default()
@@ -105,7 +118,7 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<PathBuf> {
             .to_str()
             .context("release manifest path is not UTF-8")?,
     ))?;
-    Ok(output)
+    bundle_files(output, platform)
 }
 
 fn save_patch(output: &Path, patch: &crate::RomPatch) -> Result<()> {
@@ -115,31 +128,41 @@ fn save_patch(output: &Path, patch: &crate::RomPatch) -> Result<()> {
 }
 
 /// Files included under `rom-patch-tests/` in a platform firmware bundle.
-pub(crate) fn bundle_files(root: &Path) -> Result<Vec<(PathBuf, String)>> {
-    fn collect(root: &Path, dir: &Path, files: &mut Vec<(PathBuf, String)>) -> Result<()> {
+fn bundle_files(root: &Path, platform: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    fn collect(
+        root: &Path,
+        dir: &Path,
+        platform: &str,
+        files: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
             if path.is_dir() {
-                collect(root, &path, files)?;
+                collect(root, &path, platform, files)?;
             } else {
                 let relative = path.strip_prefix(root)?;
+                let ext = path.extension().and_then(|e| e.to_str());
+                // Runners never read LLVM IR, and FPGA runners never read ELFs.
+                if ext == Some("ll") || (platform == "fpga" && ext == Some("elf")) {
+                    continue;
+                }
                 files.push((
-                    path.clone(),
-                    format!("rom-patch-tests/{}", relative.to_string_lossy()),
+                    format!("rom-patch-tests/{}", relative.display()),
+                    std::fs::read(&path)?,
                 ));
             }
         }
         Ok(())
     }
     let mut files = Vec::new();
-    collect(root, root, &mut files)?;
+    collect(root, root, platform, &mut files)?;
     files.push((
-        root.join("runtime-release.bin"),
         "mcu-test-runtime-test-rom-patch-release.bin".into(),
+        std::fs::read(root.join("runtime-release.bin"))?,
     ));
     files.push((
-        root.join("runtime-release-manifest.bin"),
         "mcu-test-soc-manifest-test-rom-patch-release.bin".into(),
+        std::fs::read(root.join("runtime-release-manifest.bin"))?,
     ));
     files.sort();
     Ok(files)
@@ -155,12 +178,14 @@ fn work_dir(name: &str) -> PathBuf {
 }
 
 /// Builds the ROM with `feature` and `cfgs`, pinned `noinline` as a patch needs, and copies it to
-/// the directory `name`. Returns the copy of the binary, `rom.bin`.
-fn patchable_rom(platform: &str, feature: &str, cfgs: &[&str], name: &str) -> Result<PathBuf> {
-    build_and_keep(platform, feature, cfgs, name)
-}
-
-fn build_and_keep(platform: &str, feature: &str, cfgs: &[&str], name: &str) -> Result<PathBuf> {
+/// `output/name`. Returns the copy of the binary, `rom.bin`.
+fn build_and_keep(
+    output: &Path,
+    platform: &str,
+    feature: &str,
+    cfgs: &[&str],
+    name: &str,
+) -> Result<PathBuf> {
     // Match the existing integration-test ROM configuration, including its
     // flash/streaming boot support. Hardware revision is still selected separately.
     let features = if feature.is_empty() {
@@ -179,7 +204,7 @@ fn build_and_keep(platform: &str, feature: &str, cfgs: &[&str], name: &str) -> R
         rom_patchable: true,
         ..Default::default()
     })?;
-    let dir = work_dir(platform).join(name);
+    let dir = output.join(name);
     std::fs::create_dir_all(&dir)?;
     for ext in ["bin", "elf", "ll"] {
         let to = dir.join("rom").with_extension(ext);
@@ -188,10 +213,10 @@ fn build_and_keep(platform: &str, feature: &str, cfgs: &[&str], name: &str) -> R
     Ok(dir.join("rom.bin"))
 }
 
-/// [`patchable_rom`] without features, with the replacements of `rom_patches/<set>/` for each of
+/// [`build_and_keep`] without features, with the replacements of `rom_patches/<set>/` for each of
 /// `sets` in its source. `--cfg rom_patch_<name>`, where `<name>` joins the sets with `_`, gives
 /// the build its own output paths, apart from the baseline's.
-fn rom_with_replacements(platform: &str, sets: &[&str]) -> Result<PathBuf> {
+fn rom_with_replacements(output: &Path, platform: &str, sets: &[&str]) -> Result<PathBuf> {
     let _restore = Restore;
     let mut sources = BTreeMap::new();
     for set in sets {
@@ -208,7 +233,7 @@ fn rom_with_replacements(platform: &str, sets: &[&str]) -> Result<PathBuf> {
         write(target, source)?;
     }
     let name = sets.join("_");
-    let built = build_and_keep(platform, "", &[&format!("rom_patch_{name}")], &name);
+    let built = build_and_keep(output, platform, "", &[&format!("rom_patch_{name}")], &name);
     restore().context("restoring ROM source after patch fixture build")?;
     built
 }
