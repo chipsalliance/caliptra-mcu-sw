@@ -802,7 +802,6 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     } = args;
 
     // TODO: use temp files
-    let rom_lock = crate::rom_patch_tests::lock_and_restore()?;
     let platform = platform.unwrap_or("emulator");
     let rom_features = rom_features.unwrap_or_default();
     let mcu_rom = crate::rom_build(&CaliptraBuildArgs {
@@ -1465,8 +1464,6 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
         ));
     }
 
-    // The fixture builder acquires the same lock for its source edits.
-    drop(rom_lock);
     let rom_patch_files = if !is_release
         && shard_index == 0
         && crate::hardware_revision()?.supports(caliptra_mcu_hw_revision::Capability::RomPatching)

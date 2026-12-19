@@ -16,30 +16,15 @@
 use crate::{CaliptraBuildArgs, PROJECT_ROOT};
 use anyhow::{Context, Result};
 use std::collections::btree_map::{BTreeMap, Entry};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const LICENSE: &str = "// Licensed under the Apache-2.0 license";
 const INSERT: &str = "// insert: ";
 const INSERT_ANCHOR: &str = ", after the body's \"{\" of: ";
 const APPEND: &str = "// append: ";
-const LEFTOVER: &str = "restoring the ROM source that a killed run left edited";
-/// Next to each backup: the source as the harness wrote it.
-const WRITTEN: &str = ".written";
-const PARTIAL: &str = ".partial";
-
-/// Keep this file open while compiling ROMs. Fixture builds temporarily edit
-/// the same sources, and a killed build may have left those edits behind.
-pub(crate) fn lock_and_restore() -> Result<std::fs::File> {
-    std::fs::create_dir_all(PROJECT_ROOT.join("target"))?;
-    let lock = std::fs::File::create(PROJECT_ROOT.join("target/firmware-build.lock"))?;
-    lock.lock()?;
-    restore().context(LEFTOVER)?;
-    Ok(lock)
-}
 
 /// Return the same named inputs for a firmware bundle or a standalone run.
-/// No caller keeps paths into the build directory after releasing the lock.
 pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<Vec<(String, Vec<u8>)>> {
     anyhow::ensure!(
         matches!(platform, "emulator" | "fpga"),
@@ -49,20 +34,27 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<Vec<(String, Vec
         crate::hardware_revision()?.supports(caliptra_mcu_hw_revision::Capability::RomPatching),
         "ROM patch test artifacts require patch-capable hardware"
     );
-    let _lock = lock_and_restore()?;
-    let tempdir = tempfile::tempdir_in(PROJECT_ROOT.join("target"))?;
-    let output = tempdir.path();
+    // Serialize the fixture cache and the shared test runtime, not ordinary ROM builds.
+    let target = PROJECT_ROOT.join("target");
+    fs::create_dir_all(&target)?;
+    let lock = fs::File::create(target.join("firmware-build.lock"))?;
+    lock.lock()?;
+    let tempdir = tempfile::tempdir_in(target)?;
+    let workspace = tempdir.path();
+    prepare_workspace(workspace)?;
+    let output = workspace.join("artifacts");
+    fs::create_dir(&output)?;
     std::fs::write(output.join("platform.txt"), platform)?;
     for feature in ["", "test-rom-exception", "test-fw-manifest-dot-hitless"] {
         let baseline = build_and_keep(
-            output,
+            workspace,
             platform,
             feature,
             &[],
             &format!("baseline-{feature}"),
         )?;
         let modified = build_and_keep(
-            output,
+            workspace,
             platform,
             feature,
             &["rom_patch_demo"],
@@ -75,14 +67,14 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<Vec<(String, Vec
         save_patch(&output.join(format!("demo-{feature}")), &patch)?;
     }
     let baseline = output.join("baseline-/rom.elf");
-    let redirects = rom_with_replacements(output, platform, &["redirects"])?;
+    let redirects = rom_with_replacements(workspace, platform, &["redirects"])?;
     let patch = crate::rom_patch_build(&baseline, &redirects.with_extension("elf"))?;
     save_patch(&output.join("redirects"), &patch)?;
 
     // Refusal tests consume these reports; their deliberately incompatible
     // builds also belong to the build stage, never to hardware execution.
     for sets in [&["refusals"][..], &["redirects", "ninth_redirect"][..]] {
-        let modified = rom_with_replacements(output, platform, sets)?;
+        let modified = rom_with_replacements(workspace, platform, sets)?;
         let error = crate::rom_patch_build(&baseline, &modified.with_extension("elf"))
             .err()
             .context("invalid patch fixture was unexpectedly accepted")?;
@@ -118,7 +110,7 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<Vec<(String, Vec
             .to_str()
             .context("release manifest path is not UTF-8")?,
     ))?;
-    bundle_files(output, platform)
+    bundle_files(&output, platform)
 }
 
 fn save_patch(output: &Path, patch: &crate::RomPatch) -> Result<()> {
@@ -168,19 +160,47 @@ fn bundle_files(root: &Path, platform: &str) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
-/// The tests' directory for `name`, under this checkout's `target/`: the backups are of this
-/// checkout's source, which a shared `CARGO_TARGET_DIR` would mix up.
-fn work_dir(name: &str) -> PathBuf {
-    PROJECT_ROOT
-        .join("target")
-        .join("rom-patch-tests")
-        .join(name)
+/// Cargo must see the same crate paths for every variant. Copy the two crates
+/// that fixtures edit and link the other workspace members and submodules.
+/// Keep Cargo.lock private as well: Cargo may update it while resolving crates.
+fn prepare_workspace(workspace: &Path) -> Result<()> {
+    for name in ["Cargo.toml", "Cargo.lock"] {
+        fs::copy(PROJECT_ROOT.join(name), workspace.join(name))?;
+    }
+    for entry in fs::read_dir(&*PROJECT_ROOT)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.path().is_dir()
+            || name.to_string_lossy().starts_with('.')
+            || name == "target"
+            || name == "artifacts"
+        {
+            continue;
+        }
+        if name == "rom" || name == "romtime" {
+            for file in walkdir::WalkDir::new(entry.path()) {
+                let file = file?;
+                let dest = workspace.join(file.path().strip_prefix(&*PROJECT_ROOT)?);
+                if file.file_type().is_dir() {
+                    fs::create_dir(&dest)?;
+                } else {
+                    fs::copy(file.path(), dest)?;
+                }
+            }
+        } else {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(entry.path(), workspace.join(name))?;
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_dir(entry.path(), workspace.join(name))?;
+        }
+    }
+    Ok(())
 }
 
 /// Builds the ROM with `feature` and `cfgs`, pinned `noinline` as a patch needs, and copies it to
-/// `output/name`. Returns the copy of the binary, `rom.bin`.
+/// `artifacts/name`. Returns the copy of the binary, `rom.bin`.
 fn build_and_keep(
-    output: &Path,
+    workspace: &Path,
     platform: &str,
     feature: &str,
     cfgs: &[&str],
@@ -193,18 +213,23 @@ fn build_and_keep(
     } else {
         format!("hw-2-1,{feature}")
     };
-    let rom = crate::rom_build(&CaliptraBuildArgs {
-        platform: Some(platform),
-        features: Some(&features),
-        rom_cfgs: cfgs
-            .iter()
-            .map(|cfg| cfg.to_string())
-            .chain((platform == "fpga").then(|| "rom_patch_fpga_console".to_string()))
-            .collect(),
-        rom_patchable: true,
-        ..Default::default()
-    })?;
-    let dir = output.join(name);
+    let rom = crate::rom::rom_build_in(
+        &CaliptraBuildArgs {
+            platform: Some(platform),
+            features: Some(&features),
+            rom_cfgs: cfgs
+                .iter()
+                .map(|cfg| cfg.to_string())
+                .chain((platform == "fpga").then(|| "rom_patch_fpga_console".to_string()))
+                .collect(),
+            rom_patchable: true,
+            // Reuse dependencies across runs without sharing ordinary ROM outputs.
+            target_dir: Some(PROJECT_ROOT.join("target/rom-patch-build")),
+            ..Default::default()
+        },
+        Some(workspace.to_owned()),
+    )?;
+    let dir = workspace.join("artifacts").join(name);
     std::fs::create_dir_all(&dir)?;
     for ext in ["bin", "elf", "ll"] {
         let to = dir.join("rom").with_extension(ext);
@@ -216,8 +241,7 @@ fn build_and_keep(
 /// [`build_and_keep`] without features, with the replacements of `rom_patches/<set>/` for each of
 /// `sets` in its source. `--cfg rom_patch_<name>`, where `<name>` joins the sets with `_`, gives
 /// the build its own output paths, apart from the baseline's.
-fn rom_with_replacements(output: &Path, platform: &str, sets: &[&str]) -> Result<PathBuf> {
-    let _restore = Restore;
+fn rom_with_replacements(workspace: &Path, platform: &str, sets: &[&str]) -> Result<PathBuf> {
     let mut sources = BTreeMap::new();
     for set in sets {
         let dir = PROJECT_ROOT.join("tests/integration/rom_patches").join(set);
@@ -230,12 +254,22 @@ fn rom_with_replacements(output: &Path, platform: &str, sets: &[&str]) -> Result
         }
     }
     for (target, source) in &sources {
-        write(target, source)?;
+        fs::write(workspace.join(target), source)?;
     }
     let name = sets.join("_");
-    let built = build_and_keep(output, platform, "", &[&format!("rom_patch_{name}")], &name);
-    restore().context("restoring ROM source after patch fixture build")?;
-    built
+    let built = build_and_keep(
+        workspace,
+        platform,
+        "",
+        &[&format!("rom_patch_{name}")],
+        &name,
+    )?;
+    // Reset only the private copies for the next set. On error the entire
+    // workspace is discarded, so no recovery or checkout writes are needed.
+    for target in sources.keys() {
+        fs::copy(PROJECT_ROOT.join(target), workspace.join(target))?;
+    }
+    Ok(built)
 }
 
 /// Puts the code of the replacement file `file` where its line 2 says, in `sources`, the edited
@@ -257,6 +291,16 @@ fn insert(file: &Path, sources: &mut BTreeMap<String, String>) -> std::result::R
                 "line 2 is not `{APPEND}...` or `{INSERT}...{INSERT_ANCHOR}...`"
             ))?,
     };
+    let path = Path::new(target);
+    if !(path.starts_with("rom/src") || path.starts_with("romtime/src"))
+        || !path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!(
+            "fixture target outside the private ROM crates: {target}"
+        ));
+    }
     let source = match sources.entry(target.to_string()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => entry.insert(
@@ -269,128 +313,6 @@ fn insert(file: &Path, sources: &mut BTreeMap<String, String>) -> std::result::R
         Some(anchor) => source.insert_str(body_start(source, anchor)?, &one_line(code)?),
     }
     Ok(())
-}
-
-/// Writes `source` to the ROM source file `target`, after backing up the file and recording what
-/// is written, so that a later run restores the file only if nobody has changed it since.
-fn write(target: &str, source: &str) -> std::io::Result<()> {
-    let path = PROJECT_ROOT.join(target);
-    let backup = work_dir("backup").join(target.replace('/', "%"));
-    std::fs::create_dir_all(work_dir("backup"))?;
-    atomic_write(&backup, &std::fs::read(&path)?)?;
-    atomic_write(
-        &PathBuf::from(format!("{}{WRITTEN}", backup.display())),
-        source.as_bytes(),
-    )?;
-    atomic_write(&path, source.as_bytes())
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("file has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    match std::fs::metadata(path) {
-        Ok(metadata) => temporary
-            .as_file()
-            .set_permissions(metadata.permissions())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
-}
-
-/// Restores the ROM source on drop, also on a panic.
-struct Restore;
-
-impl Drop for Restore {
-    fn drop(&mut self) {
-        if let Err(e) = restore() {
-            eprintln!(
-                "restoring the ROM source from {}: {e}",
-                work_dir("backup").display()
-            );
-        }
-    }
-}
-
-/// Writes each backed-up file back, if it still holds what the harness wrote, and removes the
-/// backups. A file changed since keeps its content and backup, with an error. A restored file gets a new
-/// modification time, so that cargo rebuilds what it built from the edited source.
-fn restore() -> std::io::Result<()> {
-    let dir = work_dir("backup");
-    restore_in(&dir, &PROJECT_ROOT)
-}
-
-fn restore_in(dir: &Path, root: &Path) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for entry in entries {
-        let backup = entry?.path();
-        let name = backup.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.ends_with(WRITTEN) || name.ends_with(PARTIAL) {
-            continue;
-        }
-        let path = root.join(name.replace('%', "/"));
-        let current = std::fs::read(&path)?;
-        let original = std::fs::read(&backup)?;
-        let written_path = dir.join(format!("{name}{WRITTEN}"));
-        if current != original {
-            if current != std::fs::read(&written_path)? {
-                return Err(std::io::Error::other(format!(
-                    "{} changed since the test edited it; original retained at {}",
-                    path.display(),
-                    backup.display()
-                )));
-            }
-            atomic_write(&path, &original)?;
-        }
-        std::fs::remove_file(&backup)?;
-        match std::fs::remove_file(written_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    if std::fs::read_dir(dir)?.next().is_none() {
-        std::fs::remove_dir(dir)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn restoring_source_preserves_conflicting_edits_and_backups() {
-    let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("backup");
-    std::fs::create_dir(&dir).unwrap();
-    let live = root.path().join("source.rs");
-    let backup = dir.join("source.rs");
-    let written = dir.join("source.rs.written");
-    atomic_write(&backup, b"original with uncommitted edits").unwrap();
-    atomic_write(&written, b"injected").unwrap();
-    atomic_write(&live, b"user edit or interrupted old write").unwrap();
-    assert!(restore_in(&dir, root.path()).is_err());
-    assert_eq!(
-        std::fs::read(&live).unwrap(),
-        b"user edit or interrupted old write"
-    );
-    assert_eq!(
-        std::fs::read(&backup).unwrap(),
-        b"original with uncommitted edits"
-    );
-    atomic_write(&live, b"injected").unwrap();
-    restore_in(&dir, root.path()).unwrap();
-    assert_eq!(
-        std::fs::read(&live).unwrap(),
-        b"original with uncommitted edits"
-    );
-    assert!(!dir.exists());
 }
 
 /// The offset just past the first `{` at bracket depth 0 from `anchor`, which must occur once in
