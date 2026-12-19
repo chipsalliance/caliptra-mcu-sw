@@ -19,9 +19,8 @@ How it works:
 - **Redirect.** The ROM's redirect handler finds the original in the redirect
   table and jumps to its replacement.
 
-Where the blob comes from is up to the integrator: the platform's ROM passes
-the 4 KiB blob area to `populate_probe_and_arm`. The emulator and FPGA ROMs use
-the last 4 KiB of the staging SRAM.
+The platform passes one `RomPatchSource` to `populate_probe_and_arm`. The
+emulator and FPGA default to the last 4 KiB of staging SRAM.
 
 Every ROM pass runs these steps before the rest of the ROM: cold boot, warm
 reset, firmware boot and hitless update. The pass that finds the patch SRAM
@@ -32,6 +31,27 @@ only arm the PMP entries again. A bad blob is a fatal ROM error.
 Loading a new patch requires a cold reset. Once Caliptra leaves reset,
 hardware blocks further patch SRAM writes until that cold reset; a warm reset
 can reuse an active patch but cannot make a previously skipped blob loadable.
+
+## Providing a patch
+
+Implement `RomPatchSource` in `platforms/<platform>/rom/`. The SDK calls
+`validate(&mut self) -> Result<Option<&[u8]>, McuError>` only when it needs
+to load a patch. Return `Ok(None)` for no patch, `Err` for a failed read or
+integrity check, and `Ok(Some(blob))` for a stable patch. The SDK checks the
+format, address ranges and capacity of those same bytes before the first
+patch SRAM write.
+
+If the platform requires a hash check, compare against a protected expected
+digest and return the exact bytes checked, without the vendor envelope.
+Borrow locked memory directly only if it supports byte reads and no other
+bus master can change it during the borrow. Otherwise copy first, then check
+the copy. All code called here must be non-patchable.
+
+For word-addressed sources, `Snapshot<R, WORDS>` reads the declared words
+once through `RomPatchWords`. It provides a stable copy, not authentication.
+The platform chooses the storage size and location. The reference platforms
+use a short-lived stack frame: 4 KiB for staging SRAM or 160 bytes for the
+`test-rom-patch-otp` example. The SDK requires neither buffer size.
 
 ## Lifecycle states
 

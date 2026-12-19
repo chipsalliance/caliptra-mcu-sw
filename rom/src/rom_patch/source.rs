@@ -1,10 +1,11 @@
 // Licensed under the Apache-2.0 license
 
-//! Reference storage adapters. The platform selects the storage and its bounds.
+//! Word readers for the reference platforms. A platform with locked memory
+//! can implement `RomPatchSource` directly without either reader or a copy.
 
-use super::RomPatchSource;
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_registers_generated::otp_ctrl;
+use caliptra_mcu_rom_patch::RomPatchWords;
 use caliptra_mcu_romtime::StaticRef;
 use tock_registers::interfaces::{Readable, Writeable};
 
@@ -23,7 +24,7 @@ impl SramPatchSource {
     }
 }
 
-impl RomPatchSource for SramPatchSource {
+impl RomPatchWords for SramPatchSource {
     #[inline(always)]
     fn capacity_words(&self) -> usize {
         self.words
@@ -75,7 +76,7 @@ impl OtpPatchSource {
     }
 }
 
-impl RomPatchSource for OtpPatchSource {
+impl RomPatchWords for OtpPatchSource {
     #[inline(always)]
     fn capacity_words(&self) -> usize {
         self.words

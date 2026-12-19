@@ -94,8 +94,8 @@ pub const OP_WRITE_PATCH_FUNCTION: u8 = 0xB2;
 pub const WORD_BYTES: usize = 4;
 /// Most redirects one patch can hold; each takes one PMP entry.
 pub const MAX_REDIRECTS: usize = 8;
-/// Maximum blob size in bytes, including both headers. The ROM copies only
-/// the declared words into a DCCM stack buffer of this size.
+/// Maximum blob size for the reference staging area and patch builder, in bytes.
+/// This does not reserve memory in the SDK.
 pub const BLOB_AREA_SIZE: usize = 4096;
 
 /// Patch SRAM byte offset of the `total_words` word. It is pushed first, so it
@@ -295,51 +295,91 @@ pub trait PatchSram {
     fn push(&mut self, word: u32);
 }
 
-/// Integrator-selected patch storage, addressed in little-endian 32-bit words.
-/// ROM implementations must not panic or call patchable code. Implement methods
+/// Platform policy for obtaining a stable patch before the first SRAM write.
+/// ROM implementations must not panic or call patchable code. Inline methods
 /// with `#[inline(always)]` or place them in `.text.nonpatchable`.
 pub trait RomPatchSource {
-    fn capacity_words(&self) -> usize;
-    fn read_word(&mut self, word_index: usize) -> Result<u32, McuError>;
+    /// Return `None` for an absent patch and an error for failed validation.
+    /// Authenticate the bytes here if required, then return those same bytes
+    /// without any vendor-specific envelope. They must remain immutable for
+    /// the entire borrow, including against writes by other bus masters.
+    /// Locked, memory-mapped storage can be borrowed directly. For mutable
+    /// or word-only storage, see [`Snapshot`]. The SDK always checks the
+    /// common format, regions and SRAM capacity before loading.
+    fn validate(&mut self) -> Result<Option<&[u8]>, McuError>;
 }
 
-/// Read the declared words once, in order. All source I/O finishes before
-/// `apply` validates and loads the same bytes. The first SRAM push is irreversible.
-#[cfg_attr(feature = "rom", link_section = ".text.nonpatchable")]
-#[inline(never)]
+/// Validate the platform's patch and load only the bytes it returned.
+#[inline(always)]
 pub fn apply_source<R: RomPatchSource, S: PatchSram>(
     source: &mut R,
     regions: &Regions,
     sram: &mut S,
 ) -> Result<Option<NonZeroUsize>, McuError> {
-    let capacity = source.capacity_words();
-    if capacity == 0 {
-        return Ok(None);
+    match source.validate()? {
+        None => Ok(None),
+        Some(blob) => apply(blob, regions, sram),
     }
-    let first = source.read_word(0)?;
-    let header: StartHeader = zerocopy::transmute!(first.to_le_bytes());
-    if header.opcode != OP_START {
-        return Ok(None);
+}
+
+/// Optional reader for the reference snapshot implementation. Word zero is
+/// the Start Header. Implementations run under the same ROM constraints as
+/// [`RomPatchSource`].
+pub trait RomPatchWords {
+    fn capacity_words(&self) -> usize;
+    fn read_word(&mut self, word_index: usize) -> Result<u32, McuError>;
+}
+
+/// Read a word-addressed patch once into platform-sized storage. This ensures
+/// stability during parsing and loading, not authenticity. A platform that
+/// needs both can wrap this source and verify the returned bytes in `validate`.
+pub struct Snapshot<R, const WORDS: usize> {
+    reader: R,
+    buffer: [MaybeUninit<u32>; WORDS],
+}
+
+impl<R, const WORDS: usize> Snapshot<R, WORDS> {
+    #[inline(always)]
+    pub const fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buffer: [MaybeUninit::uninit(); WORDS],
+        }
     }
-    let count = usize::from(header.patch_size_words.get());
-    if count < 2 || count > capacity {
-        return Err(McuError::ROM_PATCH_INVALID_SIZE);
+}
+
+impl<R: RomPatchWords, const WORDS: usize> RomPatchSource for Snapshot<R, WORDS> {
+    #[inline(always)]
+    fn validate(&mut self) -> Result<Option<&[u8]>, McuError> {
+        let capacity = self.reader.capacity_words();
+        if capacity == 0 {
+            return Ok(None);
+        }
+        let first = self.reader.read_word(0)?;
+        let header: StartHeader = zerocopy::transmute!(first.to_le_bytes());
+        if header.opcode != OP_START {
+            return Ok(None);
+        }
+        let count = usize::from(header.patch_size_words.get());
+        if count < 2 || count > capacity {
+            return Err(McuError::ROM_PATCH_INVALID_SIZE);
+        }
+        // Avoid a memset in early ROM. Only return the initialized prefix.
+        let words = self
+            .buffer
+            .get_mut(..count)
+            .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+        let (head, tail) = words
+            .split_first_mut()
+            .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+        head.write(first.to_le());
+        for (index, word) in tail.iter_mut().enumerate() {
+            word.write(self.reader.read_word(index.wrapping_add(1))?.to_le());
+        }
+        // SAFETY: word zero and every subsequent word were written, or we returned early.
+        let blob = unsafe { words.assume_init_ref() };
+        Ok(Some(blob.as_bytes()))
     }
-    // Avoid a memset in early ROM. Only the initialized prefix is passed to apply.
-    let mut buffer = [MaybeUninit::<u32>::uninit(); BLOB_AREA_SIZE / WORD_BYTES];
-    let words = buffer
-        .get_mut(..count)
-        .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
-    let (head, tail) = words
-        .split_first_mut()
-        .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
-    head.write(first.to_le());
-    for (index, word) in tail.iter_mut().enumerate() {
-        word.write(source.read_word(index.wrapping_add(1))?.to_le());
-    }
-    // SAFETY: word zero and every subsequent word were written, or we returned early.
-    let blob = unsafe { words.assume_init_ref() };
-    apply(blob.as_bytes(), regions, sram)
 }
 
 /// A fully validated ROM patch borrowing directly from its input blob.
@@ -623,7 +663,7 @@ mod tests {
             next: usize,
             fail_at: Option<usize>,
         }
-        impl RomPatchSource for Source<'_> {
+        impl RomPatchWords for Source<'_> {
             fn capacity_words(&self) -> usize {
                 self.words.len()
             }
@@ -642,14 +682,14 @@ mod tests {
         );
         let words = <[U32]>::ref_from_bytes(&blob).unwrap();
         for fail_at in [None, Some(words.len() - 1)] {
-            let mut source = Source {
+            let mut source = Snapshot::<_, 6>::new(Source {
                 words,
                 next: 0,
                 fail_at,
-            };
+            });
             let mut sram = Vec::new();
             let result = apply_source(&mut source, &REGIONS, &mut sram);
-            assert_eq!(source.next, words.len());
+            assert_eq!(source.reader.next, words.len());
             if fail_at.is_some() {
                 assert_eq!(result, Err(McuError::ROM_OTP_READ_ERROR));
                 assert!(sram.is_empty());
@@ -657,6 +697,32 @@ mod tests {
                 assert_eq!((result, sram), run(&blob));
             }
         }
+    }
+
+    #[test]
+    fn platform_and_format_checks_both_precede_writes() {
+        struct Locked<'a>(Result<&'a [u8], McuError>);
+        impl RomPatchSource for Locked<'_> {
+            fn validate(&mut self) -> Result<Option<&[u8]>, McuError> {
+                self.0.map(Some)
+            }
+        }
+        let blob = patch(
+            1,
+            &[RedirectOp::new(0x40, 0).as_bytes(), &write(0, &[9; 4])],
+        );
+        let mut sram = Vec::new();
+        let mut load = |mut source| apply_source(&mut source, &REGIONS, &mut sram);
+        assert_eq!(
+            load(Locked(Err(McuError::ROM_OTP_READ_ERROR))),
+            Err(McuError::ROM_OTP_READ_ERROR)
+        );
+        assert_eq!(
+            load(Locked(Ok(&blob[..WORD_BYTES]))),
+            Err(McuError::ROM_PATCH_INVALID_SIZE)
+        );
+        assert_eq!(load(Locked(Ok(&blob))), Ok(Some(nz(1))));
+        assert_eq!(sram, run(&blob).1);
     }
 
     #[test]

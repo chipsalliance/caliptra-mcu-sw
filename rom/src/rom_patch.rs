@@ -62,7 +62,7 @@ use caliptra_mcu_rom_patch::{
 use core::mem::offset_of;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 
-pub use caliptra_mcu_rom_patch::{RomPatchSource, BLOB_AREA_SIZE};
+pub use caliptra_mcu_rom_patch::{RomPatchSource, RomPatchWords, Snapshot, BLOB_AREA_SIZE};
 
 pub mod source;
 
@@ -217,8 +217,8 @@ fn fence_i() {
 }
 
 /// Runs on every ROM pass, from the platform's `main`, before any other ROM
-/// code. `source` is selected by the platform; only the size its Start
-/// Header declares is read.
+/// code. The platform selects the source, scratch space and integrity checks.
+/// The SDK validates the returned bytes before the first patch SRAM write.
 ///
 /// - `mcu_rom_patch_active` clear, blob starts with a Start Header: populate the
 ///   patch SRAM, probe it, then arm.
