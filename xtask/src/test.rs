@@ -155,6 +155,11 @@ struct FeatureVariantTest {
 /// `cargo nextest run` pass.
 const FEATURE_VARIANT_TESTS: &[FeatureVariantTest] = &[
     FeatureVariantTest {
+        packages: &["caliptra-mcu-libsyscall-caliptra", "caliptra-mcu-userlog"],
+        features: "caliptra-mcu-userlog/defmt-transport",
+        latest_only: false,
+    },
+    FeatureVariantTest {
         packages: &["caliptra-mcu-usb-common"],
         features: "caliptra-mcu-usb-common/test-stress",
         latest_only: true,

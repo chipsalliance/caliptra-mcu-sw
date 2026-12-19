@@ -27,6 +27,7 @@ mod test {
     use random_port::PortPicker;
     use std::process::exit;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     const FEATURE: &str = "test-defmt-logging-vdm";
 
@@ -147,8 +148,7 @@ mod test {
         hw.start_i3c_controller();
 
         // FPGA-only setup: bring up the imaginary flash controller (the
-        // device-side userlog drain task writes through mcu_mbox0 to it) and
-        // wait for the VDM responder before the test thread races subscribe.
+        // device-side userlog drain task writes through mcu_mbox0 to it).
         // The log starts empty; the runtime fills it from defmt::* call sites.
         #[cfg(feature = "fpga_realtime")]
         {
@@ -165,10 +165,21 @@ mod test {
                 mci_ptr,
                 Some(seeded),
             );
+        }
 
-            hw.step_until_output_contains("Starting MCTP VDM service")
-                .expect("MCU did not enter MCTP VDM service");
-            std::thread::sleep(std::time::Duration::from_millis(200));
+        // Exercise the FPGA readiness handshake on the emulator too.
+        let started = Instant::now();
+        while !hw
+            .output()
+            .peek()
+            .contains("[test-defmt-logging-vdm] ready")
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "Timed out waiting for VDM readiness; UART output:\n{}",
+                hw.output().peek()
+            );
+            hw.step();
         }
 
         let i3c_address = hw.i3c_address().unwrap();
