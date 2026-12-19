@@ -137,11 +137,15 @@ async fn make_exchange(
 pub async fn test_caliptra_ecdh(alloc: &BitmapAllocator) {
     let (context, our_exchange) = make_exchange(alloc).await;
     let (_, peer_exchange) = make_exchange(alloc).await;
-    let cmk = ecdh_finish(alloc, &context, CmKeyUsage::Hmac, &peer_exchange)
+    let shared_secret = ecdh_finish(alloc, &context, CmKeyUsage::Hmac, &peer_exchange)
+        .await
+        .unwrap_or_else(|_| test_exit(1));
+    let salt = [0u8; 48];
+    let prk = hkdf_extract(alloc, HkdfSalt::Data(&salt), &shared_secret)
         .await
         .unwrap_or_else(|_| test_exit(1));
     let mut mac = [0u8; 48];
-    cm_hmac(alloc, &cmk, &our_exchange, &mut mac)
+    cm_hmac(alloc, &prk, &our_exchange, &mut mac)
         .await
         .unwrap_or_else(|_| test_exit(1));
     println!("ECDH/HMAC test completed successfully: {}", HexBytes(&mac));
