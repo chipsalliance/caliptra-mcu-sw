@@ -10,6 +10,7 @@ use caliptra_mcu_builder::RomPatch;
 use std::collections::HashMap;
 #[cfg(not(feature = "fpga_realtime"))]
 use std::hash::Hash;
+#[cfg(not(feature = "fpga_realtime"))]
 use std::path::PathBuf;
 use std::sync::LazyLock;
 #[cfg(not(feature = "fpga_realtime"))]
@@ -25,15 +26,7 @@ pub(super) fn memo<K: Eq + Hash, V: Clone>(
     cache.entry(key).or_insert_with(make).clone()
 }
 
-fn local_artifacts() -> &'static PathBuf {
-    static DIRECTORY: LazyLock<PathBuf> = LazyLock::new(|| {
-        caliptra_mcu_builder::rom_patch_tests::build_rom_patch_test_artifacts(crate::platform())
-            .expect("preparing local ROM patch test artifacts")
-    });
-    &DIRECTORY
-}
-
-pub(super) fn artifact(name: &str) -> Vec<u8> {
+fn bundle() -> &'static FirmwareBinaries {
     if std::env::var_os("CPTRA_FIRMWARE_BUNDLE").is_some() {
         let bundle = FirmwareBinaries::from_env().expect("reading supplied firmware bundle");
         assert_eq!(
@@ -43,24 +36,33 @@ pub(super) fn artifact(name: &str) -> Vec<u8> {
             crate::platform().as_bytes(),
             "ROM patch artifacts do not match test platform"
         );
-        bundle
-            .rom_patch_artifact(name)
-            .expect("missing prebuilt ROM patch artifact")
-            .to_vec()
-    } else {
-        std::fs::read(local_artifacts().join(name))
-            .expect("reading locally prepared patch artifact")
+        return bundle;
     }
+    static LOCAL: LazyLock<FirmwareBinaries> = LazyLock::new(|| FirmwareBinaries {
+        rom_patch_artifacts: caliptra_mcu_builder::rom_patch_tests::build_rom_patch_test_artifacts(
+            crate::platform(),
+        )
+        .expect("preparing local ROM patch test artifacts"),
+        ..Default::default()
+    });
+    &LOCAL
+}
+
+pub(super) fn artifact(name: &str) -> Vec<u8> {
+    bundle()
+        .rom_patch_artifact(name)
+        .expect("missing ROM patch artifact")
+        .to_vec()
 }
 
 #[cfg(not(feature = "fpga_realtime"))]
 fn materialize(name: &str) -> PathBuf {
-    // Keep extracted ELFs alive for the process; callers also read sibling IR.
+    // Keep extracted ELFs alive for the process.
     static DIRECTORY: LazyLock<tempfile::TempDir> =
         LazyLock::new(|| tempfile::tempdir().expect("creating prepared ROM patch directory"));
     let dir = DIRECTORY.path().join(name);
     std::fs::create_dir_all(&dir).expect("creating case directory");
-    for ext in ["bin", "elf", "ll"] {
+    for ext in ["bin", "elf"] {
         std::fs::write(
             dir.join("rom").with_extension(ext),
             artifact(&format!("{name}/rom.{ext}")),
@@ -77,6 +79,7 @@ pub(super) fn baseline_rom(feature: &str) -> PathBuf {
 
 #[cfg(not(feature = "fpga_realtime"))]
 pub(super) fn patch_case(name: &str) -> RomPatch {
-    let bytes = artifact(&format!("{name}/patch.json"));
-    serde_json::from_slice(&bytes).expect("reading prepared ROM patch case")
+    bundle()
+        .rom_patch_test_case(name)
+        .expect("reading prepared ROM patch case")
 }

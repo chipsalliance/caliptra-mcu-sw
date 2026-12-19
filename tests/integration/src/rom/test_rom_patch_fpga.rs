@@ -186,6 +186,35 @@ fn rom_patch_fpga_hitless_update_pass() {
 }
 
 #[test]
+fn rom_patch_fpga_clears_stale_blob() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    {
+        let mut hw = start("", true, LifecycleControllerState::TestUnlocked0);
+        wait(&mut hw, None, |hw, out| {
+            booted(hw) && out.matches(PATCHED).count() >= 2
+        });
+        assert!(active(&mut hw));
+    }
+    let mut hw = start("", false, LifecycleControllerState::TestUnlocked0);
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw) && out.matches(ORIGINAL).count() >= 2
+    });
+    assert!(!output.contains(PATCHED), "{output}");
+    assert!(!active(&mut hw));
+}
+
+#[test]
+fn rom_patch_fpga_test_locked_allows_patch() {
+    let _lock = TEST_LOCK.lock().unwrap();
+    let mut hw = start("", true, LifecycleControllerState::TestLocked0);
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw) && out.matches(PATCHED).count() >= 2
+    });
+    assert!(!output.contains(ORIGINAL), "{output}");
+    assert!(active(&mut hw));
+}
+
+#[test]
 fn rom_patch_fpga_eight_redirects() {
     let _lock = TEST_LOCK.lock().unwrap();
     let patch: caliptra_mcu_builder::RomPatch =
@@ -197,14 +226,21 @@ fn rom_patch_fpga_eight_redirects() {
         Some(patch.blob),
         LifecycleControllerState::TestUnlocked0,
     );
-    let output = wait(&mut hw, None, |hw, _| booted(hw));
-    for (name, count) in [
+    let expected_markers = [
         ("configure_wdt", 1),
         ("lifecycle_init", 1),
         ("verify_mcu_mbox_axi_users", 1),
         ("fw_boot_run", 1),
         ("pk_hash_volatile_lock", 1),
-    ] {
+    ];
+    // The boot milestone can arrive before the last UART message.
+    let output = wait(&mut hw, None, |hw, out| {
+        booted(hw)
+            && expected_markers
+                .iter()
+                .all(|(name, _)| out.contains(&format!("[mcu-rom-patch] {name} ")))
+    });
+    for (name, count) in expected_markers {
         let marker = format!("[mcu-rom-patch] {name} ");
         assert_eq!(output.matches(&marker).count(), count, "{name}:\n{output}");
     }

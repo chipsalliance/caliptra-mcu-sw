@@ -802,6 +802,7 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     } = args;
 
     // TODO: use temp files
+    let rom_lock = crate::rom_patch_tests::lock_and_restore()?;
     let platform = platform.unwrap_or("emulator");
     let rom_features = rom_features.unwrap_or_default();
     let mcu_rom = crate::rom_build(&CaliptraBuildArgs {
@@ -1020,7 +1021,14 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     let caliptra_fw = caliptra_builder.get_caliptra_fw()?;
     let vendor_pk_hash = caliptra_builder.get_vendor_pk_hash()?.to_string();
     println!("Vendor PK hash: {:x?}", vendor_pk_hash);
-    let soc_manifest = caliptra_builder.get_soc_manifest(None)?;
+    // A standalone test can replace target/soc-manifest before the ZIP is written.
+    // Keep this manifest private to the build, just like its runtime.
+    let manifest_file = tempfile::NamedTempFile::new()?;
+    let manifest_path = manifest_file
+        .path()
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("SoC manifest path is not UTF-8"))?;
+    let soc_manifest = caliptra_builder.get_soc_manifest(Some(manifest_path))?;
     let owner_auth_manifest = caliptra_builder.get_owner_auth_manifest(None)?;
     let owner_measurement_policy = caliptra_builder.get_owner_measurement_policy(None)?;
 
@@ -1457,11 +1465,12 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
         ));
     }
 
+    // The fixture builder acquires the same lock for its source edits.
+    drop(rom_lock);
     let rom_patch_files = if shard_index == 0
         && crate::hardware_revision()?.supports(caliptra_mcu_hw_revision::Capability::RomPatching)
     {
-        let dir = crate::rom_patch_tests::build_rom_patch_test_artifacts(platform)?;
-        crate::rom_patch_tests::bundle_files(&dir)?
+        crate::rom_patch_tests::build_rom_patch_test_artifacts(platform)?
     } else {
         Vec::new()
     };
@@ -1568,8 +1577,8 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     for (test_rom, name) in test_roms {
         add_to_zip(&test_rom, &name, &mut zip, options)?;
     }
-    for (file, name) in rom_patch_files {
-        add_to_zip(&file, &name, &mut zip, options)?;
+    for (name, data) in rom_patch_files {
+        add_bytes_to_zip(&data, &name, &mut zip, options)?;
     }
 
     for (network_rom, name) in network_roms {
