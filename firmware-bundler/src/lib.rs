@@ -26,6 +26,7 @@ pub mod build;
 pub mod bundle;
 pub mod ld;
 pub mod manifest;
+pub mod rom_patching;
 pub mod size;
 pub mod tbf;
 pub mod utils;

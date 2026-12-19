@@ -149,6 +149,32 @@ enum Commands {
         /// Features to build ROM with.
         #[arg(long)]
         features: Option<String>,
+
+        /// A `--cfg` option to build the ROM with, for example `rom_patch_demo`. Can be given
+        /// more than once.
+        #[arg(long)]
+        cfg: Vec<String>,
+
+        /// Pin a ROM with features noinline for ROM patching, as the default ROM always is, so
+        /// that a patch can be built for it
+        #[arg(long)]
+        patchable: bool,
+    },
+    /// Build a ROM patch: redirect each function of the baseline ROM that the modified ROM has a
+    /// copy of (a `fn __rom_patch` nested in it, in `.patch_funcs`)
+    RomPatchBuild {
+        /// ELF of the ROM as shipped (`<rom>.elf`, next to the `.bin`), with its LLVM IR
+        /// `<rom>.ll` next to it
+        #[arg(long)]
+        baseline: PathBuf,
+
+        /// ELF of the same ROM built with the copies, with its `<rom>.ll` next to it
+        #[arg(long)]
+        modified: PathBuf,
+
+        /// Path to write the patch blob to
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Build and Run ROM image
     Rom {
@@ -767,14 +793,29 @@ fn main() {
             }
         }
         Commands::Rom { trace } => rom::rom_run(*trace),
-        Commands::RomBuild { platform, features } => {
-            caliptra_mcu_builder::rom_build(&CaliptraBuildArgs {
-                platform: platform.as_deref(),
-                features: features.as_deref(),
-                ..Default::default()
-            })
-            .map(|_| ())
-        }
+        Commands::RomBuild {
+            platform,
+            features,
+            cfg,
+            patchable,
+        } => caliptra_mcu_builder::rom_build(&CaliptraBuildArgs {
+            platform: platform.as_deref(),
+            features: features.as_deref(),
+            rom_cfgs: cfg.clone(),
+            rom_patchable: *patchable,
+            ..Default::default()
+        })
+        .map(|_| ()),
+        Commands::RomPatchBuild {
+            baseline,
+            modified,
+            out,
+        } => caliptra_mcu_builder::rom_patch_build(baseline, modified).and_then(|patch| {
+            std::fs::write(out, &patch.blob)?;
+            print!("{patch}");
+            println!("Blob written to {}", out.display());
+            Ok(())
+        }),
         Commands::Sizes { csv, variants } => {
             resolve_variants(variants.as_deref()).and_then(|resolved| {
                 sizes::run(

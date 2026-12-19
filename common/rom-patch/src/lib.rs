@@ -93,6 +93,10 @@ pub const OP_WRITE_PATCH_FUNCTION: u8 = 0xB2;
 pub const WORD_BYTES: usize = 4;
 /// Most redirects one patch can hold; each takes one PMP entry.
 pub const MAX_REDIRECTS: usize = 8;
+/// Size in bytes of the area a platform ROM reads the patch from (OTP on silicon, a reserved
+/// staging SRAM area on the emulator and FPGA). A patch, Start Header through End Header, must fit
+/// in it; the ROM reads only the size its Start Header declares.
+pub const BLOB_AREA_SIZE: usize = 4096;
 
 /// Patch SRAM byte offset of the `total_words` word. It is pushed first, so it
 /// is written whenever the hardware patch-active flag is set.

@@ -134,6 +134,16 @@ pub struct BuildArgs {
     #[arg(long)]
     pub rom_features: Option<String>,
 
+    /// A `--cfg` option to add to the rustflags of the ROM build, for example `rom_patch_demo`.
+    /// Can be given more than once.
+    #[arg(long)]
+    pub rom_cfg: Vec<String>,
+
+    /// Pin a ROM with Cargo features `noinline` for ROM patching, as the default ROM always is
+    /// (see `rom_patching::pinned`).
+    #[arg(long)]
+    pub rom_patchable: bool,
+
     /// If specified the features to enable for the runtime binaries (kernel and apps) being
     /// compiled.  Multiple features can be specified as follows: `feature_a,feature_b,etc...`.
     #[arg(long)]

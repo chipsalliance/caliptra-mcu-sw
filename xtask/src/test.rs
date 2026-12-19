@@ -353,6 +353,7 @@ pub(crate) fn test_panic_missing(
         let rom_binary = rom_build(&caliptra_mcu_builder::CaliptraBuildArgs {
             platform: variant.platform,
             features: variant.features,
+            rom_cfgs: variant.rom_cfgs(),
             ..Default::default()
         })
         .with_context(|| format!("building ROM variant {display}"))?;

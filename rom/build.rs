@@ -3,6 +3,8 @@
 use std::{path::Path, process::Command};
 
 fn main() {
+    // `--cfg rom_patch_demo` (firmware bundler `--rom-cfg`) links the ROM patching demo.
+    println!("cargo:rustc-check-cfg=cfg(rom_patch_demo)");
     let revision = caliptra_mcu_hw_revision::HardwareRevision::from_env()
         .unwrap_or_else(|error| panic!("{error}"));
     // The Core pin check applies to ROM firmware builds. Host builds, such as

@@ -11,11 +11,13 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
+use caliptra_mcu_hw_revision::HardwareRevision;
 use caliptra_mcu_tbf_header::TbfHeader;
 
 use crate::{
     args::{Common, LdArgs},
     manifest::{Binary, Manifest, Memory, RuntimeMemory, RuntimeVariant},
+    rom_patching,
     tbf::create_tbf_header,
     TOCK_ALIGNMENT,
 };
@@ -140,7 +142,10 @@ impl<'a> LdGeneration<'a> {
             Some(user_base) => &String::from_utf8(std::fs::read(user_base)?)?,
             None => BASE_ROM_LD_CONTENTS,
         };
-        let base_rom = content_aware_write(BASE_ROM_LD_PREFIX, rom_contents, &linker_dir)?;
+        let revision = HardwareRevision::from_env().map_err(anyhow::Error::msg)?;
+        let rom_patching = rom_patching::enabled(revision, &manifest.platform);
+        let rom_contents = rom_patching::rom_layout(rom_contents, rom_patching)?;
+        let base_rom = content_aware_write(BASE_ROM_LD_PREFIX, &rom_contents, &linker_dir)?;
 
         let kernel_contents = match &ld.kernel_ld_base {
             Some(user_base) => &String::from_utf8(std::fs::read(user_base)?)?,
@@ -704,14 +709,19 @@ fn content_aware_write(prefix: &str, content: &str, linker_dir: &Path) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::manifest::{App, Platform, Runtime};
     use tempfile::TempDir;
 
     /// Create a platform with configurable memory sizes.
     /// All memory regions start at offset 0x0, 0x10000, and 0x20000 respectively.
-    fn test_platform(rom_size: u64, itcm_size: u64, ram_size: u64, dccm_size: u64) -> Platform {
+    pub(crate) fn test_platform(
+        rom_size: u64,
+        itcm_size: u64,
+        ram_size: u64,
+        dccm_size: u64,
+    ) -> Platform {
         Platform {
             name: "test".to_string(),
             tuple: "riscv32imc-unknown-none-elf".to_string(),
