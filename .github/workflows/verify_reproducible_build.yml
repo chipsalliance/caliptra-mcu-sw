@@ -6,13 +6,31 @@ on:
   pull_request:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      network-diagnostics:
+        description: Run only the standalone network diagnostics
+        type: boolean
+        default: false
+      diagnostics-ref:
+        description: Commit or ref to reproduce when network diagnostics are enabled
+        type: string
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  network_diagnostics:
+    if: github.event_name == 'workflow_dispatch' && inputs.network-diagnostics
+    permissions:
+      contents: read
+    uses: ./.github/workflows/github-network-diagnostics.yml
+    with:
+      checkout-ref: ${{ inputs.diagnostics-ref }}
+
   changes:
+    if: github.event_name != 'workflow_dispatch' || !inputs.network-diagnostics
     permissions:
       contents: read
       pull-requests: read

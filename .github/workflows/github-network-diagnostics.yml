@@ -1,0 +1,147 @@
+# Licensed under the Apache-2.0 license
+
+name: GitHub network diagnostics
+
+on:
+  workflow_call:
+    inputs:
+      checkout-ref:
+        description: Commit or ref whose recursive checkout and Cargo fetch should be reproduced
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      checkout-ref:
+        description: Commit or ref to reproduce (empty uses the workflow ref)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    name: Network diagnostics (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, e2-standard-8-big-disk]
+    env:
+      GIT_TERMINAL_PROMPT: "0"
+
+    steps:
+      - name: Prepare diagnostics and traceroute
+        id: prepare
+        continue-on-error: true
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/network-diagnostics"
+          if ! command -v traceroute; then
+            timeout --kill-after=5s 90s sudo -A apt-get update -qy
+            timeout --kill-after=5s 90s sudo -A apt-get install -qy traceroute
+          fi
+
+      - name: Reproduce recursive checkout
+        id: checkout
+        uses: actions/checkout@v7
+        continue-on-error: true
+        timeout-minutes: 10
+        with:
+          ref: ${{ inputs.checkout-ref || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Reproduce Cargo dependency fetch
+        id: fetch
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          {
+            date -u
+            timeout --signal=TERM --kill-after=15s 5m cargo fetch --locked --verbose
+          } 2>&1 | tee "$RUNNER_TEMP/network-diagnostics/cargo-fetch.log"
+
+      - name: Collect DNS, TLS and route evidence even after failure
+        if: always()
+        timeout-minutes: 5
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/network-diagnostics"
+          probe() {
+            printf '\n=== %s ===\n' "$*"
+            if timeout --signal=TERM --kill-after=3s 20s "$@"; then
+              printf 'Probe exit status: 0\n'
+            else
+              result=$?
+              printf '::warning::Probe exited with status %s: %s\n' "$result" "$*"
+            fi
+          }
+          {
+            date -u
+            printf 'Runner label: %s\n' "$RUNNER_LABEL"
+            printf 'HTTPS proxy configured: '
+            if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]]; then echo yes; else echo no; fi
+            printf 'HTTP proxy configured: '
+            if [[ -n "${HTTP_PROXY:-}${http_proxy:-}" ]]; then echo yes; else echo no; fi
+            printf 'NO_PROXY configured: '
+            if [[ -n "${NO_PROXY:-}${no_proxy:-}" ]]; then echo yes; else echo no; fi
+
+            for host in github.com api.github.com index.crates.io; do
+              probe getent ahosts "$host"
+              probe curl -q --head --silent --show-error --output /dev/null \
+                --connect-timeout 8 --max-time 15 \
+                --write-out 'remote_ip=%{remote_ip} http=%{http_code} dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} total=%{time_total}\n' \
+                "https://$host/"
+            done
+
+            for family in --ipv4 --ipv6; do
+              probe curl -q "$family" --head --silent --show-error --output /dev/null \
+                --connect-timeout 8 --max-time 15 \
+                --write-out 'remote_ip=%{remote_ip} http=%{http_code} dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} total=%{time_total}\n' \
+                https://github.com/
+            done
+
+            probe openssl s_client -connect github.com:443 -servername github.com \
+              -verify_hostname github.com -verify_return_error -brief </dev/null
+            probe traceroute -4 -n -m 16 -q 1 -w 1 github.com
+            probe sudo -A traceroute -4 -n -T -p 443 -m 16 -q 1 -w 1 github.com
+            printf '\nTraceroute asterisks mean no reply, not proof that a hop is down.\n'
+            printf 'Individual probe failures are observations; fetch outcomes determine job failure.\n'
+          } 2>&1 | tee "$RUNNER_TEMP/network-diagnostics/network.log"
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: github-network-${{ matrix.runner }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/network-diagnostics/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Preserve the original failure
+        if: always()
+        shell: bash
+        env:
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          FETCH_OUTCOME: ${{ steps.fetch.outcome }}
+        run: |
+          {
+            echo '## GitHub network diagnostics'
+            printf -- '- Tool preparation: %s\n' "$PREPARE_OUTCOME"
+            printf -- '- Recursive checkout: %s\n' "$CHECKOUT_OUTCOME"
+            printf -- '- Cargo fetch: %s\n' "$FETCH_OUTCOME"
+            echo '- DNS/TLS timings and UDP/TCP-443 traceroutes are in the diagnostics artifact.'
+            echo '- TLS verification is enabled; authorization headers and proxy values are not collected.'
+            echo '- Missing traceroute replies do not identify a failed hop conclusively.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$PREPARE_OUTCOME" = success
+          test "$CHECKOUT_OUTCOME" = success
+          test "$FETCH_OUTCOME" = success
