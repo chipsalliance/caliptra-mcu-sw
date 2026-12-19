@@ -204,6 +204,18 @@ impl RecoveryTransport for Transport {
     }
 
     fn write(&mut self, command: RecoveryCommand, data: &[u8], timeout: Duration) -> Result<()> {
+        if command == RecoveryCommand::RecoveryCtrl && !self.activated.is_empty() {
+            let mut recovery_ctrl = [0; CONTROL_MAX_BYTES];
+            let len = self.read(
+                RecoveryCommand::RecoveryCtrl,
+                &mut recovery_ctrl,
+                Duration::from_secs(2),
+            )?;
+            ensure!(
+                len == 3 && recovery_ctrl[2] == 0,
+                "activation request must be cleared before the next image: {recovery_ctrl:?}"
+            );
+        }
         let length = u16::try_from(data.len())?.to_le_bytes();
         self.model.lpcip_usb_host_controller.host_setup(
             self.address,

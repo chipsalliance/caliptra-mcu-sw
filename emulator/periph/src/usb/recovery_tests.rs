@@ -223,9 +223,11 @@ fn recovery_status_reset_and_activation_are_shared_with_firmware() {
     assert_eq!(f.get(0x24), [3, 0, 0x34, 0x12, 0, 0, 0]);
     assert_eq!(f.get(0x27), [0x21, 0]);
     assert_eq!(f.get(0x28), [4, 0, 0x80, 0]);
-    f.put(0x25, &[0x10, 0x0e, 1]);
-    assert_eq!(f.read(0x38), 0x010e10);
+    f.put(0x25, &[0x01, 0x0e, 1]);
+    assert_eq!(f.read(0x38), 0x010e01);
     f.write(0x38, 0);
+    assert_eq!(f.get(0x25), [1, 0, 0]);
+    f.write(0x38, 0x0000_0001);
     assert_eq!(f.get(0x25), [0, 0, 0]);
     f.image(1);
     f.put(0x2f, &[0x89, 0xab, 0xcd]);
@@ -234,7 +236,11 @@ fn recovery_status_reset_and_activation_are_shared_with_firmware() {
     assert!(f.host.recovery_snapshot().unwrap().image_activated);
     assert_eq!(f.get(0x26), [0, 1, 0x0f]);
     f.write(0x3c, 0);
+    assert!(f.host.recovery_snapshot().unwrap().image_activated);
+    assert_eq!(f.read(0x3c) >> 16, 0x0f);
+    f.write(0x3c, 0x000f_0000);
     assert!(!f.host.recovery_snapshot().unwrap().image_activated);
+    assert_eq!(f.read(0x3c) >> 16, 0);
 }
 
 #[test]
@@ -351,7 +357,74 @@ fn recovery_interruption_flushes_unconsumed_batch_and_general_error_self_clears(
     f.write(0x48, 0x100);
     assert_eq!(f.read(0x204), 1);
     f.write(0x200, 4);
+    assert_eq!(f.get(0x24)[1], 0xff);
+}
+
+#[test]
+fn recovery_firmware_acknowledgments_are_w1c_but_host_writes_replace() {
+    let mut f = Fixture::new();
+    f.put(0x26, &[0, 0, 0x0f]);
+    assert_eq!(f.read(0x3c), 0x000f_0000);
+    f.write(0x3c, 0);
+    assert_eq!(f.read(0x3c), 0x000f_0000);
+    f.write(0x3c, 0x0001_0000);
+    assert_eq!(f.read(0x3c), 0x000e_0000);
+    f.write(0x3c, 0x000e_0000);
+    assert_eq!(f.read(0x3c), 0);
+
+    f.put(0x25, &[0x0f, 0x34, 0x12]);
+    assert_eq!(f.read(0x38), 0x0012_340f);
+    f.write(0x38, 0x0056_7800);
+    assert_eq!(f.read(0x38), 0x0056_780f);
+    f.write(0x38, 0x0056_7801);
+    assert_eq!(f.read(0x38), 0x0056_780e);
+    f.write(0x38, 0x0012_340e);
+    assert_eq!(f.read(0x38), 0x0012_3400);
+
+    f.put(0x26, &[0, 0, 3]);
+    assert_eq!(f.read(0x3c), 0x0003_0000);
+}
+
+#[test]
+fn recovery_general_error_is_allowed_without_a_fifo_data_reservation() {
+    let mut f = Fixture::new();
+    f.write(0x200, 4);
+    assert_eq!(f.get(0x24)[1], 0xff);
+
+    f.write(0x48, 0x100);
+    assert_eq!(f.get(0x24)[1], 0);
+
+    f.host.host_setup(0, &setup(0x2f, false, 16)).unwrap();
+    f.write(0x200, 4);
     assert_eq!(f.read(0x30) & 0xff00, 0);
+    assert_eq!(f.host.host_out(0, 0, &[1; 16]), Ok(()));
+}
+
+#[test]
+fn recovery_status_1_heartbeat_is_writable_over_mmio_and_dma() {
+    let mut f = Fixture::new();
+    f.write(0x34, 0xdead_cafe);
+    assert_eq!(&f.get(0x24)[4..6], &[0xfe, 0xca]);
+
+    let (to_core, responses) = mpsc::channel();
+    let (core, from_core) = mpsc::channel();
+    let (to_mcu, _mcu_responses) = mpsc::channel();
+    let (_mcu, from_mcu) = mpsc::channel();
+    f.bus
+        .periph
+        .register_event_channels(to_core, from_core, to_mcu, from_mcu);
+    core.send(Event::new(
+        Device::CaliptraCore,
+        Device::RecoveryIntf,
+        EventData::MemoryWrite {
+            start_addr: 0x34,
+            data: 0x1234_5678u32.to_le_bytes().to_vec(),
+        },
+    ))
+    .unwrap();
+    f.bus.poll();
+    assert_eq!(&f.get(0x24)[4..6], &[0x78, 0x56]);
+    assert!(responses.try_recv().is_err());
 }
 
 #[test]

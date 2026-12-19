@@ -222,7 +222,14 @@ impl DeviceState {
         if physical >= 2 && word & DISABLED != 0 {
             return Err(LpcipUsbError::EndpointDisabled);
         }
-        if physical >= 2 && word & PERIODIC != 0 && word & TOGGLE_VALUE == 0 {
+        // The inactive TR=1, T=1, RF=0 descriptor is an interrupt reset token.
+        let interrupt_toggle_reset =
+            word & (PERIODIC | TOGGLE_RESET | TOGGLE_VALUE) == (PERIODIC | TOGGLE_RESET);
+        if physical >= 2
+            && word & PERIODIC != 0
+            && word & TOGGLE_VALUE == 0
+            && !interrupt_toggle_reset
+        {
             return Err(LpcipUsbError::UnsupportedTransfer);
         }
         let held =
@@ -233,6 +240,9 @@ impl DeviceState {
             return Err(LpcipUsbError::Stall);
         }
         if held || word & ACTIVE == 0 {
+            if interrupt_toggle_reset {
+                self.eptoggle &= !(1 << physical);
+            }
             let nak_enable = match physical {
                 0 => 14,
                 1 => 15,
@@ -859,7 +869,7 @@ impl UsbCombo {
             .recovery
             .as_mut()
             .unwrap()
-            .write(offset, value);
+            .firmware_write(offset, value);
     }
 
     fn reset(&mut self) {
@@ -962,7 +972,12 @@ impl UsbComboPeripheral for UsbCombo {
     recovery_register!(read_recovery_device_id_4, write_recovery_device_id_4, 0x24);
     recovery_register!(read_recovery_device_id_5, write_recovery_device_id_5, 0x28);
     recovery_register!(typed read_recovery_device_status_0, write_recovery_device_status_0, DeviceStatus0, 0x30);
-    recovery_register!(typed read_recovery_device_status_1, DeviceStatus1, 0x34);
+    recovery_register!(
+        typed read_recovery_device_status_1,
+        write_recovery_device_status_1,
+        DeviceStatus1,
+        0x34
+    );
     recovery_register!(typed read_recovery_device_reset, write_recovery_device_reset, DeviceReset, 0x38);
     recovery_register!(typed read_recovery_recovery_ctrl, write_recovery_recovery_ctrl, RecoveryCtrl, 0x3c);
     recovery_register!(typed read_recovery_recovery_status, write_recovery_recovery_status, RecoveryStatus, 0x40);
@@ -1108,6 +1123,14 @@ impl UsbComboPeripheral for UsbCombo {
 
     fn write_hub_descriptor_high(&mut self, value: u32, index: usize) {
         self.hub.lock().unwrap().write_word(index + 16, value);
+    }
+
+    fn read_hub_descriptor_mid(&mut self) -> u32 {
+        self.hub.lock().unwrap().read_word(14)
+    }
+
+    fn write_hub_descriptor_mid(&mut self, value: u32) {
+        self.hub.lock().unwrap().write_word(14, value);
     }
 
     fn read_hub_control(&mut self) -> ReadWriteRegister<u32, bits::Control::Register> {

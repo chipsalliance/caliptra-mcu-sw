@@ -187,6 +187,8 @@ fn hub_is_disabled_until_firmware_enables_connect_and_vbus() {
 #[test]
 fn hub_enumerates_from_rtl_reset_descriptor_and_request_tables() {
     let mut f = Compound::new();
+    f.set_word(14, 96);
+    assert_eq!(f.word(14), 96);
     f.enable_hub();
     let descriptor = f.control_at(0, &GET_DESCRIPTOR);
     assert_eq!(descriptor.len(), 18);

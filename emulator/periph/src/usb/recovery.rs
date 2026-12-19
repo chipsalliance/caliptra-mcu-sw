@@ -187,13 +187,22 @@ impl Recovery {
         }
     }
 
-    pub(super) fn write(&mut self, offset: u32, value: u32) {
+    fn write_host(&mut self, offset: u32, value: u32) {
+        self.write_register(offset, value, false);
+    }
+
+    pub(super) fn firmware_write(&mut self, offset: u32, value: u32) {
+        self.write_register(offset, value, true);
+    }
+
+    fn write_register(&mut self, offset: u32, value: u32, firmware: bool) {
         let mask = match offset {
             0x0c => 0x1fff_0000,
             0x10 | 0x38 | 0x3c => 0x00ff_ffff,
             0x44 => 0x00ff_ff07,
             0x14..=0x28 | 0x4c => u32::MAX,
             0x30 => 0xffff_00ff,
+            0x34 => 0x0000_ffff,
             0x40 => 0xffff,
             0x48 => 0xff,
             0x100 => 0xff,
@@ -201,7 +210,19 @@ impl Recovery {
             _ => panic!("Unsupported USB recovery register write: {offset:#x}"),
         };
         let register = &mut self.registers[offset as usize / 4];
-        *register = (*register & !mask) | (value & mask);
+        // DEVICE_RESET.RESET_CTRL (byte 0) and RECOVERY_CTRL.ACTIVATE (byte 2) are W1C for firmware.
+        let write_one_to_clear = match offset {
+            0x38 => 0x0000_00ff,
+            0x3c => 0x00ff_0000,
+            _ => 0,
+        };
+        if firmware && write_one_to_clear != 0 {
+            *register = (*register & !(mask & !write_one_to_clear))
+                | (value & (mask & !write_one_to_clear));
+            *register &= !(value & write_one_to_clear);
+        } else {
+            *register = (*register & !mask) | (value & mask);
+        }
         if offset == 0x48 && value & 0x100 != 0 {
             self.flush();
             self.sticky = 1;
@@ -210,7 +231,14 @@ impl Recovery {
             if value & 2 != 0 {
                 self.abort();
             }
-            if value & 4 != 0 && self.sticky & 8 != 0 {
+            let fifo_data_reserved = matches!(
+                self.transfer,
+                Transfer::Write {
+                    command: FIFO_DATA,
+                    ..
+                }
+            );
+            if value & 4 != 0 && !fifo_data_reserved {
                 if self.protocol_error == 0 {
                     self.protocol_error = 0xff;
                 }
@@ -401,8 +429,8 @@ impl Recovery {
             }
             self.payload_available |= self.fifo.len() == FIFO_DEPTH || self.sticky & 4 != 0;
         } else if command == 0x2d {
-            self.write(0x48, u32::from(data[0]) | u32::from(data[1]) << 8);
-            self.write(0x4c, u32::from_le_bytes(data[2..6].try_into().unwrap()));
+            self.write_host(0x48, u32::from(data[0]) | u32::from(data[1]) << 8);
+            self.write_host(0x4c, u32::from_le_bytes(data[2..6].try_into().unwrap()));
             let words = self.registers[0x4c / 4];
             if words != 0 {
                 self.notify(LpcipUsbRecoveryEvent::Requested {
@@ -419,7 +447,7 @@ impl Recovery {
             };
             let mut word = [0; 4];
             word[..data.len()].copy_from_slice(data);
-            self.write(offset, u32::from_le_bytes(word));
+            self.write_host(offset, u32::from_le_bytes(word));
             if command == 0x26 && self.registers[offset as usize / 4] >> 16 == 0x0f {
                 self.notify(LpcipUsbRecoveryEvent::Activated {
                     image: self.image_index(),
@@ -570,10 +598,11 @@ impl RecoveryEvents {
                         .checked_add(index as u32 * 4)
                         .expect("USB recovery DMA address overflow");
                     assert!(
-                        matches!(offset, 0x0c..=0x28 | 0x30 | 0x38..=0x4c) && offset % 4 == 0,
+                        matches!(offset, 0x0c..=0x28 | 0x30..=0x34 | 0x38..=0x4c)
+                            && offset % 4 == 0,
                         "Invalid Caliptra USB recovery write offset: {offset:#x}"
                     );
-                    recovery.write(offset, u32::from_le_bytes(word.try_into().unwrap()));
+                    recovery.firmware_write(offset, u32::from_le_bytes(word.try_into().unwrap()));
                 }
             }
             EventData::RecoveryFifoStatusRequest => {

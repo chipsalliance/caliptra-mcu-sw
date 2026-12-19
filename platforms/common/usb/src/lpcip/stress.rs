@@ -6,8 +6,9 @@
 //! Only one OUT/IN pair is active; SET_INTERFACE commits after the EP0 status
 //! ACK. Limits derive from CONFIG, not a fixed controller endpoint count.
 //!
-//! Interrupt SRAM entries require T=RF=1, TR=0. TR loads bit 27 as the toggle;
-//! DATA0 reset uses an inactive generic T=TV=0/TR=1 entry and interrupt-on-NAK.
+//! Requires chipsalliance/usb2#199 (937d330): TR resets DATA0 regardless of RF.
+//! Normal interrupt entries use T=RF=1/TR=0. DATA0 reset uses an inactive
+//! periodic T=TR=1/RF=0 entry, decoded as interrupt by the new RTL.
 //! Each direction waits for its event and EPTOGGLE=0 before normal rearming.
 //! Vendor IN 0x63 reports mapping version, OUT/IN limits, selected endpoint
 //! numbers/types and alternate. Capability bit 4 advertises this layout.
@@ -39,7 +40,7 @@ const TRACE_WORDS: usize = 16;
 const TOGGLE: u32 = 1 << 27;
 const TOGGLE_RESET: u32 = 1 << 28;
 const ENDPOINT_TYPE: u32 = 1 << 26;
-// RF/TV shares bit 27 with the bulk endpoint's data-toggle field.
+// Bit 27 selects interrupt behavior when T=1; TR no longer loads it as a toggle.
 const INTERRUPT_TYPE: u32 = ENDPOINT_TYPE | (1 << 27);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -472,11 +473,8 @@ impl UsbStressDriver {
         } else {
             (0, OUT_OFFSET)
         };
-        let toggle = self.driver.read_word(descriptor)? & TOGGLE;
-        self.driver.write_word(
-            descriptor,
-            self.driver.descriptor(offset, length)? | ACTIVE | toggle,
-        )
+        self.driver
+            .write_word(descriptor, self.driver.descriptor(offset, length)? | ACTIVE)
     }
 
     fn endpoint_type_bits(&self, input: bool) -> u32 {
@@ -532,10 +530,11 @@ impl UsbStressDriver {
             BULK_OUT_BUFFER
         };
         let address = (self.driver.buffer_base & 0x1ffff) as usize + offset;
-        // Inactive generic descriptor: the next token NAKs and loads TV=0.
+        // PR199 treats T=1/TR=1/RF=0 as interrupt and resets DATA0.
+        // Keep it inactive until NAK/EPTOGGLE confirms reset, then drop TR.
         self.driver.write_word(
             self.descriptor_index(input),
-            (address as u32 >> 6) | TOGGLE_RESET,
+            (address as u32 >> 6) | ENDPOINT_TYPE | TOGGLE_RESET,
         )?;
         self.toggle_reset_pending[usize::from(input)] = true;
         self.update_nak_interrupts();
