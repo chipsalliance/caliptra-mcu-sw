@@ -19,6 +19,7 @@ mod test {
                 .test_rom(&firmware::hw_model_tests::EXCEPTION_HANDLER)
                 .unwrap()
         } else {
+            let _lock = crate::test::build_lock();
             let rom_file = caliptra_mcu_builder::test_rom_build(&CaliptraBuildArgs {
                 platform: Some(platform()),
                 fwid: Some(&firmware::hw_model_tests::EXCEPTION_HANDLER),

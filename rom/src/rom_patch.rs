@@ -11,6 +11,8 @@ Abstract:
     ROM patching: populates the MCI ROM Patch SRAM from the patch blob, probes
     the patch SRAM (after populating it, or when an earlier pass left a patch),
     arms the PMP redirects (entries 56..63) and installs the redirect handler.
+    In lifecycle states whose hardware refuses the patch SRAM, the ROM boots
+    unpatched.
 
     Platform contract. A platform ROM built with the `rom-patching` hardware
     capability must:
@@ -30,8 +32,8 @@ Abstract:
       builds it for ROM patching (see `firmware-bundler/src/rom_patching/`):
       among others, it aligns every function to 4 bytes, so that one NA4 PMP
       entry covers the first instruction word of a redirected function;
-    - define `MCU_MEMORY_MAP` (see `rom.rs`). Its `mci_offset` and
-      `rom_offset` are read at run time, also by the assembly below.
+    - define `MCU_MEMORY_MAP` (see `rom.rs`). Its `mci_offset`, `lc_offset`
+      and `rom_offset` are read at run time, also by the assembly below.
 
     Everything in this file is non-patchable: it runs before the redirects
     are armed (populate, probe, arm) or while they are armed (the redirect
@@ -42,14 +44,16 @@ Abstract:
       `#[inline(never)]`; only tiny helpers are `#[inline(always)]`.
     - No panics, no `memcpy`/`memset`, no jump tables, and no calls into
       patchable code (the UART printer and `fatal_error` included).
-    - Only 32-bit accesses to the patch SRAM.
+    - Only 32-bit writes to the patch SRAM (the hardware rejects narrower
+      ones).
 
 --*/
 
 use crate::MCU_MEMORY_MAP;
 use caliptra_mcu_config::McuMemoryMap;
 use caliptra_mcu_error::McuError;
-use caliptra_mcu_registers_generated::mci;
+use caliptra_mcu_otp_lifecycle::LifecycleControllerState;
+use caliptra_mcu_registers_generated::{lc_ctrl, mci};
 use caliptra_mcu_rom_patch::{
     apply, PatchSram, Regions, MAX_REDIRECTS, OP_START, PATCH_FUNCS_OFFSET,
     PATCH_FUNCS_OFFSET_WORDS, REDIRECT_COUNT_OFFSET, REDIRECT_ENTRY_SIZE, REDIRECT_TABLE_OFFSET,
@@ -76,6 +80,29 @@ const ROM_PATCH_ACTIVE: u32 = mci::bits::HwFlowStatus::McuRomPatchActive.mask
 /// `test-rom-hooks` instrumentation; `_nonpatchable_fault_handler` uses 1..=3.
 const fn fw_extended_error_info_offset(i: usize) -> usize {
     FW_EXTENDED_ERROR_INFO_OFFSET + i * WORD_BYTES
+}
+
+const LC_STATUS_OFFSET: usize = offset_of!(lc_ctrl::regs::LcCtrl, status);
+const LC_STATE_OFFSET: usize = offset_of!(lc_ctrl::regs::LcCtrl, lc_state);
+const LC_STATUS_INITIALIZED: u32 =
+    lc_ctrl::bits::Status::Initialized.mask << lc_ctrl::bits::Status::Initialized.shift;
+const LC_STATUS_STATE_ERROR: u32 =
+    lc_ctrl::bits::Status::StateError.mask << lc_ctrl::bits::Status::StateError.shift;
+/// `LC_STATE` holds the 5-bit state repeated six times.
+const LC_STATE_REPEAT: u32 = 0x0210_8421;
+const LC_TEST_UNLOCKED0: u32 = LifecycleControllerState::TestUnlocked0 as u32;
+const LC_DEV: u32 = LifecycleControllerState::Dev as u32;
+
+/// The hardware allows patch SRAM accesses only in TEST_UNLOCKED0..7,
+/// TEST_LOCKED0..6 and DEV (states 1..=16), initialized and without a state error.
+#[inline(always)]
+const fn lc_allows_patching(status: u32, lc_state: u32) -> bool {
+    let state = lc_state & 0x1f;
+    status & LC_STATUS_INITIALIZED != 0
+        && status & LC_STATUS_STATE_ERROR == 0
+        && state >= LC_TEST_UNLOCKED0
+        && state <= LC_DEV
+        && lc_state == state * LC_STATE_REPEAT
 }
 
 /// First PMP entry used for ROM patch redirects. Entries `PMP_FIRST_ENTRY..`
@@ -106,6 +133,18 @@ const _: () = assert!(PMP_FIRST_ENTRY == 14 * 4);
 const _: () = assert!(PMPADDR_FIRST == 0x3E8);
 const _: () = assert!(PATCH_FUNCS_OFFSET == 0x48);
 const _: () = assert!(TOTAL_WORDS_OFFSET == 0);
+const _: () = {
+    let mut state = 0;
+    while state <= 23 {
+        let allowed = state >= 1 && state <= 16;
+        assert!(lc_allows_patching(LC_STATUS_INITIALIZED, state * LC_STATE_REPEAT) == allowed);
+        state += 1;
+    }
+    let (ok, dev) = (LC_STATUS_INITIALIZED, LC_DEV * LC_STATE_REPEAT);
+    assert!(!lc_allows_patching(0, dev));
+    assert!(!lc_allows_patching(ok | LC_STATUS_STATE_ERROR, dev));
+    assert!(!lc_allows_patching(ok, dev ^ (1 << 5)));
+};
 
 extern "C" {
     // Linker script symbols; only their addresses are meaningful. The
@@ -129,6 +168,12 @@ extern "C" {
 fn mci_reg(offset: usize) -> usize {
     // SAFETY: `MCU_MEMORY_MAP` is a constant the platform defines.
     (unsafe { MCU_MEMORY_MAP.mci_offset } as usize).wrapping_add(offset)
+}
+
+#[inline(always)]
+fn read_lc_reg(offset: usize) -> u32 {
+    // SAFETY: lifecycle controller register from the platform memory map.
+    unsafe { read_volatile((MCU_MEMORY_MAP.lc_offset as usize).wrapping_add(offset) as *const u32) }
 }
 
 /// Patch SRAM base address, from the linker's `.patch_funcs` window.
@@ -180,6 +225,9 @@ fn fence_i() {
 ///   probe it, then arm. The blob is not read.
 /// - Otherwise there is no patch: restore `mtvec` to `_exception_handler`.
 ///
+/// In a lifecycle state that refuses the patch SRAM, the first two cases boot
+/// unpatched as in the third.
+///
 /// Every failure is fatal: it is reported in `FW_ERROR_FATAL` and the ROM halts.
 #[link_section = ".text.nonpatchable"]
 #[inline(never)]
@@ -189,11 +237,7 @@ pub fn populate_probe_and_arm(blob: &[u8]) {
     let active = hw_flow_status & ROM_PATCH_ACTIVE != 0;
     // Every pass with the flag clear and a Start Header in the blob populates. The
     // blob stands in for OTP, which is constant, so a bad blob fails the same way
-    // on every pass. On a pass after the cold pass with the flag still 0 and a
-    // valid blob, silicon refuses the patch SRAM writes (the Caliptra core has
-    // left reset), so the ROM stops with `ROM_PATCH_EXCEPTION` instead of booting
-    // unpatched. The emulator does not model that write gate. With the flag set
-    // the blob is not read at all.
+    // on every pass. With the flag set the blob is not read at all.
     if !active {
         let blob_has_patch = match blob.first() {
             // SAFETY: `first` is a reference into the blob area the platform passed.
@@ -204,6 +248,14 @@ pub fn populate_probe_and_arm(blob: &[u8]) {
             write_mtvec(_exception_handler as *const () as usize);
             return;
         }
+    }
+    // Elsewhere every patch SRAM access is a bus error that would halt every
+    // boot, including after a DEV to PROD transition and a warm reset (the flag
+    // survives it). Writes refused after the Caliptra core left reset are not
+    // visible in any register: a later pass with the flag clear still halts.
+    if !lc_allows_patching(read_lc_reg(LC_STATUS_OFFSET), read_lc_reg(LC_STATE_OFFSET)) {
+        write_mtvec(_exception_handler as *const () as usize);
+        return;
     }
 
     // VeeR reports AXI load and store bus errors as imprecise NMIs (mcause
@@ -256,8 +308,7 @@ fn populate(base: usize, blob: &[u8]) {
     let mut sram = PatchSramWriter { addr: base };
     match apply(blob, &regions, &mut sram) {
         Err(err) => fatal(u32::from(err)),
-        // Unreachable after the Start Header check in the caller. Booting
-        // unpatched with a blob present would contradict the rule, so stop.
+        // Unreachable after the Start Header check in the caller.
         Ok(None) => fatal(u32::from(McuError::ROM_PATCH_EXCEPTION)),
         Ok(Some(_)) => fence_i(),
     }

@@ -34,6 +34,15 @@ pub trait MciPeripheral {
     ) -> Result<(), caliptra_emu_bus::BusError> {
         Ok(())
     }
+    /// Called instead of failing a read that is narrower than a word or not word aligned, so a
+    /// peripheral can serve such reads where hardware allows them.
+    fn read_sub_word(
+        &mut self,
+        _size: caliptra_emu_types::RvSize,
+        _addr: caliptra_emu_types::RvAddr,
+    ) -> Result<caliptra_emu_types::RvData, caliptra_emu_bus::BusError> {
+        Err(caliptra_emu_bus::BusError::LoadAddrMisaligned)
+    }
     fn generated(&mut self) -> Option<&mut MciGenerated> {
         None
     }
@@ -12553,7 +12562,7 @@ impl caliptra_emu_bus::Bus for MciBus {
         addr: caliptra_emu_types::RvAddr,
     ) -> Result<caliptra_emu_types::RvData, caliptra_emu_bus::BusError> {
         if addr & 0x3 != 0 || size != caliptra_emu_types::RvSize::Word {
-            return Err(caliptra_emu_bus::BusError::LoadAddrMisaligned);
+            return self.periph.read_sub_word(size, addr);
         }
         self.periph.filter_read(addr)?;
         match addr {

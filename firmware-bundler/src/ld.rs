@@ -1170,7 +1170,7 @@ pub(crate) mod tests {
         let mut platform = test_platform(0x1000, 0x1000, 0x1000, 0x1000);
         platform.rom_patch_funcs = Some(Memory {
             offset: 0x2120_0048,
-            size: 0x400,
+            size: 0xfb8,
         });
         let manifest = test_manifest(
             platform,
@@ -1181,7 +1181,7 @@ pub(crate) mod tests {
         let script = generate_rom(&manifest, &test_common(&temp), &test_ld_args()).unwrap();
         let content = std::fs::read_to_string(script.linker_script).unwrap();
         assert!(content.contains("PATCH_FUNCS_START = 0x21200048;"));
-        assert!(content.contains("PATCH_FUNCS_LENGTH = 0x400;"));
+        assert!(content.contains("PATCH_FUNCS_LENGTH = 0xfb8;"));
     }
 
     #[test]

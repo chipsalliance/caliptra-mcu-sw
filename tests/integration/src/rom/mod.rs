@@ -1,5 +1,7 @@
 // Licensed under the Apache-2.0 license
 
+#[cfg(hw_capability = "rom-patching")]
+mod rom_patch_harness;
 mod test_ecc_errors;
 mod test_hitless_update;
 #[cfg(hw_capability = "rom-i3c-dot-recovery")]
@@ -12,8 +14,15 @@ mod test_otp_scramble_check;
 mod test_rom_hooks;
 #[cfg(not(feature = "fpga_realtime"))]
 mod test_rom_measurement;
-#[cfg(all(hw_capability = "rom-patching", not(feature = "fpga_realtime")))]
+#[cfg(hw_capability = "rom-patching")]
 mod test_rom_patch;
+// Needs the emulator: it checks the exact fault cause the emulator records.
+#[cfg(all(hw_capability = "rom-patching", not(feature = "fpga_realtime")))]
+mod test_rom_patch_faults;
+#[cfg(hw_capability = "rom-patching")]
+mod test_rom_patch_redirects;
+#[cfg(hw_capability = "rom-patching")]
+mod test_rom_patch_refusals;
 mod test_sw_digest_lock;
 mod test_vendor_key_policy;
 mod test_warm_reset;

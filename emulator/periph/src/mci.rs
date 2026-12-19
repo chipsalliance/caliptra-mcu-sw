@@ -7,9 +7,9 @@ use caliptra_emu_bus::BusError;
 use caliptra_emu_bus::{ActionHandle, BusMmio, Clock, ReadWriteRegister, Timer, TimerAction};
 use caliptra_emu_cpu::Irq;
 use caliptra_emu_periph::SocToCaliptraBus;
-#[cfg(hw_rev = "latest")]
-use caliptra_emu_types::RvAddr;
 use caliptra_emu_types::RvData;
+#[cfg(hw_rev = "latest")]
+use caliptra_emu_types::{RvAddr, RvSize};
 use caliptra_mcu_emulator_registers_generated::mci::{MciGenerated, MciPeripheral};
 use caliptra_mcu_registers_generated::mci::bits::{
     Error0IntrT, Error0IntrTrigT, FwSramExecRegionSize, HwErrorFatal, Notif0IntrEnT, Notif0IntrT,
@@ -101,10 +101,11 @@ pub struct Mci {
     /// The MCU ROM Patch SRAM write pointer: the index of the next word to write.
     ///
     /// Models the RTL (`mci_mcu_rom_patch_ctrl`): words are written in order from index 0, only
-    /// words below the pointer are readable, and `HW_FLOW_STATUS.mcu_rom_patch_active` is set while
-    /// the pointer is non-zero. The pointer clears only on a cold reset (`mci_pwrgood`), so
-    /// `warm_reset` leaves it alone. Lifecycle and Caliptra-reset gating of writes, and the
-    /// release of an unused patch SRAM as data memory to MCU RT FW, are not modelled.
+    /// words below the pointer are readable (as words, halfwords or bytes), and
+    /// `HW_FLOW_STATUS.mcu_rom_patch_active` is set while the pointer is non-zero. The pointer
+    /// clears only on a cold reset (`mci_pwrgood`), so `warm_reset` leaves it alone. Lifecycle and
+    /// Caliptra-reset gating of writes, and the release of an unused patch SRAM as data memory to
+    /// MCU RT FW, are not modelled.
     #[cfg(hw_rev = "latest")]
     rom_patch_sram_write_ptr: usize,
 
@@ -310,6 +311,23 @@ impl MciPeripheral for Mci {
             Some(index) if index >= self.rom_patch_sram_write_ptr => Err(BusError::LoadAccessFault),
             _ => Ok(()),
         }
+    }
+
+    /// Serves byte reads, and halfword reads at an even offset, of the patch SRAM, gated like
+    /// word reads. Writes stay word-only.
+    #[cfg(hw_rev = "latest")]
+    fn read_sub_word(&mut self, size: RvSize, addr: RvAddr) -> Result<RvData, BusError> {
+        let Some(index) = rom_patch_sram_index(addr) else {
+            return Err(BusError::LoadAddrMisaligned);
+        };
+        let mask = match size {
+            RvSize::Byte => 0xff,
+            RvSize::HalfWord if addr & 1 == 0 => 0xffff,
+            _ => return Err(BusError::LoadAddrMisaligned),
+        };
+        self.filter_read(addr)?;
+        let word = MciPeripheral::read_mcu_rom_patch_sram(self, index);
+        Ok((word >> ((addr & 3) * 8)) & mask)
     }
 
     /// Fails patch SRAM writes to any word but the one at the write pointer.
@@ -1888,6 +1906,88 @@ mod tests {
         assert_eq!(
             bus.read(RvSize::Word, MCU_ROM_PATCH_SRAM_OFFSET + 4),
             Err(BusError::LoadAccessFault)
+        );
+    }
+
+    #[cfg(hw_rev = "latest")]
+    #[test]
+    fn test_mcu_rom_patch_sram_sub_word_reads() {
+        const HW_FLOW_STATUS_OFFSET: u32 = 0x34;
+        const MCU_ROM_PATCH_SRAM_OFFSET: u32 = 0x20_0000;
+        let clock = Clock::new();
+        let ext = caliptra_emu_periph::mci::Mci::new(vec![]);
+        let pic = caliptra_emu_cpu::Pic::new();
+        let mci = Mci::new(
+            &clock,
+            ext,
+            Rc::new(RefCell::new(pic.register_irq(1))),
+            None,
+            None,
+            None,
+            [0, 0],
+            false,
+            Rc::new(Cell::new(true)),
+        );
+        let mut bus = MciBus {
+            periph: Box::new(mci),
+        };
+        let base = MCU_ROM_PATCH_SRAM_OFFSET;
+        bus.write(RvSize::Word, base, 0x4433_2211).unwrap();
+        bus.write(RvSize::Word, base + 4, 0x8877_6655).unwrap();
+
+        // Bytes and even halfwords below the write pointer read back zero-extended.
+        for (offset, val) in [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(bus.read(RvSize::Byte, base + offset as u32), Ok(val));
+        }
+        assert_eq!(bus.read(RvSize::HalfWord, base), Ok(0x2211));
+        assert_eq!(bus.read(RvSize::HalfWord, base + 2), Ok(0x4433));
+        assert_eq!(bus.read(RvSize::HalfWord, base + 6), Ok(0x8877));
+
+        // Sub-word reads at or above the write pointer fault like word reads.
+        assert_eq!(
+            bus.read(RvSize::Byte, base + 8),
+            Err(BusError::LoadAccessFault)
+        );
+        assert_eq!(
+            bus.read(RvSize::HalfWord, base + 10),
+            Err(BusError::LoadAccessFault)
+        );
+
+        // Misaligned halfwords and words still fault.
+        assert_eq!(
+            bus.read(RvSize::HalfWord, base + 1),
+            Err(BusError::LoadAddrMisaligned)
+        );
+        assert_eq!(
+            bus.read(RvSize::HalfWord, base + 3),
+            Err(BusError::LoadAddrMisaligned)
+        );
+        assert_eq!(
+            bus.read(RvSize::Word, base + 2),
+            Err(BusError::LoadAddrMisaligned)
+        );
+
+        // Sub-word writes still fail, and do not move the write pointer.
+        assert_eq!(
+            bus.write(RvSize::Byte, base + 8, 0x99),
+            Err(BusError::StoreAddrMisaligned)
+        );
+        assert_eq!(
+            bus.write(RvSize::HalfWord, base + 8, 0x99),
+            Err(BusError::StoreAddrMisaligned)
+        );
+        assert_eq!(
+            bus.read(RvSize::Byte, base + 8),
+            Err(BusError::LoadAccessFault)
+        );
+
+        // Sub-word reads outside the patch SRAM are still rejected.
+        assert_eq!(
+            bus.read(RvSize::Byte, HW_FLOW_STATUS_OFFSET),
+            Err(BusError::LoadAddrMisaligned)
         );
     }
 

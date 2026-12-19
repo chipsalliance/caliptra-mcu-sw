@@ -1661,12 +1661,9 @@ fn print_banner() {
     /// patch functions:
     /// - it is `fn __rom_patch`, nested in the function it replaces, and placed
     ///   in `.patch_funcs`, so it is linked into the MCI ROM Patch SRAM;
-    /// - there are no strings in the ROM: the text is a `[u32; N]` static in
-    ///   `.patch_funcs` too, and it does not go through `println!`, whose format
-    ///   string would live in the ROM image;
-    /// - the text is read with 32-bit loads only, since the emulator rejects byte
-    ///   and halfword reads of the patch SRAM (the hardware allows them). It is
-    ///   copied to a stack buffer, and the printer reads that buffer.
+    /// - there are no strings in the ROM: the text is a static in `.patch_funcs`
+    ///   too, and it does not go through `println!`, whose format string would
+    ///   live in the ROM image.
     #[cfg(all(
         target_arch = "riscv32",
         hw_capability = "rom-patching",
@@ -1677,45 +1674,14 @@ fn print_banner() {
     fn __rom_patch() {
         use core::fmt::Write as _;
 
-        const TEXT: &[u8; 32] = b"[mcu-rom] Hello from patched ROM";
-        const TEXT_WORDS: usize = TEXT.len() / 4;
-
-        const fn text_words() -> [u32; TEXT_WORDS] {
-            let mut words = [0u32; TEXT_WORDS];
-            let mut i = 0;
-            while i < TEXT_WORDS {
-                words[i] = u32::from_le_bytes([
-                    TEXT[4 * i],
-                    TEXT[4 * i + 1],
-                    TEXT[4 * i + 2],
-                    TEXT[4 * i + 3],
-                ]);
-                i += 1;
-            }
-            words
-        }
-
         #[link_section = ".patch_funcs.banner"]
-        static BANNER: [u32; TEXT_WORDS] = text_words();
+        static BANNER: [u8; 33] = *b"[mcu-rom] Hello from patched ROM\n";
 
-        // The text, then the newline `println!` would add, as words on the stack.
-        // No runtime indexing (only the constant `TEXT_WORDS` index) and no slice
-        // copies, so that the function cannot panic.
-        let mut words = [0u32; TEXT_WORDS + 1];
-        for (i, word) in words.iter_mut().take(TEXT_WORDS).enumerate() {
-            // SAFETY: `i < TEXT_WORDS`, and `BANNER` is an aligned `[u32; TEXT_WORDS]`.
-            *word = unsafe { core::ptr::read_volatile(BANNER.as_ptr().add(i)) };
-        }
-        words[TEXT_WORDS] = u32::from_le_bytes([b'\n', 0, 0, 0]);
-
-        // SAFETY: the ROM is single-threaded; the first `TEXT.len() + 1` bytes of
-        // `words` are initialized ASCII.
+        // SAFETY: the ROM is single-threaded, and `BANNER` is ASCII.
         #[allow(static_mut_refs)]
         unsafe {
             if let Some(writer) = caliptra_mcu_romtime::WRITER.as_mut() {
-                let bytes =
-                    core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), TEXT.len() + 1);
-                let _ = writer.write_str(core::str::from_utf8_unchecked(bytes));
+                let _ = writer.write_str(core::str::from_utf8_unchecked(&BANNER));
             }
         }
     }

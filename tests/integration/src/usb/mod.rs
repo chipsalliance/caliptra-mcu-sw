@@ -28,6 +28,7 @@ fn test_rom(feature: &str) -> anyhow::Result<Vec<u8>> {
         );
         binaries.test_feature_rom(feature)
     } else {
+        let _lock = crate::test::build_lock();
         std::fs::read(rom_build(&CaliptraBuildArgs {
             features: Some(feature),
             ..Default::default()
