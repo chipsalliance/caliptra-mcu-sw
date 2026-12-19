@@ -57,6 +57,10 @@ async fn start_vdm_service() -> Result<(), ErrorCode> {
 
     crate::log_info!(console_writer, "Starting MCTP VDM service...");
 
+    // Test readiness must stay on UART when diagnostics use defmt.
+    #[cfg(feature = "test-defmt-logging-vdm")]
+    writeln!(console_writer, "[test-defmt-logging-vdm] ready").unwrap();
+
     let msg_buffer = MSG_BUFFER.init([0; caliptra_mcu_mctp_vdm_lib::daemon::MAX_VDM_MSG_SIZE]);
     caliptra_mcu_mctp_vdm_lib::daemon::vdm_responder(cmd_interface, msg_buffer).await;
     let suspend_signal: Signal<CriticalSectionRawMutex, ()> = Signal::new();

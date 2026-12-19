@@ -17,7 +17,6 @@ mod test {
     use std::sync::atomic::Ordering;
     use zerocopy::FromBytes;
 
-    const FEATURE: &str = "test-defmt-logging-release";
     const EXPECTED_MESSAGES: &[&str] = &[
         "defmt userspace logging round-trip 12648430",
         "defmt second frame value=48879",
@@ -95,19 +94,19 @@ mod test {
         })
     }
 
-    fn release_runtime_and_user_app_elf() -> (Vec<u8>, Vec<u8>) {
+    fn release_runtime_and_user_app_elf(feature: &str) -> (Vec<u8>, Vec<u8>) {
         if let Ok(binaries) = caliptra_mcu_builder::FirmwareBinaries::from_env() {
-            let runtime = binaries
-                .test_runtime(FEATURE)
-                .expect("release firmware bundle has no test-defmt-logging-release runtime");
+            let runtime = binaries.test_runtime(feature).unwrap_or_else(|e| {
+                panic!("release firmware bundle has no {feature} runtime: {e}")
+            });
             let elf = binaries
-                .test_user_app_elf(FEATURE)
-                .expect("release firmware bundle has no test-defmt-logging-release user-app ELF")
+                .test_user_app_elf(feature)
+                .unwrap_or_else(|| panic!("release firmware bundle has no {feature} user-app ELF"))
                 .to_vec();
             return (runtime, elf);
         }
 
-        let runtime = compile_runtime_with_profile(Some(FEATURE), false, Some("release"));
+        let runtime = compile_runtime_with_profile(Some(feature), false, Some("release"));
         let path = caliptra_mcu_builder::target_dir()
             .join(caliptra_mcu_builder::TARGET)
             .join("release")
@@ -120,8 +119,17 @@ mod test {
 
     #[test]
     fn test_defmt_logging_release() {
+        run_defmt_logging_release("test-defmt-logging-release");
+    }
+
+    #[test]
+    fn test_defmt_logging_release_ram() {
+        run_defmt_logging_release("test-defmt-logging-release-ram-roundtrip");
+    }
+
+    fn run_defmt_logging_release(feature: &str) {
         let lock = TEST_LOCK.lock().unwrap();
-        let (runtime, elf) = release_runtime_and_user_app_elf();
+        let (runtime, elf) = release_runtime_and_user_app_elf(feature);
 
         let mut hw = start_runtime_hw_model(TestParams {
             profile: Some("release"),

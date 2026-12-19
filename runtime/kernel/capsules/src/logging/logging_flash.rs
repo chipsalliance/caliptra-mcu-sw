@@ -256,8 +256,10 @@ impl<'a, F: Flash + 'static> Log<'a, F> {
         let logical_page = self.logical_page_of_pos(pos);
         let offset = pos % self.page_size;
 
-        // Prefer the writable pagebuffer if it mirrors this page.
-        if Some(logical_page) == self.pagebuffer_logical_page.get() {
+        // A wrapped slot can still hold an older generation on flash.
+        if Some(logical_page) == self.pagebuffer_logical_page.get()
+            && pos / self.page_size == self.append_entry_id.get().saturating_sub(1) / self.page_size
+        {
             let mut got = None;
             self.pagebuffer.map(|pagebuffer| {
                 let page = pagebuffer.as_mut();
@@ -1235,6 +1237,39 @@ mod tests {
 
     // Tock's deferred-call state assumes a single thread.
     static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn wrapped_writable_page_does_not_hide_retained_flash_entries() {
+        let _lock = LOG_TEST_LOCK.lock().unwrap();
+        let driver = MockFlash::<32>::default();
+        let log = Log::new(
+            5,
+            2,
+            &driver,
+            Box::leak(Box::new([0; 32])),
+            Box::leak(Box::new([0; 32])),
+            true,
+        );
+        log.pagebuffer_logical_page.set(Some(0));
+        log.pagebuffer.map(|page| {
+            copy_at(page, PAGE_HEADER_SIZE, b"new").unwrap();
+        });
+        log.append_entry_id.set(64 + PAGE_HEADER_SIZE + 3);
+        let mut bytes = [0; 3];
+        assert_eq!(log.try_get_bytes(PAGE_HEADER_SIZE, 3, &mut bytes), None);
+        assert_eq!(
+            log.try_get_bytes(64 + PAGE_HEADER_SIZE, 3, &mut bytes),
+            Some(())
+        );
+        assert_eq!(&bytes, b"new");
+
+        log.read_pagebuffer_logical_page.set(Some(0));
+        log.read_pagebuffer.map(|page| {
+            copy_at(page, PAGE_HEADER_SIZE, b"old").unwrap();
+        });
+        assert_eq!(log.try_get_bytes(PAGE_HEADER_SIZE, 3, &mut bytes), Some(()));
+        assert_eq!(&bytes, b"old");
+    }
 
     #[derive(Default)]
     struct MockFlash<const N: usize> {
