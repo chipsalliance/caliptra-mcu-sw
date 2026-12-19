@@ -1378,3 +1378,7 @@ mod certificate_tests;
 #[cfg(test)]
 #[path = "tests/vendor_defined.rs"]
 mod vendor_defined_tests;
+
+#[cfg(test)]
+#[path = "tests/request_padding.rs"]
+mod request_padding_tests;
