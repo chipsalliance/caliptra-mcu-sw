@@ -6,8 +6,6 @@
 #[link_section = ".patch_funcs"]
 #[inline(never)]
 fn __rom_patch(self_: &Mci) -> McuResetReason {
-    #[link_section = ".patch_funcs.reset_reason_enum"]
-    static MARKER: [u8; 33] = *b"[mcu-rom-patch] reset_reason_enum";
     let register = &self_.registers.mci_reg_reset_reason;
     let warm_reset = register.read(mci::bits::ResetReason::WarmReset) != 0;
     let fw_boot_upd = register.read(mci::bits::ResetReason::FwBootUpdReset) != 0;
@@ -19,7 +17,6 @@ fn __rom_patch(self_: &Mci) -> McuResetReason {
         (false, false, true) => McuResetReason::FirmwareHitlessUpdate,
         _ => McuResetReason::Invalid,
     };
-    crate::patch_println(&MARKER, &[register.get(), reason as u32]);
     reason
 }
 

@@ -123,6 +123,16 @@ pub(super) fn run(
     hw: &mut DefaultHwModel,
     out: &mut String,
     limit: u64,
+    done: impl FnMut(&mut DefaultHwModel, &str) -> bool,
+) {
+    run_observed(hw, out, limit, |_, _| {}, done);
+}
+
+pub(super) fn run_observed(
+    hw: &mut DefaultHwModel,
+    out: &mut String,
+    limit: u64,
+    mut observe: impl FnMut(&mut DefaultHwModel, &mut String),
     mut done: impl FnMut(&mut DefaultHwModel, &str) -> bool,
 ) {
     let mut steps = 0u64;
@@ -130,6 +140,7 @@ pub(super) fn run(
         if m.cycle_count() > limit {
             return true;
         }
+        observe(m, out);
         steps += 1;
         if !steps.is_multiple_of(POLL_STEPS) {
             return false;
@@ -567,13 +578,21 @@ fn rom_patch_dev_to_prod_boots_unpatched_after_warm_reset() {
 
     let mut out = String::new();
     let limit = hw.cycle_count() + MAX_CYCLES;
-    run(&mut hw, &mut out, limit, |_, out| {
-        out.contains("Warm reset detected")
+    run(&mut hw, &mut out, limit, |m, out| {
+        out.matches(ORIGINAL_BANNER).count() >= 2
+            && m.mci_boot_milestones()
+                .contains(McuBootMilestones::FIRMWARE_OS_INITIALIZED)
     });
     assert_eq!(hw.mci_fw_fatal_error(), None, "fatal error; output:\n{out}");
+    assert_eq!(
+        out.matches(ORIGINAL_BANNER).count(),
+        2,
+        "warm and firmware boot banners:\n{out}"
+    );
     assert!(
-        out.contains(ORIGINAL_BANNER),
-        "no original banner after the warm reset:\n{out}"
+        hw.mci_boot_milestones()
+            .contains(McuBootMilestones::FIRMWARE_OS_INITIALIZED),
+        "runtime did not initialize after DEV-to-PROD reset:\n{out}"
     );
     assert!(
         !out.contains(PATCHED_BANNER),

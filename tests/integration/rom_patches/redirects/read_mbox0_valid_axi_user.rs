@@ -9,13 +9,10 @@
 #[link_section = ".patch_funcs"]
 #[inline(never)]
 fn __rom_patch(self_0: &mci::regs::Mci, index: usize) -> Option<u32> {
-    #[link_section = ".patch_funcs.read_mbox0_valid_axi_user"]
-    static MARKER: [u8; 41] = *b"[mcu-rom-patch] read_mbox0_valid_axi_user";
     let user = match self_0.mci_reg_mbox0_valid_axi_user.get(index) {
         Some(register) => Some(register.get()),
         None => None,
     };
-    crate::patch_println(&MARKER, &[index as u32, user.unwrap_or(0)]);
     user
 }
 

@@ -17,6 +17,7 @@ use crate::test::{build_lock, build_rom, BuildLock, PROJECT_ROOT};
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -141,13 +142,31 @@ fn insert(file: &Path, sources: &mut BTreeMap<String, String>) -> Result<(), Str
 fn write(target: &str, source: &str) -> std::io::Result<()> {
     let path = PROJECT_ROOT.join(target);
     let backup = work_dir("backup").join(target.replace('/', "%"));
-    let with = |suffix: &str| PathBuf::from(format!("{}{suffix}", backup.display()));
-    // Whole or not at all, so that a killed run never leaves a partial backup to restore.
     std::fs::create_dir_all(work_dir("backup"))?;
-    std::fs::copy(&path, with(PARTIAL))?;
-    std::fs::rename(with(PARTIAL), &backup)?;
-    std::fs::write(with(WRITTEN), source)?;
-    std::fs::write(&path, source)
+    atomic_write(&backup, &std::fs::read(&path)?)?;
+    atomic_write(
+        &PathBuf::from(format!("{}{WRITTEN}", backup.display())),
+        source.as_bytes(),
+    )?;
+    atomic_write(&path, source.as_bytes())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("file has no parent"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    match std::fs::metadata(path) {
+        Ok(metadata) => temporary
+            .as_file()
+            .set_permissions(metadata.permissions())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Restores the ROM source on drop, also on a panic.
@@ -165,12 +184,18 @@ impl Drop for Restore {
 }
 
 /// Writes each backed-up file back, if it still holds what the harness wrote, and removes the
-/// backups. A file changed since keeps its content, with a warning. A restored file gets a new
+/// backups. A file changed since keeps its content and backup, with an error. A restored file gets a new
 /// modification time, so that cargo rebuilds what it built from the edited source.
 fn restore() -> std::io::Result<()> {
     let dir = work_dir("backup");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(());
+    restore_in(&dir, &PROJECT_ROOT)
+}
+
+fn restore_in(dir: &Path, root: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     for entry in entries {
         let backup = entry?.path();
@@ -178,20 +203,60 @@ fn restore() -> std::io::Result<()> {
         if name.ends_with(WRITTEN) || name.ends_with(PARTIAL) {
             continue;
         }
-        let path = PROJECT_ROOT.join(name.replace('%', "/"));
-        let current = std::fs::read(&path).ok();
-        let written = std::fs::read(dir.join(format!("{name}{WRITTEN}"))).ok();
-        if current.is_some() && current == written {
-            std::fs::copy(&backup, &path)?;
-        } else if current != std::fs::read(&backup).ok() {
-            eprintln!(
-                "warning: not restoring {}: it changed since a ROM patch test edited it; \
-                 dropping its backup",
-                path.display()
-            );
+        let path = root.join(name.replace('%', "/"));
+        let current = std::fs::read(&path)?;
+        let original = std::fs::read(&backup)?;
+        let written_path = dir.join(format!("{name}{WRITTEN}"));
+        if current != original {
+            if current != std::fs::read(&written_path)? {
+                return Err(std::io::Error::other(format!(
+                    "{} changed since the test edited it; original retained at {}",
+                    path.display(),
+                    backup.display()
+                )));
+            }
+            atomic_write(&path, &original)?;
+        }
+        std::fs::remove_file(&backup)?;
+        match std::fs::remove_file(written_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
-    std::fs::remove_dir_all(&dir)
+    if std::fs::read_dir(dir)?.next().is_none() {
+        std::fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn restoring_source_preserves_conflicting_edits_and_backups() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("backup");
+    std::fs::create_dir(&dir).unwrap();
+    let live = root.path().join("source.rs");
+    let backup = dir.join("source.rs");
+    let written = dir.join("source.rs.written");
+    atomic_write(&backup, b"original with uncommitted edits").unwrap();
+    atomic_write(&written, b"injected").unwrap();
+    atomic_write(&live, b"user edit or interrupted old write").unwrap();
+    assert!(restore_in(&dir, root.path()).is_err());
+    assert_eq!(
+        std::fs::read(&live).unwrap(),
+        b"user edit or interrupted old write"
+    );
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        b"original with uncommitted edits"
+    );
+    atomic_write(&live, b"injected").unwrap();
+    restore_in(&dir, root.path()).unwrap();
+    assert_eq!(
+        std::fs::read(&live).unwrap(),
+        b"original with uncommitted edits"
+    );
+    assert!(!dir.exists());
 }
 
 /// The offset just past the first `{` at bracket depth 0 from `anchor`, which must occur once in

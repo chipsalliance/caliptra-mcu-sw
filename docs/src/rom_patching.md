@@ -25,8 +25,13 @@ the last 4 KiB of the staging SRAM.
 
 Every ROM pass runs these steps before the rest of the ROM: cold boot, warm
 reset, firmware boot and hitless update. The pass that finds the patch SRAM
-empty writes it. Later passes find it already written and only arm the PMP
-entries again. A bad blob is a fatal ROM error.
+empty loads the blob only while hardware permits patch SRAM writes, before
+Caliptra leaves reset. Later passes reuse already-populated patch SRAM and
+only arm the PMP entries again. A bad blob is a fatal ROM error.
+
+Loading a new patch requires a cold reset. Once Caliptra leaves reset,
+hardware blocks further patch SRAM writes until that cold reset; a warm reset
+can reuse an active patch but cannot make a previously skipped blob loadable.
 
 ## Lifecycle states
 
@@ -41,6 +46,12 @@ lifecycle state and patches only in these:
 | RAW, PROD and all others | No. The ROM ignores the blob and boots unpatched, with no error. |
 
 A part moved from DEV to PROD boots unpatched after the next reset.
+
+If a blob was skipped in a forbidden state, entering an allowed state on a
+warm reset does not reopen the hardware write gate. For example, a RAW boot
+that skips a valid blob followed by TEST_UNLOCKED0 on a warm reset can halt
+when the ROM attempts to load it. Use a cold reset to load the blob in the
+new lifecycle state.
 
 ## Writing a patch
 
@@ -139,9 +150,10 @@ impl MyType {
     print that text from a static too.
 - The replacement may call any function that is already in the ROM, and
   helper functions you add to `.patch_funcs` (`#[link_section = ".patch_funcs"]`,
-  `#[inline(never)]`), for example
-  [`patch_println.rs`](../../tests/integration/rom_patches/redirects/patch_println.rs),
-  which the test replacements use to print.
+  `#[inline(never)]`). Helpers must report their actual memory effects: an
+  assembly UART store must not use `options(nomem)`. For replacements whose
+  original memory contract forbids extra writes, observe execution from the
+  emulator instead of adding diagnostic UART writes to the replacement.
 - Some code makes the compiler add a new function to the ROM instead, which
   the builder refuses and names. Two common causes:
   - `==` or `!=` on a struct or enum: compare its fields, or `match` it;
