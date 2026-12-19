@@ -178,6 +178,9 @@ mod test {
         pub capture_mcu_exit: bool,
         /// Encoded patch blob loaded into reserved staging SRAM before FPGA boot.
         pub rom_patch_blob: Option<Vec<u8>>,
+        /// Optional `(byte_offset, bytes)` overlaid onto OTP memory without
+        /// clearing unrelated provisioned fuses.
+        pub otp_overlay: Option<(usize, Vec<u8>)>,
     }
 
     impl Default for TestParams<'_> {
@@ -221,6 +224,7 @@ mod test {
                 unprovisioned_idevid_otp: false,
                 capture_mcu_exit: false,
                 rom_patch_blob: None,
+                otp_overlay: None,
             }
         }
     }
@@ -1086,6 +1090,10 @@ mod test {
             use_strap_secrets: params.use_strap_secrets,
             capture_mcu_exit: params.capture_mcu_exit,
             rom_patch_blob: params.rom_patch_blob.as_deref(),
+            otp_overlay: params
+                .otp_overlay
+                .as_ref()
+                .map(|(offset, bytes)| (*offset, bytes.as_slice())),
             ..Default::default()
         })
         .unwrap();

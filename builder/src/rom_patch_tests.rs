@@ -53,7 +53,12 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<Vec<(String, Vec
     let tempdir = tempfile::tempdir_in(PROJECT_ROOT.join("target"))?;
     let output = tempdir.path();
     std::fs::write(output.join("platform.txt"), platform)?;
-    for feature in ["", "test-rom-exception", "test-fw-manifest-dot-hitless"] {
+    for feature in [
+        "",
+        "test-rom-exception",
+        "test-fw-manifest-dot-hitless",
+        "test-rom-patch-otp",
+    ] {
         let baseline = build_and_keep(
             output,
             platform,

@@ -35,6 +35,7 @@ test-dot-recovery-reset-flow = ["caliptra-mcu-rom-common/test-dot-recovery-reset
 test-force-hitless-update = ["caliptra-mcu-rom-common/test-force-hitless-update"]
 test-rom-hooks = []
 test-rom-exception = ["caliptra-mcu-rom-common/test-rom-exception"]
+test-rom-patch-otp = []
 test-stash-rom-digest = []
 ocp-lock = ["caliptra-mcu-romtime/ocp-lock", "caliptra-mcu-rom-common/ocp-lock"]
 stable-owner-key = ["caliptra-mcu-rom-common/stable-owner-key"]

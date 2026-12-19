@@ -17,10 +17,10 @@ Abstract:
     Platform contract. A platform ROM built with the `rom-patching` hardware
     capability must:
 
-    - call `populate_probe_and_arm(blob)` from its `main`, before any other
+    - call `populate_probe_and_arm(source)` from its `main`, before any other
       ROM code runs. `main` itself must be in `.text.nonpatchable`
-      (`#[link_section = ".text.nonpatchable"]`), and `blob` is the platform's
-      patch blob area (it stands in for the OTP read on silicon);
+      (`#[link_section = ".text.nonpatchable"]`), passing its single
+      integrator-selected `RomPatchSource`;
     - in its `start.s`, export `_exception_handler` (`.global`) and set `mtvec`
       at reset to `_nonpatchable_fault_handler` instead of
       `_exception_handler`. This module then sets `mtvec` for the rest of the
@@ -55,15 +55,16 @@ use caliptra_mcu_error::McuError;
 use caliptra_mcu_otp_lifecycle::LifecycleControllerState;
 use caliptra_mcu_registers_generated::{lc_ctrl, mci};
 use caliptra_mcu_rom_patch::{
-    apply, PatchSram, Regions, MAX_REDIRECTS, OP_START, PATCH_FUNCS_OFFSET,
-    PATCH_FUNCS_OFFSET_WORDS, REDIRECT_COUNT_OFFSET, REDIRECT_ENTRY_SIZE, REDIRECT_TABLE_OFFSET,
-    TOTAL_WORDS_OFFSET, WORD_BYTES,
+    apply_source, PatchSram, Regions, MAX_REDIRECTS, PATCH_FUNCS_OFFSET, PATCH_FUNCS_OFFSET_WORDS,
+    REDIRECT_COUNT_OFFSET, REDIRECT_ENTRY_SIZE, REDIRECT_TABLE_OFFSET, TOTAL_WORDS_OFFSET,
+    WORD_BYTES,
 };
 use core::mem::offset_of;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 
-/// Size of the patch blob area each platform passes to [`populate_probe_and_arm`].
-pub use caliptra_mcu_rom_patch::BLOB_AREA_SIZE;
+pub use caliptra_mcu_rom_patch::{RomPatchSource, BLOB_AREA_SIZE};
+
+pub mod source;
 
 /// Byte offset of `mci_offset` in `McuMemoryMap`, for the assembly below.
 const MEMORY_MAP_MCI_OFFSET: usize = offset_of!(McuMemoryMap, mci_offset);
@@ -216,7 +217,7 @@ fn fence_i() {
 }
 
 /// Runs on every ROM pass, from the platform's `main`, before any other ROM
-/// code. `blob` is the platform's patch blob area; only the size its Start
+/// code. `source` is selected by the platform; only the size its Start
 /// Header declares is read.
 ///
 /// - `mcu_rom_patch_active` clear, blob starts with a Start Header: populate the
@@ -231,24 +232,10 @@ fn fence_i() {
 /// Every failure is fatal: it is reported in `FW_ERROR_FATAL` and the ROM halts.
 #[link_section = ".text.nonpatchable"]
 #[inline(never)]
-pub fn populate_probe_and_arm(blob: &[u8]) {
+pub fn populate_probe_and_arm<R: RomPatchSource>(source: &mut R) {
     // SAFETY: MCI register address from the platform memory map.
     let hw_flow_status = unsafe { read_volatile(mci_reg(HW_FLOW_STATUS_OFFSET) as *const u32) };
     let active = hw_flow_status & ROM_PATCH_ACTIVE != 0;
-    // Every pass with the flag clear and a Start Header in the blob populates. The
-    // blob stands in for OTP, which is constant, so a bad blob fails the same way
-    // on every pass. With the flag set the blob is not read at all.
-    if !active {
-        let blob_has_patch = match blob.first() {
-            // SAFETY: `first` is a reference into the blob area the platform passed.
-            Some(first) => (unsafe { read_volatile(first) }) == OP_START,
-            None => false,
-        };
-        if !blob_has_patch {
-            write_mtvec(_exception_handler as *const () as usize);
-            return;
-        }
-    }
     // Elsewhere every patch SRAM access is a bus error that would halt every
     // boot, including after a DEV to PROD transition and a warm reset (the flag
     // survives it). Writes refused after the Caliptra core left reset are not
@@ -277,8 +264,11 @@ pub fn populate_probe_and_arm(blob: &[u8]) {
     };
 
     let base = patch_sram_base();
-    if !active {
-        populate(base, blob);
+    if !active && !populate(base, source) {
+        // SAFETY: restore the vector saved above; no patch SRAM was written.
+        unsafe { write_volatile(nmi_vector as *mut u32, saved_nmi_vector) };
+        write_mtvec(_exception_handler as *const () as usize);
+        return;
     }
     // After populate as well as on later passes. On silicon populate's stores
     // are posted, and a rejected write (for example a patch SRAM smaller than
@@ -293,10 +283,10 @@ pub fn populate_probe_and_arm(blob: &[u8]) {
 }
 
 /// Writes the patch in the blob to the patch SRAM. Fatal if the blob is
-/// rejected or holds no patch.
+/// rejected. Returns false when the selected source holds no patch.
 #[link_section = ".text.nonpatchable"]
 #[inline(never)]
-fn populate(base: usize, blob: &[u8]) {
+fn populate<R: RomPatchSource>(base: usize, source: &mut R) -> bool {
     let regions = Regions {
         // SAFETY: `MCU_MEMORY_MAP` is a constant the platform defines.
         rom_base: unsafe { MCU_MEMORY_MAP.rom_offset },
@@ -306,11 +296,13 @@ fn populate(base: usize, blob: &[u8]) {
         patch_funcs_capacity: patch_funcs_capacity() as u32,
     };
     let mut sram = PatchSramWriter { addr: base };
-    match apply(blob, &regions, &mut sram) {
+    match apply_source(source, &regions, &mut sram) {
         Err(err) => fatal(u32::from(err)),
-        // Unreachable after the Start Header check in the caller.
-        Ok(None) => fatal(u32::from(McuError::ROM_PATCH_EXCEPTION)),
-        Ok(Some(_)) => fence_i(),
+        Ok(None) => false,
+        Ok(Some(_)) => {
+            fence_i();
+            true
+        }
     }
 }
 

@@ -74,6 +74,7 @@ Abstract:
 
 #![no_std]
 
+use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 
 use caliptra_mcu_error::McuError;
@@ -93,9 +94,8 @@ pub const OP_WRITE_PATCH_FUNCTION: u8 = 0xB2;
 pub const WORD_BYTES: usize = 4;
 /// Most redirects one patch can hold; each takes one PMP entry.
 pub const MAX_REDIRECTS: usize = 8;
-/// Size in bytes of the area a platform ROM reads the patch from (OTP on silicon, a reserved
-/// staging SRAM area on the emulator and FPGA). A patch, Start Header through End Header, must fit
-/// in it; the ROM reads only the size its Start Header declares.
+/// Maximum blob size in bytes, including both headers. The ROM copies only
+/// the declared words into a DCCM stack buffer of this size.
 pub const BLOB_AREA_SIZE: usize = 4096;
 
 /// Patch SRAM byte offset of the `total_words` word. It is pushed first, so it
@@ -293,6 +293,53 @@ struct ValidatedRegions {
 pub trait PatchSram {
     /// Writes `word` to the next patch SRAM word.
     fn push(&mut self, word: u32);
+}
+
+/// Integrator-selected patch storage, addressed in little-endian 32-bit words.
+/// ROM implementations must not panic or call patchable code. Implement methods
+/// with `#[inline(always)]` or place them in `.text.nonpatchable`.
+pub trait RomPatchSource {
+    fn capacity_words(&self) -> usize;
+    fn read_word(&mut self, word_index: usize) -> Result<u32, McuError>;
+}
+
+/// Read the declared words once, in order. All source I/O finishes before
+/// `apply` validates and loads the same bytes. The first SRAM push is irreversible.
+#[cfg_attr(feature = "rom", link_section = ".text.nonpatchable")]
+#[inline(never)]
+pub fn apply_source<R: RomPatchSource, S: PatchSram>(
+    source: &mut R,
+    regions: &Regions,
+    sram: &mut S,
+) -> Result<Option<NonZeroUsize>, McuError> {
+    let capacity = source.capacity_words();
+    if capacity == 0 {
+        return Ok(None);
+    }
+    let first = source.read_word(0)?;
+    let header: StartHeader = zerocopy::transmute!(first.to_le_bytes());
+    if header.opcode != OP_START {
+        return Ok(None);
+    }
+    let count = usize::from(header.patch_size_words.get());
+    if count < 2 || count > capacity {
+        return Err(McuError::ROM_PATCH_INVALID_SIZE);
+    }
+    // Avoid a memset in early ROM. Only the initialized prefix is passed to apply.
+    let mut buffer = [MaybeUninit::<u32>::uninit(); BLOB_AREA_SIZE / WORD_BYTES];
+    let words = buffer
+        .get_mut(..count)
+        .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+    let (head, tail) = words
+        .split_first_mut()
+        .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+    head.write(first.to_le());
+    for (index, word) in tail.iter_mut().enumerate() {
+        word.write(source.read_word(index.wrapping_add(1))?.to_le());
+    }
+    // SAFETY: word zero and every subsequent word were written, or we returned early.
+    let blob = unsafe { words.assume_init_ref() };
+    apply(blob.as_bytes(), regions, sram)
 }
 
 /// A fully validated ROM patch borrowing directly from its input blob.
@@ -567,6 +614,49 @@ mod tests {
         let mut sram = Vec::new();
         let result = apply(blob, regions, &mut sram);
         (result, sram)
+    }
+
+    #[test]
+    fn source_is_read_once_before_any_push() {
+        struct Source<'a> {
+            words: &'a [U32],
+            next: usize,
+            fail_at: Option<usize>,
+        }
+        impl RomPatchSource for Source<'_> {
+            fn capacity_words(&self) -> usize {
+                self.words.len()
+            }
+            fn read_word(&mut self, index: usize) -> Result<u32, McuError> {
+                assert_eq!(index, self.next);
+                self.next += 1;
+                if self.fail_at == Some(index) {
+                    return Err(McuError::ROM_OTP_READ_ERROR);
+                }
+                Ok(self.words[index].get())
+            }
+        }
+        let blob = patch(
+            1,
+            &[RedirectOp::new(0x40, 0).as_bytes(), &write(0, &[9; 4])],
+        );
+        let words = <[U32]>::ref_from_bytes(&blob).unwrap();
+        for fail_at in [None, Some(words.len() - 1)] {
+            let mut source = Source {
+                words,
+                next: 0,
+                fail_at,
+            };
+            let mut sram = Vec::new();
+            let result = apply_source(&mut source, &REGIONS, &mut sram);
+            assert_eq!(source.next, words.len());
+            if fail_at.is_some() {
+                assert_eq!(result, Err(McuError::ROM_OTP_READ_ERROR));
+                assert!(sram.is_empty());
+            } else {
+                assert_eq!((result, sram), run(&blob));
+            }
+        }
     }
 
     #[test]
