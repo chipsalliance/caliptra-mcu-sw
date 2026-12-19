@@ -9,7 +9,15 @@ use core::fmt::Write;
 use core::mem::MaybeUninit;
 use embedded_alloc::Heap;
 
-const HEAP_SIZE: usize = 0x40;
+const HEAP_SIZE: usize = if cfg!(any(
+    feature = "test-logging-driver",
+    feature = "test-log-flash-usermode",
+    feature = "test-log-ram-usermode"
+)) {
+    0x8000
+} else {
+    0x40
+};
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
 

@@ -25,16 +25,16 @@ offset = 0x5000_3C00
 size = 1024
 
 [rom]
-name = "caliptra-mcu-rom-emulator"
+name = "mcu-rom-emulator"
 stack = 0x2d00
 exception_stack = 0x200
 
 [kernel]
-name = "caliptra-mcu-runtime-emulator"
+name = "mcu-runtime-emulator"
 stack = 0x0_7000
 
 [[app]]
-name = "caliptra-mcu-example-app"
+name = "example-app"
 stack = 0x7600
 grant_space = 0x4000
 
