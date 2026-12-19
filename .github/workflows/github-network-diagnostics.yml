@@ -86,6 +86,10 @@ jobs:
           {
             date -u
             printf 'Runner label: %s\n' "$RUNNER_LABEL"
+            probe git --version
+            probe curl -q --version
+            probe openssl version
+            probe ldd "$(git --exec-path)/git-remote-https"
             printf 'HTTPS proxy configured: '
             if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]]; then echo yes; else echo no; fi
             printf 'HTTP proxy configured: '
@@ -110,6 +114,8 @@ jobs:
 
             probe openssl s_client -connect github.com:443 -servername github.com \
               -verify_hostname github.com -verify_return_error -brief </dev/null
+            probe git ls-remote https://github.com/chipsalliance/i3c-core.git HEAD
+            probe git -c http.version=HTTP/1.1 ls-remote https://github.com/chipsalliance/i3c-core.git HEAD
             probe traceroute -4 -n -m 16 -q 1 -w 1 github.com
             probe sudo -A traceroute -4 -n -T -p 443 -m 16 -q 1 -w 1 github.com
             printf '\nTraceroute asterisks mean no reply, not proof that a hop is down.\n'
