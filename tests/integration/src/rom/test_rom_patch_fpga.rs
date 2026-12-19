@@ -61,10 +61,18 @@ fn wait(
     loop {
         output.push_str(&hw.output().take(usize::MAX));
         if let Some(error) = hw.mci_fw_fatal_error() {
+            if Some(error) != expected.map(u32::from) {
+                for _ in 0..100 {
+                    hw.step();
+                    output.push_str(&hw.output().take(usize::MAX));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
             assert_eq!(
                 Some(error),
                 expected.map(u32::from),
-                "unexpected fatal error:\n{output}"
+                "unexpected fatal error, extended info: {:#x?}\n{output}",
+                std::array::from_fn::<_, 4, _>(|index| hw.mci_fw_extended_error_info(index))
             );
         }
         if done(hw, &output) {

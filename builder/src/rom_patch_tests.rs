@@ -171,7 +171,11 @@ fn build_and_keep(platform: &str, feature: &str, cfgs: &[&str], name: &str) -> R
     let rom = crate::rom_build(&CaliptraBuildArgs {
         platform: Some(platform),
         features: Some(&features),
-        rom_cfgs: cfgs.iter().map(|cfg| cfg.to_string()).collect(),
+        rom_cfgs: cfgs
+            .iter()
+            .map(|cfg| cfg.to_string())
+            .chain((platform == "fpga").then(|| "rom_patch_fpga_console".to_string()))
+            .collect(),
         rom_patchable: true,
         ..Default::default()
     })?;

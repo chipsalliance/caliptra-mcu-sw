@@ -9,11 +9,13 @@
 #[inline(never)]
 pub fn patch_println(text: &[u8], values: &[u32]) {
     let put = |byte: u8| {
-        // SAFETY: stores `byte` to the emulator console register, which no code reads. An FPGA run
-        // would need the FPGA console here.
+        // SAFETY: the artifact builder selects the platform's console register.
         #[cfg(target_arch = "riscv32")]
         unsafe {
+            #[cfg(not(rom_patch_fpga_console))]
             core::ptr::write_volatile(0x1000_1041 as *mut u8, byte);
+            #[cfg(rom_patch_fpga_console)]
+            core::ptr::write_volatile(0xa401_1014 as *mut u32, u32::from(byte) | 0x100);
         };
         #[cfg(not(target_arch = "riscv32"))]
         let _ = byte;
