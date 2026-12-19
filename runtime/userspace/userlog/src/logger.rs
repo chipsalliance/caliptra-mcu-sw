@@ -107,7 +107,7 @@ unsafe impl defmt::Logger for Logger {
         TAKEN.store(false, Ordering::Relaxed);
         let restore = CS_RESTORE;
         critical_section::release(restore);
-        // Wake the drain task to ship the frame(s) to flash.
+        // Wake the drain task to ship the frame(s) to the default log.
         WAKE.signal(());
     }
 

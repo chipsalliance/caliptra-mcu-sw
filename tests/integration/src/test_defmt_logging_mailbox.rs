@@ -149,7 +149,7 @@ mod test {
         let cmd = req.cmd_code().0;
         let payload = req.as_bytes().expect("as_bytes").to_vec();
 
-        // Retry until the appended frame is drained from flash. Issuing the
+        // Retry until the appended frame is drained from the selected log. Issuing the
         // command steps the emulator, which also lets the drain task run.
         let mut log_bytes: Vec<u8> = Vec::new();
         const HDR_LEN: usize = size_of::<MailboxRespHeaderVarSize>();
@@ -230,6 +230,11 @@ mod test {
     #[test]
     fn test_defmt_logging_panic() {
         run_panic_test("test-defmt-logging-panic");
+    }
+
+    #[test]
+    fn test_defmt_logging_panic_ram() {
+        run_panic_test("test-defmt-logging-panic-ram");
     }
 
     fn run_panic_test(feature: &str) {

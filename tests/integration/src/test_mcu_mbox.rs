@@ -116,11 +116,17 @@ pub mod test {
     enum McuMboxTestSuite {
         All,
         AesCommandValidation,
+        LogCommands,
     }
 
     #[test]
     pub fn test_mcu_mbox_cmds() {
         start_mcu_mbox_tests("test-mcu-mbox-cmds", McuMboxTestSuite::All);
+    }
+
+    #[test]
+    pub fn test_mcu_mbox_cmds_ram_logs() {
+        start_mcu_mbox_tests("test-mcu-mbox-cmds-ram", McuMboxTestSuite::LogCommands);
     }
 
     #[test]
@@ -278,9 +284,17 @@ pub mod test {
         // test thread to time out waiting for the lock.
         // The flash file outlives a test run, so write the contents this test expects: an
         // erased flash with the seeded log entries.
+        let flash_entries = if feature == "test-mcu-mbox-cmds-ram"
+            || caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
+                == caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
+        {
+            &[][..]
+        } else {
+            caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES
+        };
         crate::test_fpga_flash_ctrl::test::run_imaginary_flash_controller_service_with_log(
             mci_ptr,
-            caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES,
+            flash_entries,
         );
         let caliptra_runtime_version = hw
             .caliptra_soc_manager()
@@ -321,6 +335,7 @@ pub mod test {
                     .direct_test_process_and_check(&feature)
                     .and_then(|_| test.test_send_receive(&feature)),
                 McuMboxTestSuite::AesCommandValidation => test.add_aes_command_validation_tests(),
+                McuMboxTestSuite::LogCommands => test.add_log_cmds_tests(),
             };
             if result.is_err() {
                 println!("Failed");
@@ -3588,7 +3603,6 @@ pub mod test {
             Ok(())
         }
 
-        #[allow(dead_code)] // disabled on FPGA pending flash arbitration
         fn add_log_cmds_tests(&mut self) -> Result<(), ()> {
             println!("Running MC_GET_LOG / MC_CLEAR_LOG tests");
 
