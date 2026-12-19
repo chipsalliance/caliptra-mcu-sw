@@ -8,6 +8,7 @@ pub mod firmware;
 pub mod flash_image;
 mod network_rom;
 pub mod offline_signing;
+mod patch_builder;
 mod rom;
 mod runtime;
 mod utils;
@@ -21,6 +22,7 @@ pub use caliptra::{
 };
 pub use network_rom::network_rom_build;
 pub use offline_signing::*;
+pub use patch_builder::{rom_patch_build, PatchHelper, PatchedFunction, RomPatch};
 pub use rom::{append_rom_digest, rom_build, rom_size_for_platform, test_rom_build};
 pub use runtime::{bare_metal_build, runtime_build_with_apps};
 
@@ -30,6 +32,10 @@ pub struct CaliptraBuildArgs<'a> {
     pub ocp_lock: bool,
     pub platform: Option<&'a str>,
     pub features: Option<&'a str>,
+    /// `--cfg` options for the ROM build, for example `rom_patch_demo`.
+    pub rom_cfgs: Vec<String>,
+    /// The firmware bundler's `--rom-patchable`.
+    pub rom_patchable: bool,
     pub target_dir: Option<PathBuf>,
     pub fwid: Option<&'a caliptra_builder::FwId<'a>>,
     pub output_name: Option<String>,

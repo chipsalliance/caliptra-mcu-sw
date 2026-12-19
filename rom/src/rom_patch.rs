@@ -26,9 +26,10 @@ Abstract:
     - define the `rom_patch_funcs` window (patch SRAM base + 0x48, and its
       capacity) in its firmware-bundler manifest, which gives the linker
       symbols `PATCH_FUNCS_START` and `PATCH_FUNCS_LENGTH`;
-    - build its ROM with the firmware bundler, which adds the 4-byte function
-      alignment flag (see `firmware-bundler/src/build.rs`), so that one NA4
-      PMP entry covers the first instruction word of a redirected function;
+    - build its ROM with the firmware bundler, which, given the window above,
+      builds it for ROM patching (see `firmware-bundler/src/rom_patching/`):
+      among others, it aligns every function to 4 bytes, so that one NA4 PMP
+      entry covers the first instruction word of a redirected function;
     - define `MCU_MEMORY_MAP` (see `rom.rs`). Its `mci_offset` and
       `rom_offset` are read at run time, also by the assembly below.
 
@@ -56,6 +57,9 @@ use caliptra_mcu_rom_patch::{
 };
 use core::mem::offset_of;
 use core::ptr::{addr_of, read_volatile, write_volatile};
+
+/// Size of the patch blob area each platform passes to [`populate_probe_and_arm`].
+pub use caliptra_mcu_rom_patch::BLOB_AREA_SIZE;
 
 /// Byte offset of `mci_offset` in `McuMemoryMap`, for the assembly below.
 const MEMORY_MAP_MCI_OFFSET: usize = offset_of!(McuMemoryMap, mci_offset);

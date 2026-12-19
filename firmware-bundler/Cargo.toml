@@ -9,6 +9,7 @@ caliptra-mcu-hw-revision.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 elf.workspace = true
+gimli.workspace = true
 caliptra-mcu-image-header.workspace = true
 serde.workspace = true
 subst.workspace = true

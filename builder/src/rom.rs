@@ -9,12 +9,17 @@ use crate::utils::manifest_file;
 use crate::PROJECT_ROOT;
 use caliptra_image_crypto::RustCrypto as Crypto;
 use caliptra_image_gen::{from_hw_format, ImageGeneratorCrypto};
-use caliptra_mcu_firmware_bundler::args::{BuildArgs, Commands, Common, LdArgs};
+use caliptra_mcu_firmware_bundler::{
+    args::{BuildArgs, Commands, Common, LdArgs},
+    rom_patching,
+};
 
 pub fn rom_build(args: &crate::CaliptraBuildArgs) -> Result<PathBuf> {
     rom_build_inner(
         args.platform.map(String::from),
         args.features.map(String::from),
+        args.rom_cfgs.clone(),
+        args.rom_patchable,
         args.target_dir.clone(),
     )
 }
@@ -22,24 +27,25 @@ pub fn rom_build(args: &crate::CaliptraBuildArgs) -> Result<PathBuf> {
 fn rom_build_inner(
     platform: Option<String>,
     features: Option<String>,
+    cfgs: Vec<String>,
+    patchable: bool,
     target_dir: Option<PathBuf>,
 ) -> Result<PathBuf> {
-    let feature_suffix = match &features {
-        Some(f) => format!("-{f}"),
-        None => String::new(),
-    };
-
-    let target_name = format!(
-        "caliptra-mcu-rom-{}",
-        platform.clone().unwrap_or_else(|| "emulator".to_string())
-    );
-    let rom = crate::revisioned_name(&format!("{target_name}{feature_suffix}"))?;
     let manifest = manifest_file(platform.as_deref(), false)?;
     let common = Common {
         manifest,
         target_dir,
         ..Default::default()
     };
+    let rom_patching =
+        rom_patching::enabled(crate::hardware_revision()?, &common.manifest()?.platform);
+    let suffix = rom_suffix(features.as_deref(), &cfgs, patchable, rom_patching);
+
+    let target_name = format!(
+        "caliptra-mcu-rom-{}",
+        platform.clone().unwrap_or_else(|| "emulator".to_string())
+    );
+    let rom = crate::revisioned_name(&format!("{target_name}{suffix}"))?;
     let rom_size = rom_size_for_platform(platform.as_deref().unwrap_or("emulator"));
     let rom_binary = common.release_dir().map(|t| t.join(format!("{rom}.bin")))?;
     // The bundler leaves the ROM ELF under the target name, and the next ROM build overwrites it.
@@ -50,6 +56,8 @@ fn rom_build_inner(
         build: BuildArgs {
             binary_output: Some(rom_binary.clone()),
             rom_features: features.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            rom_cfg: cfgs,
+            rom_patchable: patchable,
             no_default_features: true,
             ..Default::default()
         },
@@ -65,6 +73,25 @@ fn rom_build_inner(
     write_legacy_rom_alias(&rom_binary)?;
     crate::write_hardware_provenance(&rom_binary)?;
     Ok(rom_binary)
+}
+
+/// The output name suffix of a ROM: builds with different features, cfgs or pins get different
+/// names. A ROM pinned only because of `patchable` gets `-patchable`, so that it is not mistaken
+/// for the unpinned ROM with the same features.
+fn rom_suffix(
+    features: Option<&str>,
+    cfgs: &[String],
+    patchable: bool,
+    rom_patching: bool,
+) -> String {
+    let mut suffix = features.map(|f| format!("-{f}")).unwrap_or_default();
+    if !cfgs.is_empty() {
+        suffix += &format!("-cfg-{}", cfgs.join(","));
+    }
+    if rom_patching && patchable && !rom_patching::pinned(features, false) {
+        suffix += "-patchable";
+    }
+    suffix
 }
 
 fn write_legacy_rom_alias(rom_binary: &PathBuf) -> Result<()> {
@@ -175,5 +202,24 @@ pub fn rom_size_for_platform(platform: &str) -> usize {
     match platform {
         "fpga" => caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.rom_size as usize,
         _ => caliptra_mcu_config_emulator::EMULATOR_MEMORY_MAP.rom_size as usize,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_rom_pinned_by_patchable_is_named_patchable() {
+        let cfgs = ["rom_patch_demo".to_string()];
+        assert_eq!(rom_suffix(None, &[], true, true), "");
+        assert_eq!(rom_suffix(None, &cfgs, false, true), "-cfg-rom_patch_demo");
+        assert_eq!(rom_suffix(Some("x"), &[], false, true), "-x");
+        assert_eq!(
+            rom_suffix(Some("x"), &cfgs, true, true),
+            "-x-cfg-rom_patch_demo-patchable"
+        );
+        // Without ROM patching (as on 2.1) nothing is pinned.
+        assert_eq!(rom_suffix(Some("hw-2-1,x"), &[], true, false), "-hw-2-1,x");
     }
 }

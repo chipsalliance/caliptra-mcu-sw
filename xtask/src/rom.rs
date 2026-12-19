@@ -37,6 +37,7 @@ pub(crate) fn build_all_variants(
         caliptra_mcu_builder::rom_build(&caliptra_mcu_builder::CaliptraBuildArgs {
             platform: variant.platform,
             features: variant.features,
+            rom_cfgs: variant.rom_cfgs(),
             ..Default::default()
         })
         .with_context(|| format!("building ROM variant {display}"))?;

@@ -7,12 +7,13 @@
 //! or compilation flags to include.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::Command,
 };
 
-use anyhow::{anyhow, bail, Result};
-use caliptra_mcu_hw_revision::Capability;
+use anyhow::{anyhow, bail, Context, Result};
+use caliptra_mcu_hw_revision::HardwareRevision;
 use caliptra_mcu_tbf_header::TbfHeader;
 
 use crate::manifest::RuntimeVariant;
@@ -20,6 +21,7 @@ use crate::{
     args::{BuildArgs, Common},
     ld::{BuildDefinition, LinkerScript},
     manifest::{Manifest, Memory},
+    rom_patching::{self, elf::RomElf},
     utils::objcopy,
 };
 
@@ -30,14 +32,6 @@ const ROM_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all --remove-section=.
 const KERNEL_OBJCOPY_FLAGS: &str =
     "--strip-sections --strip-all --remove-section .apps --remove-section .attributes";
 const APP_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all";
-
-/// Extra rustc flags for a ROM built for a hardware revision with the `rom-patching` capability.
-///
-/// `-align-all-functions=2` gives every function compiled from source a 4-byte aligned entry, so
-/// the NA4 PMP entry that redirects a patched function covers exactly the function's first
-/// instruction word. The precompiled `compiler_builtins` functions (`memcpy`, `memmove`, `memset`,
-/// `memcmp`) stay 2-byte aligned, so a patch builder must refuse them as targets.
-const ROM_PATCHING_RUSTFLAGS: &str = "-Cllvm-args=-align-all-functions=2";
 const RUNTIME_OBJCOPY_FLAGS: &str = "--strip-sections --strip-all";
 
 fn user_app_defmt_log_level(features: &Option<String>) -> Option<&'static str> {
@@ -214,6 +208,63 @@ pub fn build_single_target(
     .map(|_| ())
 }
 
+/// Removes the file `path` if it exists.
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Copies the post-LTO LLVM IR of the ROM `elf` to `dest`. Rustc writes it next to the ROM's
+/// executable in `deps`, as `<crate_name>-<hash>.ll`; the executable with the bytes of `elf`, which
+/// cargo copied out of `deps`, gives the hash.
+fn save_rom_ir(elf: &Path, crate_name: &str, dest: &Path) -> Result<()> {
+    let deps = elf.with_file_name("deps");
+    let bytes = std::fs::read(elf)?;
+    let prefix = format!("{crate_name}-");
+    for entry in std::fs::read_dir(&deps)? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if name.starts_with(&prefix)
+            && path.extension().is_none()
+            && std::fs::metadata(&path)?.len() == bytes.len() as u64
+            && std::fs::read(&path)? == bytes
+        {
+            let ir = path.with_extension("ll");
+            std::fs::copy(&ir, dest)
+                .with_context(|| format!("copying the ROM's LLVM IR {}", ir.display()))?;
+            return Ok(());
+        }
+    }
+    bail!(
+        "no executable in {} is the ROM {}, so its LLVM IR is unknown",
+        deps.display(),
+        elf.display()
+    )
+}
+
+/// Warns about the workspace functions `unpinned` of the pinned ROM `elf`, and writes them to
+/// `list`.
+fn report_unpinned(elf: &Path, unpinned: &[String], list: &Path) -> Result<()> {
+    if unpinned.is_empty() {
+        return Ok(());
+    }
+    eprintln!(
+        "warning: ROM patching: ROM {} has {} workspace functions that are not pinned noinline, \
+         listed in {}:\n  {}",
+        elf.display(),
+        unpinned.len(),
+        list.display(),
+        unpinned.join("\n  ")
+    );
+    std::fs::write(list, format!("{}\n", unpinned.join("\n")))?;
+    Ok(())
+}
+
 /// A helper struct containing the context required to do a build run.
 struct BuildPass<'a> {
     manifest: &'a Manifest,
@@ -309,6 +360,10 @@ impl<'a> BuildPass<'a> {
     }
 
     /// Execute the build step for a single binary.
+    ///
+    /// A ROM built for ROM patching ([`rom_patching::enabled`]) gets the ROM patching flags, and
+    /// its ELF must pass the post-link checks before objcopy. A pinned one
+    /// ([`rom_patching::pinned`]) is built twice: [`Self::rom_pins`] gives the pins.
     fn build_binary(
         &self,
         app: &LinkerScript,
@@ -316,72 +371,71 @@ impl<'a> BuildPass<'a> {
         objcopy_flags: &str,
         binary_output: Option<&Path>,
     ) -> Result<BuiltBinary> {
-        // Setup the linker args based on the associated path provided by the linker generation
-        // phase.
-        let linker_args = format!(
-            "-C link-arg=-T{} -C link-arg=-L{}",
-            &app.linker_script.display(),
-            app.linker_script
-                .parent()
-                .ok_or_else(|| anyhow!("Invalid linker script {}", app.linker_script.display()))?
-                .display()
-        );
-
-        // Instantiate the rustc command
-        let mut cmd = Command::new("cargo");
-        let revision =
-            caliptra_mcu_hw_revision::HardwareRevision::from_env().map_err(anyhow::Error::msg)?;
-        cmd.env(caliptra_mcu_hw_revision::ENV, revision.as_str());
-        cmd.arg("rustc")
-            .arg("--package")
-            .arg(&app.name)
-            .arg("--target")
-            .arg(&self.manifest.platform.tuple)
-            .arg("--target-dir")
-            .arg(&self.target_dir)
-            .arg("--profile")
-            .arg(&self.profile);
-
-        if self.build_args.no_default_features {
-            cmd.arg("--no-default-features");
-        }
-
-        if let Some(f) = features {
-            cmd.arg("--features").arg(f);
-        }
-
+        let revision = HardwareRevision::from_env().map_err(anyhow::Error::msg)?;
         let is_rom = self
             .manifest
             .rom
             .as_ref()
             .is_some_and(|rom| rom.name == app.name);
-        if is_rom && revision.supports(Capability::RomPatching) {
-            let (var, value) = merged_rustflags(
-                &self.manifest.platform.tuple,
-                ROM_PATCHING_RUSTFLAGS,
-                |name| std::env::var(name).ok(),
+        let patching = is_rom && rom_patching::enabled(revision, &self.manifest.platform);
+        let elf = self.binary_dir.join(&app.name);
+        let binary = binary_output.map_or_else(|| elf.with_extension("bin"), Path::to_path_buf);
+
+        if is_rom && self.build_args.rom_patchable && !patching {
+            bail!(
+                "--rom-patchable: ROM {} is not built for ROM patching",
+                app.name
             );
-            cmd.env(var, value);
         }
-
-        if app.name == "user-app" {
-            if let Some(level) = user_app_defmt_log_level(features) {
-                cmd.env("DEFMT_LOG", level);
-            }
-            if let Some(fingerprint) = &self.build_args.user_app_config_fingerprint {
-                cmd.env("MCU_USER_APP_CONFIG_FINGERPRINT", fingerprint);
-            }
+        let mut rustflags = if is_rom {
+            rom_patching::rom_rustflags(&self.build_args.rom_cfg, patching)
+        } else {
+            String::new()
+        };
+        let pins = if patching
+            && rom_patching::pinned(features.as_deref(), self.build_args.rom_patchable)
+        {
+            let pins = self.rom_pins(app, features, revision)?;
+            rustflags = format!(
+                "{rustflags} {} {}",
+                rom_patching::ROM_IR_RUSTFLAGS,
+                rom_patching::noinline_flags(&pins)
+            );
+            Some(pins)
+        } else {
+            None
+        };
+        // The pin list, the unpinned list and the LLVM IR sit next to a pinned ROM's binary only,
+        // written once it passed the checks.
+        let pin_list = binary.with_extension("noinline.txt");
+        let unpinned_list = binary.with_extension("unpinned.txt");
+        let ir = binary.with_extension("ll");
+        if is_rom {
+            remove_if_exists(&pin_list)?;
+            remove_if_exists(&unpinned_list)?;
+            remove_if_exists(&ir)?;
         }
+        self.cargo_rustc(app, features, revision, &rustflags, &self.target_dir)?;
 
-        cmd.arg("--").args(linker_args.split(' '));
-
-        if !cmd.status()?.success() {
-            bail!("cargo failed to build binary (cmd: {cmd:?})");
+        if patching {
+            let rom = RomElf::read(&elf)?;
+            rom_patching::checks::check(&rom)
+                .with_context(|| format!("ROM {} is not fit for ROM patching", elf.display()))?;
+            println!("ROM patching: post-link checks passed");
+            if let Some(pins) = &pins {
+                if let Some(dir) = pin_list.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                save_rom_ir(&elf, &app.name.replace('-', "_"), &ir)?;
+                let unpinned = rom_patching::unpinned_functions(&rom, pins);
+                report_unpinned(&elf, &unpinned, &unpinned_list)?;
+                let list: String = pins.iter().map(|pin| format!("{pin}\n")).collect();
+                std::fs::write(&pin_list, list)?;
+                println!("ROM patching: pin list in {}", pin_list.display());
+            }
         }
 
         // Finally use objcopy to produce a binary from the output elf.
-        let elf = self.binary_dir.join(&app.name);
-        let binary = binary_output.map_or_else(|| elf.with_extension("bin"), Path::to_path_buf);
         let mut objcopy_cmd = Command::new(&self.objcopy);
         objcopy_cmd
             .arg("--output-target=binary")
@@ -399,6 +453,104 @@ impl<'a> BuildPass<'a> {
             binary,
         })
     }
+
+    /// Pass 1 of a pinned ROM (see [`crate::rom_patching`]): builds `app` with almost no inlining,
+    /// in its own target directory, and returns the functions to pin from its DWARF. It leaves out
+    /// the `--rom-cfg` options, so a ROM with patch copies gets the pins of the ROM without.
+    fn rom_pins(
+        &self,
+        app: &LinkerScript,
+        features: &Option<String>,
+        revision: HardwareRevision,
+    ) -> Result<BTreeSet<String>> {
+        let pass1_dir = self.target_dir.join(rom_patching::PASS1_TARGET_SUBDIR);
+        let pass1_flags = format!(
+            "{} {}",
+            rom_patching::rom_rustflags(&[], true),
+            rom_patching::PASS1_RUSTFLAGS
+        );
+        let start = std::time::Instant::now();
+        self.cargo_rustc(app, features, revision, pass1_flags.trim(), &pass1_dir)?;
+        let pass1_elf = pass1_dir
+            .join(&self.manifest.platform.tuple)
+            .join(&self.profile)
+            .join(&app.name);
+        let pins = rom_patching::noinline_functions(&RomElf::read(&pass1_elf)?)
+            .with_context(|| format!("ROM {}", pass1_elf.display()))?;
+        println!(
+            "ROM patching: first build in {:.0?}; rebuilding with {} functions pinned noinline",
+            start.elapsed(),
+            pins.len()
+        );
+        Ok(pins)
+    }
+
+    /// Run `cargo rustc` for a single binary in `target_dir`, with `rustflags` added to the
+    /// rustflags if it is not empty.
+    fn cargo_rustc(
+        &self,
+        app: &LinkerScript,
+        features: &Option<String>,
+        revision: HardwareRevision,
+        rustflags: &str,
+        target_dir: &Path,
+    ) -> Result<()> {
+        // Setup the linker args based on the associated path provided by the linker generation
+        // phase.
+        let linker_args = format!(
+            "-C link-arg=-T{} -C link-arg=-L{}",
+            &app.linker_script.display(),
+            app.linker_script
+                .parent()
+                .ok_or_else(|| anyhow!("Invalid linker script {}", app.linker_script.display()))?
+                .display()
+        );
+
+        // Instantiate the rustc command
+        let mut cmd = Command::new("cargo");
+        cmd.env(caliptra_mcu_hw_revision::ENV, revision.as_str());
+        cmd.arg("rustc")
+            .arg("--package")
+            .arg(&app.name)
+            .arg("--target")
+            .arg(&self.manifest.platform.tuple)
+            .arg("--target-dir")
+            .arg(target_dir)
+            .arg("--profile")
+            .arg(&self.profile);
+
+        if self.build_args.no_default_features {
+            cmd.arg("--no-default-features");
+        }
+
+        if let Some(f) = features {
+            cmd.arg("--features").arg(f);
+        }
+
+        if !rustflags.is_empty() {
+            let (var, value) = merged_rustflags(&self.manifest.platform.tuple, rustflags, |name| {
+                std::env::var(name).ok()
+            });
+            rom_patching::check_rustflags_len(&var, &value)?;
+            cmd.env(var, value);
+        }
+
+        if app.name == "user-app" {
+            if let Some(level) = user_app_defmt_log_level(features) {
+                cmd.env("DEFMT_LOG", level);
+            }
+            if let Some(fingerprint) = &self.build_args.user_app_config_fingerprint {
+                cmd.env("MCU_USER_APP_CONFIG_FINGERPRINT", fingerprint);
+            }
+        }
+
+        cmd.arg("--").args(linker_args.split(' '));
+
+        if !cmd.status()?.success() {
+            bail!("cargo failed to build binary (cmd: {cmd:?})");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -406,7 +558,12 @@ mod tests {
     use super::*;
 
     const TUPLE: &str = "riscv32imc-unknown-none-elf";
-    const FLAGS: &str = ROM_PATCHING_RUSTFLAGS;
+    const FLAGS: &str = rom_patching::ROM_PATCHING_RUSTFLAGS;
+
+    /// `flags` as `CARGO_ENCODED_RUSTFLAGS` entries.
+    fn encoded(flags: &str) -> String {
+        flags.split_whitespace().collect::<Vec<_>>().join("\x1f")
+    }
 
     fn merge(vars: &[(&str, &str)]) -> (String, String) {
         merged_rustflags(TUPLE, FLAGS, |name| {
@@ -452,7 +609,7 @@ mod tests {
         );
         assert_eq!(
             merge(&[("CARGO_ENCODED_RUSTFLAGS", "")]),
-            ("CARGO_ENCODED_RUSTFLAGS".into(), FLAGS.into())
+            ("CARGO_ENCODED_RUSTFLAGS".into(), encoded(FLAGS))
         );
     }
 
@@ -466,8 +623,27 @@ mod tests {
             merge(&vars),
             (
                 "CARGO_ENCODED_RUSTFLAGS".into(),
-                format!("-Cbar\x1f-Cbaz\x1f{FLAGS}")
+                format!("-Cbar\x1f-Cbaz\x1f{}", encoded(FLAGS))
             )
         );
+    }
+
+    #[test]
+    fn saves_the_ir_of_the_rom_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("deps");
+        std::fs::create_dir(&deps).unwrap();
+        let elf = dir.path().join("rom-x");
+        std::fs::write(&elf, "rom").unwrap();
+        // An older build of the same crate, and the build that made `elf`.
+        for (hash, bytes) in [("1111", "old"), ("2222", "rom")] {
+            std::fs::write(deps.join(format!("rom_x-{hash}")), bytes).unwrap();
+            std::fs::write(deps.join(format!("rom_x-{hash}.ll")), hash).unwrap();
+        }
+        let dest = dir.path().join("rom.ll");
+        save_rom_ir(&elf, "rom_x", &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "2222");
+        std::fs::write(&elf, "new").unwrap();
+        assert!(save_rom_ir(&elf, "rom_x", &dest).is_err());
     }
 }
