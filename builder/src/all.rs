@@ -387,6 +387,7 @@ pub struct FirmwareBinaries {
     pub mcu_runtime: Vec<u8>,
     pub soc_manifest: Vec<u8>,
     pub test_roms: Vec<(String, Vec<u8>)>,
+    pub rom_patch_artifacts: Vec<(String, Vec<u8>)>,
     pub network_roms: Vec<(String, Vec<u8>)>,
     pub caliptra_test_roms: Vec<(String, Vec<u8>)>,
     pub test_soc_manifests: Vec<(String, Vec<u8>)>,
@@ -402,6 +403,27 @@ pub struct FirmwareBinaries {
 }
 
 impl FirmwareBinaries {
+    /// Fetch a prepared patch-test input. An explicitly supplied bundle must
+    /// contain every requested input; missing entries never trigger compilation.
+    pub fn rom_patch_artifact(&self, name: &str) -> Result<&[u8]> {
+        let path = format!("rom-patch-tests/{name}");
+        self.rom_patch_artifacts
+            .iter()
+            .find(|(entry, _)| entry == &path)
+            .map(|(_, bytes)| bytes.as_slice())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "firmware bundle is missing {path}; rebuild all-fw.zip for this platform"
+                )
+            })
+    }
+
+    pub fn rom_patch_test_case(&self, name: &str) -> Result<crate::RomPatch> {
+        Ok(serde_json::from_slice(
+            self.rom_patch_artifact(&format!("{name}/patch.json"))?,
+        )?)
+    }
+
     const CALIPTRA_ROM_NAME: &'static str = "caliptra_rom.bin";
     const CALIPTRA_FW_NAME: &'static str = "caliptra_fw.bin";
     const CALIPTRA_FW_SVN7_NAME: &'static str = "caliptra_fw_svn7.bin";
@@ -447,6 +469,9 @@ impl FirmwareBinaries {
             file.read_to_end(&mut data)?;
 
             match name.as_str() {
+                name if name.starts_with("rom-patch-tests/") => {
+                    binaries.rom_patch_artifacts.push((name.to_string(), data));
+                }
                 Self::CALIPTRA_ROM_NAME => binaries.caliptra_rom = data,
                 Self::CALIPTRA_FW_NAME => binaries.caliptra_fw = data,
                 Self::CALIPTRA_FW_SVN7_NAME => binaries.caliptra_fw_svn7 = data,
@@ -995,7 +1020,14 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     let caliptra_fw = caliptra_builder.get_caliptra_fw()?;
     let vendor_pk_hash = caliptra_builder.get_vendor_pk_hash()?.to_string();
     println!("Vendor PK hash: {:x?}", vendor_pk_hash);
-    let soc_manifest = caliptra_builder.get_soc_manifest(None)?;
+    // A standalone test can replace target/soc-manifest before the ZIP is written.
+    // Keep this manifest private to the build, just like its runtime.
+    let manifest_file = tempfile::NamedTempFile::new()?;
+    let manifest_path = manifest_file
+        .path()
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("SoC manifest path is not UTF-8"))?;
+    let soc_manifest = caliptra_builder.get_soc_manifest(Some(manifest_path))?;
     let owner_auth_manifest = caliptra_builder.get_owner_auth_manifest(None)?;
     let owner_measurement_policy = caliptra_builder.get_owner_measurement_policy(None)?;
 
@@ -1432,6 +1464,15 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
         ));
     }
 
+    let rom_patch_files = if !is_release
+        && shard_index == 0
+        && crate::hardware_revision()?.supports(caliptra_mcu_hw_revision::Capability::RomPatching)
+    {
+        crate::rom_patch_tests::build_rom_patch_test_artifacts(platform)?
+    } else {
+        Vec::new()
+    };
+
     let default_name = match (is_release, total_shards > 1) {
         (true, true) => format!("all-fw-release-shard-{}.zip", shard_index),
         (true, false) => "all-fw-release.zip".to_string(),
@@ -1533,6 +1574,9 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     )?;
     for (test_rom, name) in test_roms {
         add_to_zip(&test_rom, &name, &mut zip, options)?;
+    }
+    for (name, data) in rom_patch_files {
+        add_bytes_to_zip(&data, &name, &mut zip, options)?;
     }
 
     for (network_rom, name) in network_roms {
@@ -1924,6 +1968,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reads_prepared_rom_patch_inputs_without_losing_case_metadata() {
+        let bundle = tempfile::NamedTempFile::new().unwrap();
+        let mut zip = ZipWriter::new(std::fs::File::create(bundle.path()).unwrap());
+        let options = SimpleFileOptions::default();
+        let patch = crate::RomPatch {
+            blob: vec![0xa1, 1, 0, 0],
+            redirects: vec![],
+            helpers: vec![],
+            patch_funcs_size: 8,
+            patch_funcs_padding: 0,
+            patch_funcs_capacity: 4024,
+        };
+        for (name, data) in [
+            ("rom-patch-tests/platform.txt", b"emulator".to_vec()),
+            ("rom-patch-tests/baseline-/rom.bin", vec![1, 2, 3, 4]),
+            (
+                "rom-patch-tests/demo-/patch.json",
+                serde_json::to_vec(&patch).unwrap(),
+            ),
+            (
+                "rom-patch-tests/refusals/refusal.txt",
+                b"refused: incompatible".to_vec(),
+            ),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        zip.finish().unwrap();
+        let binaries = FirmwareBinaries::read_from_zip(&bundle.path().to_path_buf()).unwrap();
+        assert_eq!(
+            binaries.rom_patch_artifact("baseline-/rom.bin").unwrap(),
+            [1, 2, 3, 4]
+        );
+        let loaded = binaries.rom_patch_test_case("demo-").unwrap();
+        assert_eq!(loaded.blob, patch.blob);
+        assert_eq!(loaded.patch_funcs_capacity, patch.patch_funcs_capacity);
+        assert_eq!(
+            binaries.rom_patch_artifact("refusals/refusal.txt").unwrap(),
+            b"refused: incompatible"
+        );
+        assert!(binaries
+            .rom_patch_artifact("missing/patch.bin")
+            .unwrap_err()
+            .to_string()
+            .contains("rebuild all-fw.zip"));
+        assert!(binaries.rom_patch_test_case("missing").is_err());
     }
 
     #[test]

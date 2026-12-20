@@ -269,6 +269,7 @@ fn report_unpinned(elf: &Path, unpinned: &[String], list: &Path) -> Result<()> {
 struct BuildPass<'a> {
     manifest: &'a Manifest,
     build_args: &'a BuildArgs,
+    workspace_dir: Option<PathBuf>,
     binary_dir: PathBuf,
     target_dir: PathBuf,
     profile: String,
@@ -292,6 +293,7 @@ impl<'a> BuildPass<'a> {
         Ok(Self {
             manifest,
             build_args,
+            workspace_dir: common.workspace_dir.clone(),
             binary_dir,
             target_dir,
             profile,
@@ -518,6 +520,10 @@ impl<'a> BuildPass<'a> {
             .arg(target_dir)
             .arg("--profile")
             .arg(&self.profile);
+
+        if let Some(workspace) = &self.workspace_dir {
+            cmd.arg("--manifest-path").arg(workspace.join("Cargo.toml"));
+        }
 
         if self.build_args.no_default_features {
             cmd.arg("--no-default-features");

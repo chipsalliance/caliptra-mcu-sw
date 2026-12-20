@@ -176,6 +176,8 @@ mod test {
         /// If true, capture MCU emulator exit codes in `mcu_exit_status()` instead
         /// of terminating the test process.
         pub capture_mcu_exit: bool,
+        /// Encoded patch blob loaded into reserved staging SRAM before FPGA boot.
+        pub rom_patch_blob: Option<Vec<u8>>,
     }
 
     impl Default for TestParams<'_> {
@@ -218,6 +220,7 @@ mod test {
                 caliptra_svn: None,
                 unprovisioned_idevid_otp: false,
                 capture_mcu_exit: false,
+                rom_patch_blob: None,
             }
         }
     }
@@ -1082,6 +1085,7 @@ mod test {
             active_i3c1: params.active_i3c1,
             use_strap_secrets: params.use_strap_secrets,
             capture_mcu_exit: params.capture_mcu_exit,
+            rom_patch_blob: params.rom_patch_blob.as_deref(),
             ..Default::default()
         })
         .unwrap();

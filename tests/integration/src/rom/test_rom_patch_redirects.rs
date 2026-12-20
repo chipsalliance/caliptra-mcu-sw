@@ -11,12 +11,12 @@
 //!
 //! Also: the demo patch on the firmware hitless update pass.
 
-use super::rom_patch_harness::{baseline_rom, rom_with_replacements};
+use super::rom_patch_harness::{artifact, baseline_rom, patch_case};
 use super::test_rom_patch::{
     demo_patch, lock, read_word, run, run_observed, start, start_in, BLOB_ADDR, HW_FLOW_STATUS,
     MAX_CYCLES, ORIGINAL_BANNER, PATCHED_BANNER, ROM_PATCH_ACTIVE, SETTLE_CYCLES,
 };
-use crate::test::{build_lock, build_runtime, write_words};
+use crate::test::write_words;
 use caliptra_mcu_hw_model::{DefaultHwModel, McuHwModel};
 use caliptra_mcu_rom_patch::BLOB_AREA_SIZE;
 use caliptra_mcu_romtime::{LifecycleControllerState, McuBootMilestones};
@@ -138,12 +138,7 @@ fn boot_to_runtime(
 fn rom_patch_eight_redirects() {
     let _lock = lock();
     let baseline = baseline_rom("");
-    let modified = rom_with_replacements(&["redirects"]);
-    let patch = caliptra_mcu_builder::rom_patch_build(
-        &baseline.with_extension("elf"),
-        &modified.with_extension("elf"),
-    )
-    .expect("building the patch");
+    let patch = patch_case("redirects");
     print!("{patch}");
     let mut redirects: Vec<&str> = (patch.redirects.iter())
         .map(|r| r.target_name.as_str())
@@ -207,11 +202,7 @@ fn rom_patch_eight_redirects() {
     let mut observe = |_: &mut DefaultHwModel, _: &mut String| {};
 
     // The release runtime boots faster, as it prints nothing.
-    let runtime = {
-        let lock = build_lock();
-        let path = build_runtime(&lock, None, false, Some("release"));
-        std::fs::read(path).expect("reading the release runtime")
-    };
+    let runtime = artifact("runtime-release.bin");
     let rom = std::fs::read(&baseline).expect("reading the baseline ROM");
     let mut hw = start_in(
         LifecycleControllerState::TestUnlocked0,

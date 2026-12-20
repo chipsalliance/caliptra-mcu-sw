@@ -15,26 +15,22 @@ use caliptra_mcu_firmware_bundler::{
 };
 
 pub fn rom_build(args: &crate::CaliptraBuildArgs) -> Result<PathBuf> {
-    rom_build_inner(
-        args.platform.map(String::from),
-        args.features.map(String::from),
-        args.rom_cfgs.clone(),
-        args.rom_patchable,
-        args.target_dir.clone(),
-    )
+    rom_build_in(args, None)
 }
 
-fn rom_build_inner(
-    platform: Option<String>,
-    features: Option<String>,
-    cfgs: Vec<String>,
-    patchable: bool,
-    target_dir: Option<PathBuf>,
+pub(crate) fn rom_build_in(
+    args: &crate::CaliptraBuildArgs,
+    workspace_dir: Option<PathBuf>,
 ) -> Result<PathBuf> {
-    let manifest = manifest_file(platform.as_deref(), false)?;
+    let platform = args.platform.map(String::from);
+    let features = args.features.map(String::from);
+    let cfgs = args.rom_cfgs.clone();
+    let patchable = args.rom_patchable;
+    let manifest = manifest_file(args.platform, false)?;
     let common = Common {
         manifest,
-        target_dir,
+        workspace_dir,
+        target_dir: args.target_dir.clone(),
         ..Default::default()
     };
     let rom_patching =
