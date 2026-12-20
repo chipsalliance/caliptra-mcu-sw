@@ -127,9 +127,7 @@ fn derive_ecdh_aes_keys(
     let mut temporary_keys = Vec::new();
     let mut derived_keys = Vec::new();
     let result = (|| {
-        let salt = client
-            .import(CmKeyUsage::Hmac, &ECDH_HKDF_SALT)?
-            .cmk;
+        let salt = client.import(CmKeyUsage::Hmac, &ECDH_HKDF_SALT)?.cmk;
         temporary_keys.push(salt.clone());
 
         let our_prk = client.hkdf_extract(&salt, our_shared_secret, HmacAlgorithm::Sha384)?;
