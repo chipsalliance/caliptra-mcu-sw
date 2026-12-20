@@ -38,10 +38,11 @@ selections remain supported. This is not a Runtime SDK release.
 - The 2.2 build pins Core `ba31ac113` (`rom-2.2.0`) and Caliptra-SS `f2534cf1`.
   See [Core version selections](./core/versions.toml) and the
   [ROM specification](./docs/src/rom.md) for pairing and provisioning details.
-- The SDK tag is separate from the packed version in the ROM handoff. The
-  handoff continues to report `2.1.1` (`0x02010001`), which existing compatible
-  Runtime firmware recognizes for v3 flash images. The 2.2 build's MCU Runtime
-  version remains `2.2.0`.
+- The ROM handoff reports `2.2.0` (`0x02020000`) on 2.2 and still reports
+  `2.1.1` (`0x02010001`) on 2.1. The handoff ABI remains 1.4. For flash
+  updates, pair the 2.2 ROM with Runtime firmware that recognizes ROM version
+  2.2.0 and requires v3 flash images; the Runtime built from RC1 does not
+  recognize that ROM version.
 - USB recovery and ROM patching have emulator and FPGA regression coverage.
   Reference ULPI configurations are not subsystem PHY requirements, and
   recovery tests do not establish USB CV, full high-speed throughput, or L1
