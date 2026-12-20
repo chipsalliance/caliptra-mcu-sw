@@ -416,7 +416,7 @@ pub struct FirmwareUpdater<'a, D: DMAMapping> {
 }
 
 #[async_trait]
-pub trait StagingMemory {
+pub trait StagingMemory: core::fmt::Debug + Send + Sync {
     async fn write(&self, offset: usize, data: &[u8]) -> Result<(), ErrorCode>;
     async fn read(&self, offset: usize, data: &mut [u8]) -> Result<(), ErrorCode>;
     async fn image_valid(&self, img_sz: usize) -> Result<(), ErrorCode>;

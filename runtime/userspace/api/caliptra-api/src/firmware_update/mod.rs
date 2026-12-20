@@ -1091,8 +1091,8 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
     ///
     /// Uses `CM_SHA_DMA` when `sha_dma_base` is set and `sha_dma_range()` accepts
     /// the range, else streams the bytes through `CM_SHA`. A `CM_SHA_DMA` error is
-    /// not retried with `CM_SHA`, so a wrong staging address or a Caliptra runtime
-    /// without `CM_SHA_DMA` fails verification.
+    /// not retried with `CM_SHA`, so a Caliptra runtime without `CM_SHA_DMA` fails
+    /// verification.
     async fn hash_staged_image(
         &self,
         sha_dma_base: Option<u64>,
