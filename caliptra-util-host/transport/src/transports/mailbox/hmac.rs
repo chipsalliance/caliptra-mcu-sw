@@ -16,8 +16,9 @@ use alloc::vec::Vec;
 use super::checksum::calc_checksum;
 use super::command_traits::*;
 use caliptra_mcu_core_util_host_command_types::crypto_hmac::{
-    CmKeyUsage, Cmk, HmacAlgorithm, HmacKdfCounterRequest, HmacKdfCounterResponse, HmacRequest,
-    HmacResponse, CMK_SIZE, MAX_HMAC_INPUT_SIZE, MAX_HMAC_SIZE,
+    CmKeyUsage, Cmk, HkdfExpandRequest, HkdfExpandResponse, HkdfExtractRequest,
+    HkdfExtractResponse, HmacAlgorithm, HmacKdfCounterRequest, HmacKdfCounterResponse, HmacRequest,
+    HmacResponse, CMK_SIZE, MAX_HKDF_INFO_SIZE, MAX_HMAC_INPUT_SIZE, MAX_HMAC_SIZE,
 };
 use caliptra_mcu_core_util_host_command_types::CommonResponse;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -230,6 +231,120 @@ impl ToInternalResponse<HmacKdfCounterResponse> for ExtCmdHmacKdfCounterResponse
 impl VariableSizeBytes for ExtCmdHmacKdfCounterRequest {}
 impl VariableSizeBytes for ExtCmdHmacKdfCounterResponse {}
 
+#[repr(C)]
+#[derive(Debug, Clone, IntoBytes, FromBytes, Immutable)]
+pub struct ExtCmdHkdfExtractRequest {
+    pub chksum: u32,
+    pub hash_algorithm: u32,
+    pub salt: [u8; CMK_SIZE],
+    pub ikm: [u8; CMK_SIZE],
+}
+
+impl FromInternalRequest<HkdfExtractRequest> for ExtCmdHkdfExtractRequest {
+    fn from_internal(internal: &HkdfExtractRequest, command_code: u32) -> Self {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&internal.hash_algorithm.to_le_bytes());
+        payload.extend_from_slice(&internal.salt.0);
+        payload.extend_from_slice(&internal.ikm.0);
+
+        Self {
+            chksum: calc_checksum(command_code, &payload),
+            hash_algorithm: internal.hash_algorithm,
+            salt: internal.salt.0,
+            ikm: internal.ikm.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, IntoBytes, FromBytes, Immutable)]
+pub struct ExtCmdHkdfExtractResponse {
+    pub chksum: u32,
+    pub fips_status: u32,
+    pub prk: [u8; CMK_SIZE],
+}
+
+impl ToInternalResponse<HkdfExtractResponse> for ExtCmdHkdfExtractResponse {
+    fn to_internal(&self) -> HkdfExtractResponse {
+        HkdfExtractResponse {
+            common: CommonResponse {
+                fips_status: self.fips_status,
+            },
+            prk: Cmk(self.prk),
+        }
+    }
+}
+
+impl VariableSizeBytes for ExtCmdHkdfExtractRequest {}
+impl VariableSizeBytes for ExtCmdHkdfExtractResponse {}
+
+#[repr(C)]
+#[derive(Debug, Clone, IntoBytes, FromBytes, Immutable)]
+pub struct ExtCmdHkdfExpandRequest {
+    pub chksum: u32,
+    pub prk: [u8; CMK_SIZE],
+    pub hash_algorithm: u32,
+    pub key_usage: u32,
+    pub key_size: u32,
+    pub info_size: u32,
+    pub info: [u8; MAX_HKDF_INFO_SIZE],
+}
+
+impl FromInternalRequest<HkdfExpandRequest> for ExtCmdHkdfExpandRequest {
+    fn from_internal(internal: &HkdfExpandRequest, command_code: u32) -> Self {
+        let info_len = (internal.info_size as usize).min(MAX_HKDF_INFO_SIZE);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&internal.prk.0);
+        payload.extend_from_slice(&internal.hash_algorithm.to_le_bytes());
+        payload.extend_from_slice(&internal.key_usage.to_le_bytes());
+        payload.extend_from_slice(&internal.key_size.to_le_bytes());
+        payload.extend_from_slice(&internal.info_size.to_le_bytes());
+        payload.extend_from_slice(&internal.info[..info_len]);
+
+        Self {
+            chksum: calc_checksum(command_code, &payload),
+            prk: internal.prk.0,
+            hash_algorithm: internal.hash_algorithm,
+            key_usage: internal.key_usage,
+            key_size: internal.key_size,
+            info_size: internal.info_size,
+            info: internal.info,
+        }
+    }
+
+    fn as_wire_bytes(&self) -> &[u8] {
+        const PREFIX_SIZE: usize = 4 + CMK_SIZE + 4 + 4 + 4 + 4;
+        let info_len = (self.info_size as usize).min(MAX_HKDF_INFO_SIZE);
+        let unpadded_len = PREFIX_SIZE + info_len;
+        let wire_len = (unpadded_len + 3) & !3;
+        self.as_bytes()
+            .get(..wire_len)
+            .unwrap_or_else(|| self.as_bytes())
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, IntoBytes, FromBytes, Immutable)]
+pub struct ExtCmdHkdfExpandResponse {
+    pub chksum: u32,
+    pub fips_status: u32,
+    pub okm: [u8; CMK_SIZE],
+}
+
+impl ToInternalResponse<HkdfExpandResponse> for ExtCmdHkdfExpandResponse {
+    fn to_internal(&self) -> HkdfExpandResponse {
+        HkdfExpandResponse {
+            common: CommonResponse {
+                fips_status: self.fips_status,
+            },
+            okm: Cmk(self.okm),
+        }
+    }
+}
+
+impl VariableSizeBytes for ExtCmdHkdfExpandRequest {}
+impl VariableSizeBytes for ExtCmdHkdfExpandResponse {}
+
 // ============================================================================
 // Command Metadata Definitions
 // ============================================================================
@@ -253,3 +368,52 @@ define_command!(
     ExtCmdHmacKdfCounterRequest,
     ExtCmdHmacKdfCounterResponse
 );
+
+define_command!(
+    HkdfExtractCmd,
+    0x4D43_4B54, // MC_HKDF_EXTRACT
+    HkdfExtractRequest,
+    HkdfExtractResponse,
+    ExtCmdHkdfExtractRequest,
+    ExtCmdHkdfExtractResponse
+);
+
+define_command!(
+    HkdfExpandCmd,
+    0x4D43_4B50, // MC_HKDF_EXPAND
+    HkdfExpandRequest,
+    HkdfExpandResponse,
+    ExtCmdHkdfExpandRequest,
+    ExtCmdHkdfExpandResponse
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hkdf_extract_request_checksum_matches_wire_payload() {
+        let salt = Cmk([1; CMK_SIZE]);
+        let ikm = Cmk([2; CMK_SIZE]);
+        let internal = HkdfExtractRequest::new(&salt, &ikm, HmacAlgorithm::Sha384);
+        let external = ExtCmdHkdfExtractRequest::from_internal(&internal, 0x4D43_4B54);
+
+        assert_eq!(
+            external.chksum,
+            calc_checksum(0x4D43_4B54, &external.as_bytes()[4..])
+        );
+    }
+
+    #[test]
+    fn hkdf_expand_request_uses_padded_variable_wire_size() {
+        let prk = Cmk([3; CMK_SIZE]);
+        let internal =
+            HkdfExpandRequest::new(&prk, HmacAlgorithm::Sha384, CmKeyUsage::Aes, 32, b"info!")
+                .unwrap();
+        let external = ExtCmdHkdfExpandRequest::from_internal(&internal, 0x4D43_4B50);
+        let wire = external.as_wire_bytes();
+
+        assert_eq!(wire.len(), 4 + CMK_SIZE + 4 + 4 + 4 + 4 + 8);
+        assert_eq!(external.chksum, calc_checksum(0x4D43_4B50, &wire[4..]));
+    }
+}

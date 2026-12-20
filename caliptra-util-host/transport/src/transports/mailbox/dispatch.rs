@@ -38,7 +38,7 @@ use super::fuse::{
     FuseRevokeVendorPubKeyCmd, GetAuthCmdChallengeCmd, OcpLockRotateHekCmd, OcpLockSetPermaHekCmd,
     ProvisionOwnerPkHashCmd, ProvisionVendorPkHashCmd,
 };
-use super::hmac::{HmacCmd, HmacKdfCounterCmd};
+use super::hmac::{HkdfExpandCmd, HkdfExtractCmd, HmacCmd, HmacKdfCounterCmd};
 use super::import::ImportCmd;
 use super::sha::{ShaFinalCmd, ShaInitCmd, ShaUpdateCmd};
 
@@ -72,6 +72,8 @@ pub fn get_command_handler(command_id: u32) -> Option<CommandHandlerFn> {
         // HMAC Commands (0x2013-0x2014)
         0x2013 => Some(process_command_with_metadata::<HmacCmd>), // Hmac
         0x2014 => Some(process_command_with_metadata::<HmacKdfCounterCmd>), // HmacKdfCounter
+        0x2017 => Some(process_command_with_metadata::<HkdfExtractCmd>), // HkdfExtract
+        0x2018 => Some(process_command_with_metadata::<HkdfExpandCmd>), // HkdfExpand
         // Import Command (0x2015)
         0x2015 => Some(process_command_with_metadata::<ImportCmd>), // Import
         // Delete Command (0x2016)
@@ -160,6 +162,8 @@ pub fn get_external_cmd_code(command_id: u32) -> Option<u32> {
         // HMAC Commands
         0x2013 => Some(0x4D43_484D), // Hmac -> MC_HMAC ("MCHM")
         0x2014 => Some(0x4D43_4B43), // HmacKdfCounter -> MC_HMAC_KDF_COUNTER ("MCKC")
+        0x2017 => Some(0x4D43_4B54), // HkdfExtract -> MC_HKDF_EXTRACT ("MCKT")
+        0x2018 => Some(0x4D43_4B50), // HkdfExpand -> MC_HKDF_EXPAND ("MCKP")
         // Import Command
         0x2015 => Some(0x4D43_494D), // Import -> MC_IMPORT ("MCIM")
         // Delete Command

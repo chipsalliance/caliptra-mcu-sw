@@ -10,7 +10,7 @@ use caliptra_mcu_core_util_host_command_types::certificate::{
     AttestedCsrValidationError, AuthSetCertChainRequest, MC_AUTH_SET_CERT_CHAIN_CANONICAL_CMD_ID,
 };
 use caliptra_mcu_core_util_host_command_types::crypto_aes::AesMode;
-use caliptra_mcu_core_util_host_command_types::crypto_hmac::CmKeyUsage;
+use caliptra_mcu_core_util_host_command_types::crypto_hmac::{CmKeyUsage, Cmk, HmacAlgorithm};
 use caliptra_mcu_core_util_host_command_types::device_info::{
     VendorPkHashStatusResponse, VENDOR_PK_HASH_SLOT_COUNT, VENDOR_PQC_KEY_TYPE_LMS,
     VENDOR_PQC_KEY_TYPE_MLDSA,
@@ -69,6 +69,59 @@ fn vendor_pk_hash_status_is_valid(response: &VendorPkHashStatusResponse) -> bool
                 )
             }
         })
+}
+
+// Core 2.2+ treats ECDH output as raw shared-secret material, not an AES key.
+fn ecdh_requires_hkdf(core_version: [u32; 4]) -> bool {
+    core_version[0] > 2 || (core_version[0] == 2 && core_version[1] >= 2)
+}
+
+fn derive_ecdh_aes_keys(
+    client: &mut MailboxClient,
+    our_shared_secret: &Cmk,
+    peer_shared_secret: &Cmk,
+) -> Result<(Cmk, Cmk)> {
+    let mut temporary_keys = Vec::new();
+    let mut derived_keys = Vec::new();
+    let result = (|| {
+        let salt = client
+            .import(CmKeyUsage::Hmac, b"MC mailbox validator ECDH salt")?
+            .cmk;
+        temporary_keys.push(salt.clone());
+
+        let our_prk = client.hkdf_extract(&salt, our_shared_secret, HmacAlgorithm::Sha384)?;
+        temporary_keys.push(our_prk.prk.clone());
+        let peer_prk = client.hkdf_extract(&salt, peer_shared_secret, HmacAlgorithm::Sha384)?;
+        temporary_keys.push(peer_prk.prk.clone());
+
+        let our_key = client.hkdf_expand(
+            &our_prk.prk,
+            HmacAlgorithm::Sha384,
+            CmKeyUsage::Aes,
+            32,
+            b"MC mailbox validator ECDH AES key",
+        )?;
+        derived_keys.push(our_key.okm.clone());
+        let peer_key = client.hkdf_expand(
+            &peer_prk.prk,
+            HmacAlgorithm::Sha384,
+            CmKeyUsage::Aes,
+            32,
+            b"MC mailbox validator ECDH AES key",
+        )?;
+        derived_keys.push(peer_key.okm.clone());
+        Ok((our_key.okm, peer_key.okm))
+    })();
+
+    for key in temporary_keys {
+        let _ = client.delete(&key);
+    }
+    if result.is_err() {
+        for key in derived_keys {
+            let _ = client.delete(&key);
+        }
+    }
+    result
 }
 
 /// Caliptra Mailbox Validator
@@ -1885,6 +1938,41 @@ impl Validator {
             println!("\n=== Validating ECDH Key Exchange Commands ===");
         }
 
+        // Firmware index 0 reports the Caliptra Core runtime version.
+        let core_version = match client.get_firmware_version(0) {
+            Ok(response) => response.version,
+            Err(e) => {
+                let error_msg =
+                    format!("Failed to query Core firmware version for ECDH validation: {e}");
+                eprintln!("✗ ECDH validation FAILED: {}", error_msg);
+                return ValidationResult {
+                    test_name,
+                    passed: false,
+                    error_message: Some(error_msg),
+                };
+            }
+        };
+        let use_hkdf = ecdh_requires_hkdf(core_version);
+        let ecdh_key_usage = if use_hkdf {
+            CmKeyUsage::Hmac
+        } else {
+            CmKeyUsage::Aes
+        };
+        if self.verbose {
+            println!(
+                "  Core version {}.{}.{}.{} uses {} for ECDH output",
+                core_version[0],
+                core_version[1],
+                core_version[2],
+                core_version[3],
+                if use_hkdf {
+                    "HKDF-derived AES keys"
+                } else {
+                    "direct AES keys"
+                }
+            );
+        }
+
         // Generate our ECDH keypair
         let our_generate_resp = match client.ecdh_generate() {
             Ok(resp) => {
@@ -1931,7 +2019,7 @@ impl Validator {
         // Complete ECDH from our side using peer's public key
         let our_finish_resp = match client.ecdh_finish(
             &our_generate_resp.context,
-            CmKeyUsage::Aes,
+            ecdh_key_usage,
             &peer_generate_resp.exchange_data,
         ) {
             Ok(resp) => {
@@ -1954,7 +2042,7 @@ impl Validator {
         // Complete ECDH from peer's side using our public key
         let peer_finish_resp = match client.ecdh_finish(
             &peer_generate_resp.context,
-            CmKeyUsage::Aes,
+            ecdh_key_usage,
             &our_generate_resp.exchange_data,
         ) {
             Ok(resp) => {
@@ -1974,12 +2062,39 @@ impl Validator {
             }
         };
 
+        let (our_aes_key, peer_aes_key) = if use_hkdf {
+            match derive_ecdh_aes_keys(client, &our_finish_resp.output, &peer_finish_resp.output) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    let _ = client.delete(&our_finish_resp.output);
+                    let _ = client.delete(&peer_finish_resp.output);
+                    let error_msg = format!("Failed to derive AES keys from ECDH output: {e}");
+                    eprintln!("✗ ECDH validation FAILED: {}", error_msg);
+                    return ValidationResult {
+                        test_name,
+                        passed: false,
+                        error_message: Some(error_msg),
+                    };
+                }
+            }
+        } else {
+            (
+                our_finish_resp.output.clone(),
+                peer_finish_resp.output.clone(),
+            )
+        };
+        let mut keys_to_cleanup = vec![our_aes_key.clone(), peer_aes_key.clone()];
+        if use_hkdf {
+            keys_to_cleanup.push(our_finish_resp.output.clone());
+            keys_to_cleanup.push(peer_finish_resp.output.clone());
+        }
+
         // Verify both sides derived the same shared secret by using them for AES-GCM
         let test_data = b"ECDH shared secret verification test data";
         let aad = b"additional authenticated data";
 
         // Encrypt with our derived key
-        let encrypt_result = match client.aes_gcm_encrypt(&our_finish_resp.output, aad, test_data) {
+        let encrypt_result = match client.aes_gcm_encrypt(&our_aes_key, aad, test_data) {
             Ok(result) => {
                 if self.verbose {
                     println!("  Encrypted test data with our derived key");
@@ -1987,8 +2102,9 @@ impl Validator {
                 result
             }
             Err(e) => {
-                let _ = client.delete(&our_finish_resp.output);
-                let _ = client.delete(&peer_finish_resp.output);
+                for key in &keys_to_cleanup {
+                    let _ = client.delete(key);
+                }
                 let error_msg = format!("Failed to encrypt with derived key: {}", e);
                 eprintln!("✗ ECDH validation FAILED: {}", error_msg);
                 return ValidationResult {
@@ -2001,7 +2117,7 @@ impl Validator {
 
         // Decrypt with peer's derived key (should work if they derived the same key)
         match client.aes_gcm_decrypt(
-            &peer_finish_resp.output,
+            &peer_aes_key,
             &encrypt_result.iv,
             aad,
             &encrypt_result.ciphertext,
@@ -2014,8 +2130,9 @@ impl Validator {
                         println!("  Both sides derived the same shared secret!");
                     }
                 } else {
-                    let _ = client.delete(&our_finish_resp.output);
-                    let _ = client.delete(&peer_finish_resp.output);
+                    for key in &keys_to_cleanup {
+                        let _ = client.delete(key);
+                    }
                     let error_msg = "Decrypted data doesn't match original".to_string();
                     eprintln!("✗ ECDH validation FAILED: {}", error_msg);
                     return ValidationResult {
@@ -2026,8 +2143,9 @@ impl Validator {
                 }
             }
             Err(e) => {
-                let _ = client.delete(&our_finish_resp.output);
-                let _ = client.delete(&peer_finish_resp.output);
+                for key in &keys_to_cleanup {
+                    let _ = client.delete(key);
+                }
                 let error_msg = format!("Failed to decrypt with peer's derived key: {}", e);
                 eprintln!("✗ ECDH validation FAILED: {}", error_msg);
                 return ValidationResult {
@@ -2039,14 +2157,11 @@ impl Validator {
         }
 
         // Clean up
-        if let Err(e) = client.delete(&our_finish_resp.output) {
-            if self.verbose {
-                eprintln!("  Warning: Failed to delete our derived key: {}", e);
-            }
-        }
-        if let Err(e) = client.delete(&peer_finish_resp.output) {
-            if self.verbose {
-                eprintln!("  Warning: Failed to delete peer's derived key: {}", e);
+        for key in &keys_to_cleanup {
+            if let Err(e) = client.delete(key) {
+                if self.verbose {
+                    eprintln!("  Warning: Failed to delete ECDH validation key: {}", e);
+                }
             }
         }
 
@@ -3094,6 +3209,14 @@ pub fn run_verbose_validation(server_addr: SocketAddr) -> Result<bool> {
 mod tests {
     use super::*;
     use caliptra_mcu_core_util_host_command_types::CommonResponse;
+
+    #[test]
+    fn ecdh_hkdf_policy_is_selected_by_core_version() {
+        assert!(!ecdh_requires_hkdf([2, 0, 0, 0]));
+        assert!(!ecdh_requires_hkdf([2, 1, 0, 0]));
+        assert!(ecdh_requires_hkdf([2, 2, 0, 0]));
+        assert!(ecdh_requires_hkdf([3, 0, 0, 0]));
+    }
 
     fn vendor_status(
         used_slots_bitmap: u32,
