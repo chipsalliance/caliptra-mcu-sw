@@ -49,7 +49,10 @@ The SoC, MCU Runtime, and owner manifest floors use the [four independent
 numeric SVN words](svn.md#core-register-handoff-on-22), not a 128-bit register
 bitmap or an owner-SVN field in generic strap 3. This register handoff does not
 change the physical OTP bitmap encoding.
-Generic strap 2 remains the entropy-configuration handoff.
+For entropy configuration, 2.2 uses the dedicated iTRNG registers, including
+`CPTRA_I_TRNG_ENTROPY_CONFIG_2` for ES0 and a separate register bank for ES1
+when configured. Generic strap 2 is the legacy 2.1 handoff only. See the
+[fuse field reference](./rom-fuses.md#fuse-field-reference) for provisioning.
 
 Complete the named configuration and SVN writes before asserting
 `CPTRA_FUSE_WR_DONE`. The named configuration registers are then locked,
@@ -448,6 +451,11 @@ On any fatal or non-fatal failure, MCU ROM can use the MCI registers `FW_ERROR_F
 In addition, SoC-specific failure handling may occur.
 
 The ROM configures watchdog timers so a stalled boot flow causes an MCU reset.
+
+On Caliptra 2.2, if the MCI boot state machine has a latched fatal error, warm
+boot instead reports `Boot Failure` and `Recovery Failed` through the selected
+OCP Secure Firmware Recovery Interface. ROM halts without starting Core or
+entering MCU Runtime and waits for a cold power-good reset.
 
 ## Security Configuration
 

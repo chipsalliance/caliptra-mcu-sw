@@ -14,8 +14,13 @@ pub const FHT_MAJOR_VERSION: u16 = 1;
 /// Minor version of the handoff table.
 pub const FHT_MINOR_VERSION: u16 = 4;
 
-/// MCU ROM version, packed as major (8), minor (8), patch (16) bits.
+/// MCU ROM version for Caliptra 2.1, packed as major (8), minor (8), patch (16) bits.
+#[cfg(hw_rev = "2.1")]
 pub const MCU_ROM_VERSION: u32 = 0x0201_0001;
+
+/// MCU ROM version for Caliptra 2.2, packed as major (8), minor (8), patch (16) bits.
+#[cfg(hw_rev = "latest")]
+pub const MCU_ROM_VERSION: u32 = 0x0202_0000;
 
 /// Minor version that introduced the MCU ROM version handoff.
 pub const MCU_ROM_VERSION_FHT_MINOR_VERSION: u16 = 4;
@@ -486,7 +491,10 @@ mod tests {
     #[test]
     fn rom_version_requires_supported_handoff() {
         let mut handoff = HandoffData::default();
-        assert_eq!(handoff.mcu_rom_version(), Some(MCU_ROM_VERSION));
+        #[cfg(hw_rev = "2.1")]
+        assert_eq!(handoff.mcu_rom_version(), Some(0x0201_0001));
+        #[cfg(hw_rev = "latest")]
+        assert_eq!(handoff.mcu_rom_version(), Some(0x0202_0000));
         handoff.rom.fht_minor_ver = MCU_ROM_VERSION_FHT_MINOR_VERSION - 1;
         assert_eq!(handoff.mcu_rom_version(), None);
         handoff.rom.mcu_rom_version = u32::MAX;
