@@ -22,7 +22,6 @@ pub enum Capability {
     VendorPkHashLockMasks,
     RomPatching,
     RomI3cDotRecovery,
-    CmShaDma,
 }
 
 impl Capability {
@@ -41,7 +40,6 @@ impl Capability {
         Self::VendorPkHashLockMasks,
         Self::RomPatching,
         Self::RomI3cDotRecovery,
-        Self::CmShaDma,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -60,7 +58,6 @@ impl Capability {
             Self::VendorPkHashLockMasks => "vendor-pk-hash-lock-masks",
             Self::RomPatching => "rom-patching",
             Self::RomI3cDotRecovery => "rom-i3c-dot-recovery",
-            Self::CmShaDma => "cm-sha-dma",
         }
     }
 }
@@ -91,7 +88,6 @@ impl HardwareRevision {
                 Capability::DedicatedItrngConfig,
                 Capability::VendorPkHashLockMasks,
                 Capability::RomPatching,
-                Capability::CmShaDma,
             ],
         }
     }
@@ -242,7 +238,6 @@ mod tests {
                 DedicatedItrngConfig,
                 VendorPkHashLockMasks,
                 RomPatching,
-                CmShaDma,
             ]
         );
         for revision in [HardwareRevision::V2_1, HardwareRevision::Latest] {
@@ -276,10 +271,6 @@ mod tests {
             );
             assert_eq!(
                 revision.supports(RomPatching),
-                revision == HardwareRevision::Latest
-            );
-            assert_eq!(
-                revision.supports(CmShaDma),
                 revision == HardwareRevision::Latest
             );
         }

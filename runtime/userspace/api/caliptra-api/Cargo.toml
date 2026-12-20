@@ -61,9 +61,6 @@ ocp-lock = [
     "dep:spki",
 ]
 
-[build-dependencies]
-caliptra-mcu-hw-revision.workspace = true
-
 [dev-dependencies]
 caliptra-mcu-libtock_unittest = { workspace = true }
 caliptra-mcu-registers-generated = { workspace = true }

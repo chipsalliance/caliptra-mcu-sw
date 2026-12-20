@@ -5480,7 +5480,6 @@ dependencies = [
  "caliptra-dpe",
  "caliptra-image-types",
  "caliptra-mcu-flash-image",
- "caliptra-mcu-hw-revision",
  "caliptra-mcu-libsyscall-caliptra",
  "caliptra-mcu-libtock_alarm",
  "caliptra-mcu-libtock_console",

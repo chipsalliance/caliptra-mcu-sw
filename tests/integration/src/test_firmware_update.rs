@@ -1089,7 +1089,7 @@ mod test {
     // Stages the update in SRAM that Caliptra's DMA can read, so verification
     // hashes each image with CM_SHA_DMA. The firmware stops after verification.
     // A digest mismatch on this path is covered by the caliptra-api unit tests.
-    #[cfg(hw_capability = "cm-sha-dma")]
+    #[cfg(hw_rev = "latest")]
     #[test]
     fn test_firmware_update_axi_staging_with_sha_dma() {
         let lock = TEST_LOCK.lock().unwrap();

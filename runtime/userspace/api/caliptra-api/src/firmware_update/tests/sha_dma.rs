@@ -2,8 +2,9 @@
 
 use super::svn::{run_with_upcalls, TestAlloc, TestDmaMapping, TestMailbox, TestOtp};
 use super::*;
+use crate::wire::CMD_CM_SHA_DMA;
 use caliptra_api::mailbox::{
-    CmShaDmaReq, CmShaInitResp, CmShaUpdateReq, MailboxRespHeader, MailboxRespHeaderVarSize,
+    CmShaInitResp, CmShaUpdateReq, MailboxRespHeader, MailboxRespHeaderVarSize,
 };
 use caliptra_mcu_libsyscall_caliptra::system;
 use caliptra_mcu_libtock_unittest::{command_return, ExpectedSyscall};
@@ -22,7 +23,7 @@ const MCU_OFFSET: usize =
 const MCU_LEN: usize = 2 * SHA_CHUNK_SIZE + 76;
 const MCU_TOC_ENTRY_OFFSET: usize = size_of::<FlashHeaderV1>() + 2 * size_of::<ImageHeaderV1V2>();
 
-const CMSA: u32 = CommandId::CM_SHA_DMA.0;
+const CMSA: u32 = CMD_CM_SHA_DMA;
 const CMSI: u32 = CommandId::CM_SHA_INIT.0;
 const CMSU: u32 = CommandId::CM_SHA_UPDATE.0;
 const CMSF: u32 = CommandId::CM_SHA_FINAL.0;
@@ -272,19 +273,21 @@ fn verify_hashes_an_axi_staged_image_with_one_sha_dma() {
     let mut fixture = Fixture::for_verify(Some(AXI_BASE), MCU_OFFSET);
     fixture
         .mailbox
-        .respond(CommandId::CM_SHA_DMA, &digest_response(&DIGEST));
+        .respond(CommandId(CMSA), &digest_response(&DIGEST));
     fixture.verify().unwrap();
     assert_eq!(fixture.hashing_commands(), [CMSA]);
 
     let requests = fixture.mailbox.requests.borrow();
     let (_, request) = requests.iter().find(|(cmd, _)| *cmd == CMSA).unwrap();
-    let request = CmShaDmaReq::read_from_bytes(request).unwrap();
+    // CmShaDmaReq: chksum, flags, hash_algorithm, axi_addr_lo, axi_addr_hi, length.
+    let [_, flags, hash_algorithm, axi_addr_lo, axi_addr_hi, length] =
+        <[u32; 6]>::read_from_bytes(request).unwrap();
     let axi_addr = AXI_BASE + MCU_OFFSET as u64;
-    assert_eq!(request.flags, 0);
-    assert_eq!(request.hash_algorithm, 1);
-    assert_eq!(request.axi_addr_lo, axi_addr as u32);
-    assert_eq!(request.axi_addr_hi, (axi_addr >> 32) as u32);
-    assert_eq!(request.length, MCU_LEN as u32);
+    assert_eq!(flags, 0);
+    assert_eq!(hash_algorithm, 1);
+    assert_eq!(axi_addr_lo, axi_addr as u32);
+    assert_eq!(axi_addr_hi, (axi_addr >> 32) as u32);
+    assert_eq!(length, MCU_LEN as u32);
 }
 
 #[test]
@@ -315,7 +318,7 @@ fn sha_dma_failure_or_mismatch_fails_verification_without_cm_sha() {
         digest_response(&[0x11; 48]),
     ] {
         let mut fixture = Fixture::for_verify(Some(AXI_BASE), MCU_OFFSET);
-        fixture.mailbox.respond(CommandId::CM_SHA_DMA, &response);
+        fixture.mailbox.respond(CommandId(CMSA), &response);
         assert!(matches!(fixture.verify(), Err(ErrorCode::Fail)));
         assert_eq!(fixture.hashing_commands(), [CMSA]);
     }
@@ -331,7 +334,7 @@ fn running_image_match_hashes_with_sha_dma() {
         .respond(CommandId::FW_INFO, FwInfoResp::new_zeroed().as_bytes());
     fixture
         .mailbox
-        .respond(CommandId::CM_SHA_DMA, &digest_response(&DIGEST));
+        .respond(CommandId(CMSA), &digest_response(&DIGEST));
     assert_eq!(
         run_with_upcalls(fixture.updater.verify_running_image_match(&header)),
         Ok(())

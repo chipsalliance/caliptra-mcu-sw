@@ -1073,12 +1073,9 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
         Ok(())
     }
 
-    /// Caliptra's AXI address of the staging memory, if it reports one and the
-    /// Core has `CM_SHA_DMA`, for `CM_SHA_DMA`; else `None` for `CM_SHA`.
+    /// Caliptra's AXI address of the staging memory, if it reports one, for
+    /// `CM_SHA_DMA`; else `None` for `CM_SHA`.
     fn sha_dma_base(&self) -> Option<u64> {
-        if !cfg!(hw_capability = "cm-sha-dma") {
-            return None;
-        }
         let base = self.staging_memory.caliptra_axi_base()?;
         console_writeln!(
             Console::<DefaultSyscalls>::writer(),
@@ -1268,9 +1265,8 @@ pub trait StagingMemory: core::fmt::Debug + Send + Sync {
     /// AXI address at which Caliptra's DMA reads the same bytes that `read()`
     /// returns from offset 0, or `None` to hash staged images with `CM_SHA`.
     /// Caliptra's DMA must be able to burst-read all of `size()` within its
-    /// command watchdog. Builds for a Core without the `cm-sha-dma` capability
-    /// ignore it and use `CM_SHA`; otherwise a `CM_SHA_DMA` error fails
-    /// verification, with no fallback to `CM_SHA`.
+    /// command watchdog. Return `Some` only if the running Caliptra runtime
+    /// implements `CM_SHA_DMA`: verification does not fall back to `CM_SHA`.
     fn caliptra_axi_base(&self) -> Option<u64> {
         None
     }
@@ -1560,7 +1556,6 @@ impl StagedAuthManifest {
 mod tests {
     extern crate std;
 
-    #[cfg(hw_capability = "cm-sha-dma")]
     mod sha_dma;
     mod svn;
 
