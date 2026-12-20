@@ -71,10 +71,53 @@ fn vendor_pk_hash_status_is_valid(response: &VendorPkHashStatusResponse) -> bool
         })
 }
 
-// Core 2.2+ treats ECDH output as raw shared-secret material, not an AES key.
-fn ecdh_requires_hkdf(core_version: [u32; 4]) -> bool {
-    core_version[0] > 2 || (core_version[0] == 2 && core_version[1] >= 2)
+/// Caliptra hardware revision targeted by the validator.
+///
+/// This selects revision-specific Core command policy. It is supplied by the
+/// caller because test firmware images do not carry a meaningful Core version.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CaliptraHwRevision {
+    /// Caliptra 2.0 and 2.1.
+    V2_1,
+    /// Caliptra 2.2 and later.
+    #[default]
+    Latest,
 }
+
+impl CaliptraHwRevision {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "2.0" | "2.1" => Ok(Self::V2_1),
+            "2.2" | "latest" => Ok(Self::Latest),
+            _ => Err(anyhow::anyhow!(
+                "Unsupported hardware revision {value:?}; expected 2.0, 2.1, 2.2, or latest"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V2_1 => "2.1",
+            Self::Latest => "latest",
+        }
+    }
+
+    // Core 2.2+ treats ECDH output as raw shared-secret material, not an AES key.
+    const fn ecdh_requires_hkdf(self) -> bool {
+        matches!(self, Self::Latest)
+    }
+}
+
+impl std::str::FromStr for CaliptraHwRevision {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+// Core accepts HKDF salts only as imported 48-byte HMAC keys.
+const ECDH_HKDF_SALT: [u8; 48] = [0x5A; 48];
 
 fn derive_ecdh_aes_keys(
     client: &mut MailboxClient,
@@ -85,7 +128,7 @@ fn derive_ecdh_aes_keys(
     let mut derived_keys = Vec::new();
     let result = (|| {
         let salt = client
-            .import(CmKeyUsage::Hmac, b"MC mailbox validator ECDH salt")?
+            .import(CmKeyUsage::Hmac, &ECDH_HKDF_SALT)?
             .cmk;
         temporary_keys.push(salt.clone());
 
@@ -136,6 +179,7 @@ pub struct Validator {
     command_authorizer: Option<Box<dyn CommandAuthChallengeSigner>>,
     dot_signer: Option<Box<dyn HybridMessageSigner>>,
     dot_cak: Option<[u8; 48]>,
+    hw_revision: CaliptraHwRevision,
 }
 
 /// Default UDP receive timeout (5 seconds).
@@ -153,6 +197,7 @@ impl Validator {
             command_authorizer: None,
             dot_signer: None,
             dot_cak: None,
+            hw_revision: CaliptraHwRevision::default(),
         }
     }
 
@@ -173,6 +218,7 @@ impl Validator {
             command_authorizer: None,
             dot_signer: None,
             dot_cak: None,
+            hw_revision: CaliptraHwRevision::default(),
         })
     }
 
@@ -185,6 +231,12 @@ impl Validator {
     /// Enable or disable verbose logging
     pub fn set_verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
+        self
+    }
+
+    /// Select the Caliptra hardware revision whose command policy is validated.
+    pub fn set_hw_revision(mut self, hw_revision: CaliptraHwRevision) -> Self {
+        self.hw_revision = hw_revision;
         self
     }
 
@@ -1938,21 +1990,7 @@ impl Validator {
             println!("\n=== Validating ECDH Key Exchange Commands ===");
         }
 
-        // Firmware index 0 reports the Caliptra Core runtime version.
-        let core_version = match client.get_firmware_version(0) {
-            Ok(response) => response.version,
-            Err(e) => {
-                let error_msg =
-                    format!("Failed to query Core firmware version for ECDH validation: {e}");
-                eprintln!("✗ ECDH validation FAILED: {}", error_msg);
-                return ValidationResult {
-                    test_name,
-                    passed: false,
-                    error_message: Some(error_msg),
-                };
-            }
-        };
-        let use_hkdf = ecdh_requires_hkdf(core_version);
+        let use_hkdf = self.hw_revision.ecdh_requires_hkdf();
         let ecdh_key_usage = if use_hkdf {
             CmKeyUsage::Hmac
         } else {
@@ -1960,11 +1998,8 @@ impl Validator {
         };
         if self.verbose {
             println!(
-                "  Core version {}.{}.{}.{} uses {} for ECDH output",
-                core_version[0],
-                core_version[1],
-                core_version[2],
-                core_version[3],
+                "  Hardware revision {} uses {} for ECDH output",
+                self.hw_revision.as_str(),
                 if use_hkdf {
                     "HKDF-derived AES keys"
                 } else {
@@ -3211,11 +3246,18 @@ mod tests {
     use caliptra_mcu_core_util_host_command_types::CommonResponse;
 
     #[test]
-    fn ecdh_hkdf_policy_is_selected_by_core_version() {
-        assert!(!ecdh_requires_hkdf([2, 0, 0, 0]));
-        assert!(!ecdh_requires_hkdf([2, 1, 0, 0]));
-        assert!(ecdh_requires_hkdf([2, 2, 0, 0]));
-        assert!(ecdh_requires_hkdf([3, 0, 0, 0]));
+    fn ecdh_hkdf_policy_is_selected_by_hw_revision() {
+        for revision in ["2.0", "2.1"] {
+            assert!(!CaliptraHwRevision::parse(revision)
+                .unwrap()
+                .ecdh_requires_hkdf());
+        }
+        for revision in ["2.2", "latest"] {
+            assert!(CaliptraHwRevision::parse(revision)
+                .unwrap()
+                .ecdh_requires_hkdf());
+        }
+        assert!(CaliptraHwRevision::parse("2.3").is_err());
     }
 
     fn vendor_status(
