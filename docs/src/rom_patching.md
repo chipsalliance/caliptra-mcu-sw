@@ -35,23 +35,28 @@ can reuse an active patch but cannot make a previously skipped blob loadable.
 ## Providing a patch
 
 Implement `RomPatchSource` in `platforms/<platform>/rom/`. The SDK calls
-`validate(&mut self) -> Result<Option<&[u8]>, McuError>` only when it needs
-to load a patch. Return `Ok(None)` for no patch, `Err` for a failed read or
-integrity check, and `Ok(Some(blob))` for a stable patch. The SDK checks the
-format, address ranges and capacity of those same bytes before the first
-patch SRAM write.
+`validate(&mut self, regions)` only when it needs to load a patch. Return
+`Ok(None)` for no patch or `Err` for a failed read or integrity check. For a
+present patch, call `validate_storage(storage, regions)` and return the
+resulting `ValidatedPatch` in `Ok(Some(...))`. The shared validator rejects
+an empty patch or missing Start Header and checks the format, layout and SRAM
+capacity before the first write.
 
-If the platform requires a hash check, compare against a protected expected
-digest and return the exact bytes checked, without the vendor envelope.
-Borrow locked memory directly only if it supports byte reads and no other
-bus master can change it during the borrow. Otherwise copy first, then check
-the copy. All code called here must be non-patchable.
+The snapshot flow below uses an intermediate buffer that stays unchanged from
+validation through loading. Stable source storage can also be used directly.
 
-For word-addressed sources, `Snapshot<R, WORDS>` reads the declared words
-once through `RomPatchWords`. It provides a stable copy, not authentication.
-The platform chooses the storage size and location. The reference platforms
-use a short-lived stack frame: 4 KiB for staging SRAM or 160 bytes for the
-`test-rom-patch-otp` example. The SDK requires neither buffer size.
+```mermaid
+sequenceDiagram
+    participant Source as Patch source (e.g., OTP)
+    participant Buffer as Intermediate locked buffer
+    participant SRAM as Patch SRAM
+
+    Note over Buffer: Optional, integrator-specific storage. The integrator chooses whether to use it and where it resides.
+    Source->>Buffer: 1. Copy the declared patch words
+    Note over Buffer: 2. Run any platform integrity checks, then validate format, layout, and capacity
+    Buffer->>SRAM: 3. Load the redirect table and replacement code from the validated copy
+    Note over SRAM: 4. Probe the last written word, then arm the PMP redirects
+```
 
 ## Lifecycle states
 

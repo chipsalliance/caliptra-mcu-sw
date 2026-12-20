@@ -759,6 +759,11 @@ impl McuError {
             "Exception inside the ROM patch machinery"
         ),
         (
+            ROM_PATCH_OTP_64BIT_GRANULE,
+            0x8_0010,
+            "ROM patch OTP range includes a 64-bit DAI granule"
+        ),
+        (
             ROM_SOC_MCU_MBOX0_AXI_USER_LOCK_VERIFY_FAILED,
             0x5_0018,
             "MCU mailbox 0 AXI user lock verification failed after locking"

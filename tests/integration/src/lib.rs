@@ -181,6 +181,8 @@ mod test {
         /// Optional `(byte_offset, bytes)` overlaid onto OTP memory without
         /// clearing unrelated provisioned fuses.
         pub otp_overlay: Option<(usize, Vec<u8>)>,
+        /// Log OTP DAI commands for `McuHwModel::take_otp_dai_log`.
+        pub log_otp_dai: bool,
     }
 
     impl Default for TestParams<'_> {
@@ -225,6 +227,7 @@ mod test {
                 capture_mcu_exit: false,
                 rom_patch_blob: None,
                 otp_overlay: None,
+                log_otp_dai: false,
             }
         }
     }
@@ -1094,6 +1097,7 @@ mod test {
                 .otp_overlay
                 .as_ref()
                 .map(|(offset, bytes)| (*offset, bytes.as_slice())),
+            log_otp_dai: params.log_otp_dai,
             ..Default::default()
         })
         .unwrap();

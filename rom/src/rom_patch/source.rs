@@ -44,11 +44,14 @@ pub struct OtpPatchSource {
     registers: StaticRef<otp_ctrl::regs::OtpCtrl>,
     first_word: usize,
     words: usize,
+    range_checked: bool,
 }
 
 impl OtpPatchSource {
     /// The integrator assigns this range and ensures it remains unchanged while
     /// loading, for example by locking the OTP partition after provisioning.
+    /// The range must use 32-bit DAI granules. Reads that would touch a secret
+    /// partition, digest or zeroization marker fail before any DAI command.
     #[inline(always)]
     pub const fn new(
         registers: StaticRef<otp_ctrl::regs::OtpCtrl>,
@@ -59,7 +62,27 @@ impl OtpPatchSource {
             registers,
             first_word,
             words,
+            range_checked: false,
         }
+    }
+
+    #[link_section = ".text.nonpatchable"]
+    #[inline(never)]
+    fn validate_range(&self) -> Result<(), McuError> {
+        let mut word_index = 0;
+        while word_index < self.words {
+            let address = self
+                .first_word
+                .checked_add(word_index)
+                .and_then(|word| word.checked_mul(4))
+                .filter(|&byte| byte <= otp_ctrl::bits::DirectAccessAddress::Address.mask as usize)
+                .ok_or(McuError::ROM_PATCH_INVALID_SIZE)?;
+            if caliptra_mcu_romtime::otp::is_64bit_granule(address) {
+                return Err(McuError::ROM_PATCH_OTP_64BIT_GRANULE);
+            }
+            word_index += 1;
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -86,6 +109,10 @@ impl RomPatchWords for OtpPatchSource {
     fn read_word(&mut self, word_index: usize) -> Result<u32, McuError> {
         if word_index >= self.words {
             return Err(McuError::ROM_PATCH_INVALID_SIZE);
+        }
+        if !self.range_checked {
+            self.validate_range()?;
+            self.range_checked = true;
         }
         let address = self
             .first_word

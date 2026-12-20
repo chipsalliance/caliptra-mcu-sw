@@ -1084,15 +1084,24 @@ fn sw_digest_data_size(partition: &OtpPartitionInfo) -> McuResult<usize> {
     Ok(data_size)
 }
 
-fn is_64bit_granule(byte_addr: usize) -> bool {
-    fuses::OTP_PARTITIONS.iter().any(|partition| {
+/// Whether a DAI access to `byte_addr` returns a 64-bit granule.
+#[inline(always)]
+pub fn is_64bit_granule(byte_addr: usize) -> bool {
+    let mut index = 0;
+    while index < fuses::OTP_PARTITIONS.len() {
+        let partition = &fuses::OTP_PARTITIONS[index];
         let end = partition.byte_offset + partition.byte_size;
-        (partition.secret && (partition.byte_offset..end).contains(&byte_addr))
+        if (partition.secret && (partition.byte_offset..end).contains(&byte_addr))
             || partition
                 .digest_offset
                 .is_some_and(|offset| (offset..offset + 8).contains(&byte_addr))
             || (partition.zeroizable && (end - 8..end).contains(&byte_addr))
-    })
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 fn read_data_with(

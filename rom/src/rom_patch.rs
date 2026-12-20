@@ -55,14 +55,17 @@ use caliptra_mcu_error::McuError;
 use caliptra_mcu_otp_lifecycle::LifecycleControllerState;
 use caliptra_mcu_registers_generated::{lc_ctrl, mci};
 use caliptra_mcu_rom_patch::{
-    apply_source, PatchSram, Regions, MAX_REDIRECTS, PATCH_FUNCS_OFFSET, PATCH_FUNCS_OFFSET_WORDS,
+    apply_source, PatchSram, MAX_REDIRECTS, PATCH_FUNCS_OFFSET, PATCH_FUNCS_OFFSET_WORDS,
     REDIRECT_COUNT_OFFSET, REDIRECT_ENTRY_SIZE, REDIRECT_TABLE_OFFSET, TOTAL_WORDS_OFFSET,
     WORD_BYTES,
 };
 use core::mem::offset_of;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 
-pub use caliptra_mcu_rom_patch::{RomPatchSource, RomPatchWords, Snapshot, BLOB_AREA_SIZE};
+pub use caliptra_mcu_rom_patch::{
+    validate_storage, Regions, RomPatchSource, RomPatchWords, Snapshot, ValidatedPatch,
+    BLOB_AREA_SIZE,
+};
 
 pub mod source;
 
@@ -218,7 +221,8 @@ fn fence_i() {
 
 /// Runs on every ROM pass, from the platform's `main`, before any other ROM
 /// code. The platform selects the source, scratch space and integrity checks.
-/// The SDK validates the returned bytes before the first patch SRAM write.
+/// The SDK requires a patch validated for the supplied layout before the
+/// first patch SRAM write.
 ///
 /// - `mcu_rom_patch_active` clear, blob starts with a Start Header: populate the
 ///   patch SRAM, probe it, then arm.
