@@ -11,7 +11,7 @@ caliptra-mcu-error.workspace = true
 zerocopy.workspace = true
 
 [features]
-# Places `apply` and its helpers in the ROM's `.text.nonpatchable` section.
+# Places the patch loaders and their helpers in `.text.nonpatchable`.
 # Enabled only by the patch-capable MCU ROM; the host-side patch builder leaves
 # it off.
 rom = []

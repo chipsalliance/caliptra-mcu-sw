@@ -45,7 +45,12 @@ pub fn build_rom_patch_test_artifacts(platform: &str) -> Result<Vec<(String, Vec
     let output = workspace.join("artifacts");
     fs::create_dir(&output)?;
     std::fs::write(output.join("platform.txt"), platform)?;
-    for feature in ["", "test-rom-exception", "test-fw-manifest-dot-hitless"] {
+    for feature in [
+        "",
+        "test-rom-exception",
+        "test-fw-manifest-dot-hitless",
+        "test-rom-patch-otp",
+    ] {
         let baseline = build_and_keep(
             workspace,
             platform,
