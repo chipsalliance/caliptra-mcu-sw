@@ -79,6 +79,18 @@ acceptable remains the responsibility of the verifier's policy. Private keys
 remain protected inside Caliptra and are never exposed or managed through the
 certificate store.
 
+### Host OCP EAT verifier profile
+
+The bundled OCP EAT verifier requires a P-384 signer for COSE `ES384` and
+`ESP384`, or an ML-DSA-87 signer for `ML-DSA-87`. Every certificate in the
+validated path, including the selected trust anchor, must use a P-384 or
+ML-DSA-87 public key. A path may mix those two key types. The verifier
+reports unsupported keys, including P-256, as policy errors.
+
+This is an application-level policy; it does not remove algorithms from
+OpenSSL. ML-DSA-87 requires OpenSSL 3.5 or newer, which the verifier vendors
+by default.
+
 ## Supporting multiple PKI owners
 
 Caliptra follows the multi-PKI model defined by the [OCP Device Identity

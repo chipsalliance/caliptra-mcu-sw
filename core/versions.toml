@@ -1,0 +1,7 @@
+# Licensed under the Apache-2.0 license
+
+# Immutable caliptra-sw commits. The submodule gitlink defaults to latest.
+# 2.1 preserves main-2.1's Core baseline. Latest pins caliptra-2.2-dev.
+[versions]
+"2.1" = "757b7445b18483d624612f03b195cbff2b415963"
+latest = "ba31ac1138718397e0e61b519cf70e586374e518"

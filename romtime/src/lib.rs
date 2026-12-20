@@ -201,5 +201,50 @@ pub fn mcycle() -> u64 {
         value::Register,
         { riscv_csr::csr::MCYCLEH },
     > = riscv_csr::csr::ReadWriteRiscvCsr::new();
-    ((mcycleh.get() as u64) << 32) | (mcycle.get() as u64)
+    read_cycle_counter(|| mcycleh.get() as u32, || mcycle.get() as u32)
+}
+
+#[cfg(any(target_arch = "riscv32", test))]
+fn read_cycle_counter(
+    mut read_high: impl FnMut() -> u32,
+    mut read_low: impl FnMut() -> u32,
+) -> u64 {
+    loop {
+        let high = read_high();
+        let low = read_low();
+        if high == read_high() {
+            return ((high as u64) << 32) | low as u64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod cycle_counter_tests {
+    use super::read_cycle_counter;
+
+    #[test]
+    fn stable_counter_combines_both_halves() {
+        assert_eq!(
+            read_cycle_counter(|| 0x1234_5678, || 0x9abc_def0),
+            0x1234_5678_9abc_def0
+        );
+    }
+
+    #[test]
+    fn rollover_retries_and_preserves_timeout_progression() {
+        let start = read_cycle_counter(|| 0, || u32::MAX - 1);
+        // Rollover can happen before or after the first low-half read.
+        for first_low in [0, u32::MAX] {
+            let mut highs = [0, 1, 1, 1].into_iter();
+            let mut lows = [first_low, 2].into_iter();
+            let end = read_cycle_counter(
+                || highs.next().expect("unexpected high-half read"),
+                || lows.next().expect("unexpected low-half read"),
+            );
+            assert_eq!(end, 0x1_0000_0002);
+            assert_eq!(end - start, 4);
+            assert!(highs.next().is_none());
+            assert!(lows.next().is_none());
+        }
+    }
 }

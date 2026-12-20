@@ -82,6 +82,15 @@ impl Mci {
         self.registers.mci_reg_fw_error_fatal.set(code);
     }
 
+    /// Returns true if the MCI boot sequencer FSM latched a fatal error
+    /// (`HW_ERROR_FATAL.fsm_error`). Does not clear the sticky W1C bit.
+    #[cfg(hw_capability = "mci-boot-fsm-error")]
+    pub fn hw_error_fatal_fsm_error(&self) -> bool {
+        self.registers
+            .mci_reg_hw_error_fatal
+            .is_set(mci::bits::HwErrorFatal::FsmError)
+    }
+
     /// Union of current milestones with incoming milestones
     pub fn set_flow_milestone(&self, milestone: u16) {
         let milestone = u32::from(milestone) << 16;
@@ -201,10 +210,10 @@ impl Mci {
         const NOTIF_CPTRA_MCU_RESET_REQ_STS_MASK: u32 = 0x2;
         let intr_status = self.registers.intr_block_rf_notif0_internal_intr_r.get();
         if intr_status & NOTIF_CPTRA_MCU_RESET_REQ_STS_MASK != 0 {
-            // Clear interrupt
+            // Write 1 to clear: write only this bit so other pending bits are kept.
             self.registers
                 .intr_block_rf_notif0_internal_intr_r
-                .modify(mci::bits::Notif0IntrT::NotifCptraMcuResetReqSts::SET);
+                .write(mci::bits::Notif0IntrT::NotifCptraMcuResetReqSts::SET);
             // Request MCU reset
             self.registers
                 .mci_reg_reset_request
@@ -373,5 +382,52 @@ impl Mci {
         } else {
             false
         }
+    }
+}
+
+#[cfg(all(test, hw_capability = "mci-boot-fsm-error"))]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    fn alloc_mci(hw_error_fatal: u32) -> (Mci, *mut u8, std::alloc::Layout) {
+        let layout = std::alloc::Layout::new::<mci::regs::Mci>();
+        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+        if memory.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe {
+            memory
+                .add(core::mem::offset_of!(
+                    mci::regs::Mci,
+                    mci_reg_hw_error_fatal
+                ))
+                .cast::<u32>()
+                .write(hw_error_fatal);
+            (Mci::new(StaticRef::new(memory.cast())), memory, layout)
+        }
+    }
+
+    #[test]
+    fn hw_error_fatal_fsm_error_reads_bit_without_clearing() {
+        let (mci, memory, layout) = alloc_mci(0);
+        assert!(!mci.hw_error_fatal_fsm_error());
+
+        // Non-FSM fatal bits must not trigger fsm_error detection.
+        mci.registers.mci_reg_hw_error_fatal.set(0x17);
+        assert!(!mci.hw_error_fatal_fsm_error());
+        assert_eq!(mci.registers.mci_reg_hw_error_fatal.get(), 0x17);
+
+        // Bit 3 (FsmError) must be detected without W1C-clearing the register.
+        let fsm_bit = mci::bits::HwErrorFatal::FsmError::SET.value;
+        mci.registers.mci_reg_hw_error_fatal.set(fsm_bit);
+        assert!(mci.hw_error_fatal_fsm_error());
+        assert_eq!(mci.registers.mci_reg_hw_error_fatal.get(), fsm_bit);
+
+        mci.registers.mci_reg_hw_error_fatal.set(0x17 | fsm_bit);
+        assert!(mci.hw_error_fatal_fsm_error());
+        assert_eq!(mci.registers.mci_reg_hw_error_fatal.get(), 0x17 | fsm_bit);
+
+        unsafe { std::alloc::dealloc(memory, layout) };
     }
 }

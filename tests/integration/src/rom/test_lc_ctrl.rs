@@ -19,6 +19,7 @@ mod test {
                     .unwrap(),
             )
         } else {
+            let _lock = crate::test::build_lock();
             let rom_file = caliptra_mcu_builder::test_rom_build(&CaliptraBuildArgs {
                 platform: Some(platform()),
                 fwid: Some(&firmware::hw_model_tests::LC_CTRL),
@@ -88,6 +89,10 @@ mod test {
                 || start.elapsed().as_secs() > 60
         });
         let output_text = hw.output().take(usize::MAX);
+        assert!(
+            !output_text.contains("[mcu-rom-lcc] Writing tokens:"),
+            "Lifecycle transition logs must not expose token values"
+        );
         println!("Test output:\n{output_text}");
         assert!(start.elapsed().as_secs() <= 60, "Test timed out");
         assert_eq!(hw.mci_fw_fatal_error(), None, "Test ROM hit fatal error");

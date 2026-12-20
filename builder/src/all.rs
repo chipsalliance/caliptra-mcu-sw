@@ -80,6 +80,9 @@ const FEATURES_WITH_EXAMPLE_APP: &[&str] = &[
     "test-fpga-flash-ctrl",
     "test-get-device-state",
     "test-log-flash-usermode",
+    "test-logging-driver",
+    "test-log-ram-usermode",
+    "test-log-ram-linear",
     "test-mbox-sram",
     "test-mci",
     "test-mctp-user-loopback",
@@ -135,6 +138,10 @@ pub fn build_emulator_with_feature(feature: &str) -> Result<Option<PathBuf>> {
     use std::process::Command;
 
     let mut cmd = Command::new("cargo");
+    cmd.env(
+        caliptra_mcu_hw_revision::ENV,
+        crate::hardware_revision()?.as_str(),
+    );
     cmd.current_dir(&*PROJECT_ROOT).args([
         "build",
         "-p",
@@ -796,7 +803,7 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                     ..Default::default()
                 })?);
 
-                let filename = bin_path.file_name().unwrap().to_str().unwrap().to_string();
+                let filename = format!("mcu-test-rom-{}-{}.bin", fwid.crate_name, fwid.bin_name);
                 Ok((bin_path, filename))
             })
             .collect();
@@ -814,9 +821,8 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                 let release_dir = target_dir.join(TARGET).join("release");
 
                 std::fs::create_dir_all(&release_dir)?;
-                let bin_path = release_dir.join(&filename);
-                let rom_bytes = caliptra_builder::build_firmware_rom(fwid)?;
-                std::fs::write(&bin_path, rom_bytes)?;
+                let bin_path = release_dir.join(crate::revisioned_name(&filename)?);
+                CaliptraBuilder::build_core_rom(*fwid, &bin_path)?;
                 Ok((bin_path, filename))
             })
             .collect();
@@ -834,7 +840,14 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                 if is_release {
                     crate::features::RELEASE_RUNTIME_TEST_FEATURES.to_vec()
                 } else if platform == "fpga" {
-                    crate::features::FPGA_RUNTIME_TEST_FEATURES.to_vec()
+                    let mut features = crate::features::FPGA_RUNTIME_TEST_FEATURES.to_vec();
+                    if crate::hardware_revision()?
+                        == caliptra_mcu_hw_revision::HardwareRevision::Latest
+                    {
+                        features
+                            .extend_from_slice(crate::features::LATEST_FPGA_RUNTIME_TEST_FEATURES);
+                    }
+                    features
                 } else {
                     crate::features::EMULATOR_RUNTIME_TEST_FEATURES.to_vec()
                 }
@@ -1067,10 +1080,14 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     std::fs::copy(&mcu_rom, mcu_rom_preserved.path())?;
     let mcu_rom = mcu_rom_preserved.path().to_path_buf();
 
+    let revision = crate::hardware_revision()?;
+    let latest_rom_features = crate::features::latest_rom_only_test_features(revision, platform);
     let rom_features_to_build: Vec<&str> = separate_features
         .iter()
         .copied()
         .chain(crate::features::ROM_ONLY_TEST_FEATURES.iter().copied())
+        .chain(latest_rom_features.iter().copied())
+        .filter(|feature| crate::features::rom_test_features_supported(revision, feature))
         .collect();
     let feature_roms: Result<Vec<(PathBuf, String)>> = maybe_par_iter(&rom_features_to_build)
         .filter_map(|feature| {
@@ -1090,6 +1107,7 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                     println!("Built feature ROM: {rom_path:?} -> {}", rom_name);
                     Some(Ok((rom_path, rom_name)))
                 }
+                Err(e) if latest_rom_features.contains(feature) => Some(Err(e)),
                 Err(e) => {
                     println!(
                         "Skipping feature ROM for {}: {} (will use generic ROM)",
@@ -1420,7 +1438,7 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
         (false, true) => format!("all-fw-shard-{}.zip", shard_index),
         (false, false) => "all-fw.zip".to_string(),
     };
-    let default_path = crate::target_dir().join(&default_name);
+    let default_path = crate::target_dir().join(crate::revisioned_name(&default_name)?);
     let path = output.map(Path::new).unwrap_or(&default_path);
     println!("Creating ZIP file: {}", path.display());
     let file = std::fs::File::create(path)?;
@@ -1430,6 +1448,12 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
         .unix_permissions(0o644)
         .last_modified_time(zip::DateTime::try_from(chrono::Local::now().naive_local())?);
 
+    add_bytes_to_zip(
+        crate::hardware_provenance()?.as_bytes(),
+        "hardware-provenance.txt",
+        &mut zip,
+        options,
+    )?;
     add_to_zip(
         &caliptra_rom,
         FirmwareBinaries::CALIPTRA_ROM_NAME,
@@ -1638,7 +1662,7 @@ pub fn emulator_build(args: EmulatorBuildArgs) -> Result<()> {
     let emulator_path = build_emulator_with_feature("")?
         .ok_or_else(|| anyhow::anyhow!("Failed to build emulator"))?;
 
-    let default_path = crate::target_dir().join("emulators.zip");
+    let default_path = crate::target_dir().join(crate::revisioned_name("emulators.zip")?);
     let path = output.map(Path::new).unwrap_or(&default_path);
     println!("Creating emulator ZIP file: {}", path.display());
     let file = std::fs::File::create(path)?;
@@ -1649,6 +1673,12 @@ pub fn emulator_build(args: EmulatorBuildArgs) -> Result<()> {
         .last_modified_time(zip::DateTime::try_from(chrono::Local::now().naive_local())?);
 
     println!("Adding {} -> emulator", emulator_path.display());
+    add_bytes_to_zip(
+        crate::hardware_provenance()?.as_bytes(),
+        "hardware-provenance.txt",
+        &mut zip,
+        options,
+    )?;
     add_to_zip(&emulator_path, "emulator", &mut zip, options)?;
 
     zip.finish()?;
@@ -1868,6 +1898,33 @@ fn get_default_pldm_fw_manifest(dev_uuid: &[u8], image: &[u8]) -> FirmwareManife
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_runtimes_are_named_cargo_features() {
+        for (contents, runtime_features) in [
+            (
+                include_str!("../../platforms/emulator/runtime/Cargo.toml"),
+                crate::features::EMULATOR_RUNTIME_TEST_FEATURES,
+            ),
+            (
+                include_str!("../../platforms/emulator/runtime/Cargo.toml"),
+                crate::features::RELEASE_RUNTIME_TEST_FEATURES,
+            ),
+            (
+                include_str!("../../platforms/fpga/runtime/Cargo.toml"),
+                crate::features::FPGA_RUNTIME_TEST_FEATURES,
+            ),
+        ] {
+            let manifest: toml::Value = toml::from_str(contents).unwrap();
+            let features = manifest["features"].as_table().unwrap();
+            for feature in runtime_features {
+                assert!(
+                    features.contains_key(*feature),
+                    "runtime registration must name a Cargo feature: {feature}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn attestation_soc_image_ids_use_distinct_vendor_namespace() {

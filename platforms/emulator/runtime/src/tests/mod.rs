@@ -1,5 +1,8 @@
 // Licensed under the Apache-2.0 license
 
+#[cfg(feature = "test-logging-driver")]
+pub(crate) mod logging_driver_test;
+
 #[cfg(any(feature = "test-log-flash-circular", feature = "test-log-flash-linear",))]
 pub(crate) mod circular_log_test;
 #[cfg(feature = "test-doe-transport-loopback")]
@@ -32,3 +35,5 @@ pub(crate) mod mcu_mbox_driver_loopback_test;
     feature = "test-mcu-mbox-soc-requester-loopback",
 ))]
 pub(crate) mod mcu_mbox_test;
+#[cfg(feature = "test-pmp-rom-patching")]
+pub(crate) mod pmp_rom_patching_test;

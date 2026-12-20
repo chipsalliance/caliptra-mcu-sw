@@ -3,10 +3,9 @@
 //! Caliptra SPDM VDM Client Library
 //!
 //! Provides a high-level typed API for Caliptra VDM commands over SPDM transport.
-//! The `SpdmVdmClient` wraps an `SpdmVdmDriver` and uses `CaliptraSession` and
-//! command APIs for typed request/response handling.
-//!
-//! Also provides validation tooling for integration testing.
+//! The `SpdmVdmClient` wraps any `SpdmVdmDriver` and uses `CaliptraSession` and
+//! command APIs for typed request/response handling without depending on a
+//! specific SPDM stack.
 //!
 //! # Usage
 //!
@@ -16,14 +15,6 @@
 //! let response = client.export_attested_csr(0x0001, 0x0001, &nonce)?;
 //! println!("CSR: {} bytes", response.data_len);
 //! ```
-
-pub mod config;
-pub mod ocp_dev_identity_provision;
-pub mod ocp_dip;
-pub mod validator;
-
-pub use config::TestConfig;
-pub use validator::{all_passed, print_summary, run_all, ValidationResult, ValidationStatus};
 
 // Re-export the command authorizer trait and types from the common crate
 pub use caliptra_mcu_command_auth_challenge_signer::{
@@ -40,7 +31,8 @@ use caliptra_mcu_core_util_host_command_types::attestation::{
     AsymAlgo, EvidenceFormat, GetAttestationResponse, PkiEntitySlot,
 };
 use caliptra_mcu_core_util_host_command_types::certificate::{
-    ExportAttestedCsrResponse, ProvisionIdevCertMode, ProvisionIdevCertResponse,
+    AuthSetCertChainRequest, AuthSetCertChainResponse, ExportAttestedCsrResponse,
+    ProvisionIdevCertMode, ProvisionIdevCertResponse, CERT_CHAIN_DIGEST_SIZE,
 };
 use caliptra_mcu_core_util_host_command_types::debug_unlock::{
     ProdDebugUnlockReqResponse, ProdDebugUnlockTokenRequest, ProdDebugUnlockTokenResponse,
@@ -69,7 +61,8 @@ use caliptra_util_host_commands::api::attestation::{
     caliptra_cmd_get_attestation, caliptra_cmd_get_attestation_formats,
 };
 use caliptra_util_host_commands::api::certificate::{
-    caliptra_cmd_export_attested_csr, caliptra_cmd_provision_idevid_cert,
+    caliptra_cmd_auth_set_cert_chain, caliptra_cmd_export_attested_csr,
+    caliptra_cmd_provision_idevid_cert,
 };
 use caliptra_util_host_commands::api::debug_unlock::{
     caliptra_cmd_prod_debug_unlock_req, caliptra_cmd_prod_debug_unlock_token,
@@ -487,6 +480,33 @@ impl<'a> SpdmVdmClient<'a> {
             .create_session()
             .map_err(|_| CaliptraApiError::SessionError("Failed to create session"))?;
         caliptra_cmd_ocp_lock_set_perma_hek(&mut session, &request)
+    }
+
+    /// Execute `MC_AUTH_SET_CERT_CHAIN` (`0x4D41_5343`, `"MASC"`) via `AuthorizedCommand` (`0x12`).
+    pub fn auth_set_cert_chain(
+        &mut self,
+        pki_entity_slot: u32,
+        algorithm: u32,
+        total_size: u32,
+        expected_sha384: &[u8; CERT_CHAIN_DIGEST_SIZE],
+        auth: AuthorizedCommandData<'_>,
+    ) -> CaliptraResult<AuthSetCertChainResponse> {
+        let request = AuthSetCertChainRequest {
+            pki_entity_slot,
+            algorithm,
+            total_size,
+            expected_sha384: *expected_sha384,
+            metadata: auth.metadata,
+            nonce: *auth.nonce,
+            ecc_pub_x: *auth.ecc_pub_x,
+            ecc_pub_y: *auth.ecc_pub_y,
+            mldsa_pub: *auth.mldsa_pub,
+            sig: auth.sig.clone(),
+        };
+        let mut session = self
+            .create_session()
+            .map_err(|_| CaliptraApiError::SessionError("Failed to create session"))?;
+        caliptra_cmd_auth_set_cert_chain(&mut session, &request)
     }
 
     /// Send an unencoded Caliptra VDM payload for responder-negative validation.

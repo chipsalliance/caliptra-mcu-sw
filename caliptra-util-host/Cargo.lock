@@ -441,7 +441,6 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 [[package]]
 name = "caliptra-api"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 dependencies = [
  "bitflags 2.11.1",
  "caliptra-api-types",
@@ -456,7 +455,6 @@ dependencies = [
 [[package]]
 name = "caliptra-api-types"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 dependencies = [
  "caliptra-image-types",
 ]
@@ -464,17 +462,14 @@ dependencies = [
 [[package]]
 name = "caliptra-emu-types"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 
 [[package]]
 name = "caliptra-error"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 
 [[package]]
 name = "caliptra-image-types"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 dependencies = [
  "caliptra-error",
  "caliptra-lms-types",
@@ -486,7 +481,6 @@ dependencies = [
 [[package]]
 name = "caliptra-lms-types"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 dependencies = [
  "zerocopy",
  "zeroize",
@@ -588,6 +582,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "caliptra-mcu-hw-revision"
+version = "0.1.0"
+
+[[package]]
 name = "caliptra-mcu-mailbox-client"
 version = "0.1.0"
 dependencies = [
@@ -618,8 +616,8 @@ dependencies = [
  "caliptra-api",
  "caliptra-image-types",
  "caliptra-mcu-flash-image",
+ "caliptra-mcu-hw-revision",
  "caliptra-mcu-registers-generated",
- "mcu-caliptra-api",
  "zerocopy",
 ]
 
@@ -669,6 +667,7 @@ dependencies = [
 name = "caliptra-mcu-registers-generated"
 version = "0.1.0"
 dependencies = [
+ "caliptra-mcu-hw-revision",
  "tock-registers",
  "zeroize",
 ]
@@ -690,25 +689,13 @@ dependencies = [
 [[package]]
 name = "caliptra-registers"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 dependencies = [
  "caliptra-registers-latest",
- "caliptra-registers-rev-2-1",
- "caliptra-ureg",
 ]
 
 [[package]]
 name = "caliptra-registers-latest"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
-dependencies = [
- "caliptra-ureg",
-]
-
-[[package]]
-name = "caliptra-registers-rev-2-1"
-version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 dependencies = [
  "caliptra-ureg",
 ]
@@ -728,7 +715,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "caliptra-spdm-vdm-client"
+name = "caliptra-spdm-validator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -738,27 +725,34 @@ dependencies = [
  "caliptra-mcu-debug-unlock-signer",
  "caliptra-mcu-mbox-common",
  "caliptra-spdm-requester",
+ "caliptra-spdm-vdm-client",
  "caliptra-util-host-commands",
- "caliptra-util-host-session",
- "ciborium",
  "clap 4.6.1",
- "coset",
  "getrandom 0.2.17",
  "hex",
  "log",
- "p384",
  "serde",
- "serde_json",
- "sha2",
  "simple_logger",
  "toml 0.8.23",
- "x509-cert",
+]
+
+[[package]]
+name = "caliptra-spdm-vdm-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "caliptra-mcu-command-auth-challenge-signer",
+ "caliptra-mcu-core-util-host-command-types",
+ "caliptra-mcu-core-util-host-transport",
+ "caliptra-mcu-debug-unlock-signer",
+ "caliptra-mcu-mbox-common",
+ "caliptra-util-host-commands",
+ "caliptra-util-host-session",
 ]
 
 [[package]]
 name = "caliptra-ureg"
 version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-sw?rev=6ca0439d3d1f0b31d45e57863618c23b5e513fa8#6ca0439d3d1f0b31d45e57863618c23b5e513fa8"
 
 [[package]]
 name = "caliptra-util-host"
@@ -1968,13 +1962,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mcu-caliptra-api"
-version = "0.1.0"
-dependencies = [
- "zerocopy",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2117,6 +2104,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "ocp-dev-identity-provision"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "caliptra-mcu-core-util-host-command-types",
+ "caliptra-spdm-requester",
+ "caliptra-spdm-vdm-client",
+ "ciborium",
+ "clap 4.6.1",
+ "coset",
+ "getrandom 0.2.17",
+ "hex",
+ "log",
+ "p384",
+ "serde_json",
+ "sha2",
+ "simple_logger",
+ "x509-cert",
 ]
 
 [[package]]
@@ -2619,6 +2627,17 @@ dependencies = [
  "quote",
  "string_morph",
  "syn 1.0.109",
+]
+
+[[package]]
+name = "spdm-test-session-retention"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "caliptra-spdm-requester",
+ "clap 4.6.1",
+ "log",
+ "simple_logger",
 ]
 
 [[package]]

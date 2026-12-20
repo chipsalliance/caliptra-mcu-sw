@@ -2,6 +2,7 @@
 
 pub mod caliptra_util_host_validator;
 pub mod doe_discovery;
+pub mod doe_spdm_session_retention;
 pub mod doe_transport_loopback;
 pub mod doe_user_loopback;
 pub mod emulator_mcu_mailbox_test;

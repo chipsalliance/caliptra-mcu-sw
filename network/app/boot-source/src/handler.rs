@@ -95,7 +95,7 @@ pub fn send_error<'a, M: NetworkMailbox<'a>>(
 /// the main loop. This avoids blocking inside a mailbox callback where
 /// the emulator cannot process ethernet RX.
 pub fn handle_initiate_boot_start(data: &[u8], ip_version: IpVersion) -> Result<()> {
-    let _req: &InitiateBootRequest = match parse_fixed(data) {
+    let (_req, _source_specific) = match InitiateBootRequest::parse_from(data) {
         Some(req) => req,
         None => return Err(NetworkMboxError::InvalidArgument),
     };
@@ -120,7 +120,7 @@ pub fn handle_initiate_boot<'a, M: NetworkMailbox<'a>>(
     toc: &mut Toc,
     dhcp_result: &mut Option<network::DhcpResult>,
 ) -> Result<()> {
-    let _req: &InitiateBootRequest = match parse_fixed(data) {
+    let (_req, _source_specific) = match InitiateBootRequest::parse_from(data) {
         Some(req) => req,
         None => {
             return send_error(
@@ -306,7 +306,7 @@ pub fn handle_chunk_ack<'a, M: NetworkMailbox<'a>>(
     let o = offset.get();
 
     // Read available data from the TFTP buffer.
-    let mut chunk_buf = [0u8; 4096];
+    let mut chunk_buf = [0u8; MAX_IMAGE_CHUNK_SIZE];
     let chunk_max = max_chunk_size.min(chunk_buf.len());
     let chunk_len = network::take_tftp_chunk(&mut chunk_buf[..chunk_max]);
 
@@ -360,7 +360,7 @@ pub fn send_next_chunk<'a, M: NetworkMailbox<'a>>(
     let s = seq.get();
     let o = offset.get();
 
-    let mut chunk_buf = [0u8; 4096];
+    let mut chunk_buf = [0u8; MAX_IMAGE_CHUNK_SIZE];
     let chunk_max = max_chunk_size.min(chunk_buf.len());
     let chunk_len = network::take_tftp_chunk(&mut chunk_buf[..chunk_max]);
 

@@ -19,14 +19,47 @@ use crate::{
     RomEnv, RomParameters, MCU_MEMORY_MAP,
 };
 use caliptra_api_types::{DeviceLifecycle, SecurityState};
+use caliptra_cfi_lib::{cfi_assert, cfi_assert_bool, cfi_launder};
 use caliptra_mcu_error::McuError;
 use caliptra_mcu_romtime::{McuBootMilestones, McuRomBootStatus};
 use core::ops::Deref;
 
 pub struct WarmBoot {}
 
+#[cfg(hw_capability = "mci-boot-fsm-error")]
+#[cold]
+fn report_mci_boot_fsm_error(env: &mut RomEnv, params: &mut RomParameters) -> ! {
+    use caliptra_mcu_ocp::protocol::device_status::RecoveryReasonCode;
+
+    caliptra_mcu_romtime::println!("[mcu-rom] MCI boot FSM error");
+    env.mci.disable_wdt();
+
+    let reason = RecoveryReasonCode::GenericHardwareError;
+    match params.recovery_interface {
+        crate::RecoveryInterface::I3c => {
+            // Populate OCP status CSRs before connecting the I3C PHY to the bus.
+            let straps = env.straps.deref();
+            let i3c = if straps.active_i3c == 1 {
+                &env.i3c1
+            } else {
+                &env.i3c
+            };
+            i3c.report_boot_failure(reason);
+            crate::i3c::configure_active(&mut env.i3c, &mut env.i3c1, straps, params, true);
+        }
+        crate::RecoveryInterface::Usb =>
+        {
+            #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+            if let Some(usb) = params.usb.take() {
+                crate::recovery::usb::report_boot_failure(usb, reason);
+            }
+        }
+    }
+    loop {}
+}
+
 impl BootFlow for WarmBoot {
-    fn run(env: &mut RomEnv, params: RomParameters) -> ! {
+    fn run(env: &mut RomEnv, #[allow(unused_mut)] mut params: RomParameters) -> ! {
         crate::call_hook(params.hooks, |h| h.pre_warm_boot());
         env.mci
             .reset_flow_milestones(McuBootMilestones::ROM_STARTED.into());
@@ -34,32 +67,51 @@ impl BootFlow for WarmBoot {
             .set_flow_checkpoint(McuRomBootStatus::WarmResetFlowStarted.into());
         caliptra_mcu_romtime::println!("[mcu-rom] Starting warm boot flow");
 
+        #[cfg(hw_capability = "mci-boot-fsm-error")]
+        if env.mci.hw_error_fatal_fsm_error() {
+            report_mci_boot_fsm_error(env, &mut params);
+        }
+
         // Create local references to minimize code changes
         let mci = &env.mci;
         let soc = &env.soc;
         let straps = env.straps.deref();
 
         caliptra_mcu_romtime::println!("[mcu-rom] Initializing I3C");
-        if straps.active_i3c == 1 {
-            caliptra_mcu_romtime::println!("[mcu-rom] Initializing I3C1 (active)");
-            env.i3c1.configure(crate::I3cConfig {
-                static_addr: straps.i3c1_static_addr,
-                recovery_enabled: false,
-                dcr: crate::i3c::MCTP_DCR,
-                timings: params.i3c1_timings.unwrap_or_default(),
-            });
-            env.i3c1.disable_recovery();
-        } else {
-            env.i3c.configure(crate::I3cConfig {
-                static_addr: straps.i3c_static_addr,
-                recovery_enabled: false,
-                dcr: crate::i3c::MCTP_DCR,
-                timings: params.i3c_timings.unwrap_or_default(),
-            });
-            env.i3c.disable_recovery();
-        }
+        crate::i3c::configure_active(&mut env.i3c, &mut env.i3c1, straps, &params, false)
+            .disable_recovery();
         mci.set_flow_checkpoint(McuRomBootStatus::I3cInitialized.into());
 
+        #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+        if let Err(err) = crate::recovery::usb::validate(&params, mci) {
+            caliptra_mcu_romtime::println!(
+                "[mcu-rom] Invalid USB recovery configuration: {}",
+                caliptra_mcu_romtime::HexWord(err.into())
+            );
+            crate::fatal_error(err);
+        }
+
+        #[cfg(hw_capability = "recovery-interface-select")]
+        if let Err(err) = params
+            .recovery_interface
+            .configure(&mci.registers.mci_reg_hw_capabilities)
+        {
+            caliptra_mcu_romtime::println!(
+                "[mcu-rom] Recovery interface selection failed: {}",
+                caliptra_mcu_romtime::HexWord(err.into())
+            );
+            crate::fatal_error(err);
+        }
+        #[cfg(all(hw_rev = "latest", feature = "usb-recovery"))]
+        if let Some(usb) = params.usb.as_ref() {
+            crate::recovery::usb::finish(usb.registers, false);
+        }
+
+        #[cfg(hw_capability = "recovery-interface-select")]
+        caliptra_mcu_romtime::println!(
+            "[mcu-rom] Caliptra recovery interface: {:?}",
+            params.recovery_interface
+        );
         caliptra_mcu_romtime::println!("[mcu-rom] Setting Caliptra boot go");
         crate::call_hook(params.hooks, |h| h.pre_caliptra_boot());
         mci.caliptra_boot_go();
@@ -136,13 +188,24 @@ impl BootFlow for WarmBoot {
         mci.set_flow_checkpoint(McuRomBootStatus::SsConfigDoneSet.into());
 
         // Verify that SS_CONFIG_DONE_STICKY and SS_CONFIG_DONE are actually set
-        if !mci.is_ss_config_done_sticky() || !mci.is_ss_config_done() {
+        if cfi_launder(!mci.is_ss_config_done_sticky()) {
+            caliptra_mcu_romtime::println!("[mcu-rom] SS_CONFIG_DONE verification failed");
             fatal_error(McuError::ROM_SOC_SS_CONFIG_DONE_VERIFY_FAILED);
         }
+        if cfi_launder(!mci.is_ss_config_done()) {
+            caliptra_mcu_romtime::println!("[mcu-rom] SS_CONFIG_DONE verification failed");
+            fatal_error(McuError::ROM_SOC_SS_CONFIG_DONE_VERIFY_FAILED);
+        }
+        cfi_assert!(mci.is_ss_config_done_sticky());
+        cfi_assert!(mci.is_ss_config_done());
 
         // Verify MCU mailbox AXI users haven't been tampered with after locking
         caliptra_mcu_romtime::println!("[mcu-rom] Verifying MCU mailbox AXI users");
-        if let Err(err) = verify_mcu_mbox_axi_users(mci, &mcu_mbox_config) {
+        let result = verify_mcu_mbox_axi_users(mci, &mcu_mbox_config);
+        if cfi_launder(result.is_ok()) {
+            cfi_assert!(result.is_ok());
+        } else if let Err(err) = result {
+            caliptra_mcu_romtime::println!("[mcu-rom] MCU mailbox AXI user verification failed");
             fatal_error(err);
         }
         mci.set_flow_checkpoint(McuRomBootStatus::McuMboxAxiUsersVerified.into());

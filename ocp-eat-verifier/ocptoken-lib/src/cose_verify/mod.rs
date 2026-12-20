@@ -43,6 +43,10 @@ pub enum CoseSign1Error {
     #[error("Unsupported algorithm: {0}")]
     UnsupportedAlgorithm(String),
 
+    /// The certificate key is unsupported or does not match the protected algorithm.
+    #[error("Unsupported signing key: {0}")]
+    UnsupportedKey(String),
+
     /// X.509 certificate parsing failed.
     #[error("Certificate error: {0}")]
     CertificateError(String),

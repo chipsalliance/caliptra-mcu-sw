@@ -25,10 +25,8 @@ use caliptra_image_gen::{
 use caliptra_image_types::{
     FwVerificationPqcKeyType, ImageBundle, ImageManifest, ImageRevision, IMAGE_MANIFEST_BYTE_SIZE,
 };
-use caliptra_mcu_flash_image::{
-    MCU_RT_IDENTIFIER, OWNER_MEASUREMENT_POLICY_IDENTIFIER, O_AUTH_KEY_ID, V_AUTH_KEY_ID,
-};
-use cargo_metadata::MetadataCommand;
+pub use caliptra_mcu_flash_image::MCU_RT_IDENTIFIER;
+use caliptra_mcu_flash_image::{OWNER_MEASUREMENT_POLICY_IDENTIFIER, O_AUTH_KEY_ID, V_AUTH_KEY_ID};
 use hex::ToHex;
 use std::{
     collections::HashSet,
@@ -40,6 +38,30 @@ use std::{
 use zerocopy::{transmute, FromBytes, IntoBytes};
 
 const DEFAULT_PQC_KEY_TYPE: FwVerificationPqcKeyType = FwVerificationPqcKeyType::LMS;
+
+/// The largest MCU runtime image the default FPGA configuration stages.
+const FPGA_MAX_MCU_FW_SIZE: u64 = 0x3EC00;
+
+/// The default FPGA MCU staging address: the end of the external staging SRAM window, less
+/// `FPGA_MAX_MCU_FW_SIZE`. The window excludes the ROM patch blob at the end of the SRAM, so a
+/// staged image cannot overwrite it.
+const FPGA_MCU_STAGING_ADDR: u64 = {
+    let map = &caliptra_mcu_config_fpga::FPGA_MEMORY_MAP;
+    let start = map.staging_sram_offset as u64;
+    let end = start + map.staging_sram_size as u64;
+    assert!(end - start >= FPGA_MAX_MCU_FW_SIZE);
+    end - FPGA_MAX_MCU_FW_SIZE
+};
+
+/// Maximum valid MCU Runtime SVN encoded in the MCU Runtime IME `flags[23:16]`.
+pub const MAX_MCU_RUNTIME_SVN: u32 = 128;
+const MCU_RUNTIME_SVN_SHIFT: u32 = 16;
+const MCU_RUNTIME_SVN_MASK: u32 = 0xFF;
+
+/// Extracts the MCU Runtime SVN encoded in `ImageMetadataFlags` bits `[23:16]`.
+pub const fn mcu_runtime_svn_from_flags(flags: u32) -> u32 {
+    (flags >> MCU_RUNTIME_SVN_SHIFT) & MCU_RUNTIME_SVN_MASK
+}
 
 /// Default SHA-384 test vendor authorization-key digest, derived from
 /// label "caliptra-mcu-test-vendor-authorization-keys".
@@ -134,6 +156,7 @@ pub struct CaliptraBuilder {
     owner_soc_images: Option<Vec<ImageCfg>>,
     mcu_image_cfg: Option<ImageCfg>,
     soc_manifest_svn: Option<u32>,
+    mcu_runtime_svn: Option<u32>,
     owner_manifest_svn: Option<u32>,
     target_dir: Option<PathBuf>,
     vendor: String,
@@ -169,6 +192,7 @@ impl CaliptraBuilder {
             owner_soc_images: args.owner_soc_images.clone(),
             mcu_image_cfg: args.mcu_image_cfg.clone(),
             soc_manifest_svn: args.soc_manifest_svn,
+            mcu_runtime_svn: args.mcu_runtime_svn,
             owner_manifest_svn: args.owner_manifest_svn,
             target_dir: args.target_dir.clone(),
             vendor: args
@@ -675,6 +699,11 @@ impl CaliptraBuilder {
         Ok(self.owner_auth_manifest.clone().unwrap())
     }
 
+    pub fn set_mcu_runtime_svn(&mut self, svn: Option<u32>) {
+        self.mcu_runtime_svn = svn;
+        self.soc_manifest = None;
+    }
+
     pub fn replace_manifest_config(
         &mut self,
         metadata: Vec<ImageCfg>,
@@ -699,6 +728,31 @@ impl CaliptraBuilder {
         Ok(self.vendor_pk_hash.as_ref().unwrap())
     }
 
+    fn encode_mcu_runtime_svn_for_revision(
+        flags: &mut ImageMetadataFlags,
+        svn: Option<u32>,
+        revision: caliptra_mcu_hw_revision::HardwareRevision,
+    ) -> Result<()> {
+        if let Some(svn) = svn {
+            if !revision.supports(caliptra_mcu_hw_revision::Capability::McuRtSvnFuse) {
+                bail!(
+                    "MCU runtime SVN is not supported on hardware revision {}",
+                    revision
+                );
+            }
+            if svn > MAX_MCU_RUNTIME_SVN {
+                bail!(
+                    "MCU runtime SVN {} exceeds maximum {}",
+                    svn,
+                    MAX_MCU_RUNTIME_SVN
+                );
+            }
+            flags.0 = (flags.0 & !(MCU_RUNTIME_SVN_MASK << MCU_RUNTIME_SVN_SHIFT))
+                | ((svn & MCU_RUNTIME_SVN_MASK) << MCU_RUNTIME_SVN_SHIFT);
+        }
+        Ok(())
+    }
+
     fn get_mcu_manifest_metadata(
         &self,
         runtime_path: &PathBuf,
@@ -718,13 +772,8 @@ impl CaliptraBuilder {
             // Default MCU image configuration with valid addresses and exec_bit
             // exec_bit must be >= 2 (bits 0 and 1 are reserved by Caliptra)
             let (staging_addr, load_addr) = if self.fpga {
-                // FPGA: use external staging SRAM
-                let staging_memory_map: u64 = 0xB00C_0000;
-                let staging_memory_size: u64 = 0x0004_0000; // 256 KB
-                let max_mcu_fw_size: u64 = 0x3EC00;
-                let staging = staging_memory_map + staging_memory_size - max_mcu_fw_size;
                 let load = caliptra_mcu_config_fpga::FPGA_MEMORY_MAP.sram_offset as u64;
-                (staging, load)
+                (FPGA_MCU_STAGING_ADDR, load)
             } else {
                 // Emulator: staging uses Caliptra's External Test SRAM (0x8000_0000)
                 // which is shared with the MCU's External SRAM (0xB00C_0000) via events.
@@ -749,6 +798,11 @@ impl CaliptraBuilder {
             }
         };
         flags.set_exec_bit(cfg.exec_bit);
+        Self::encode_mcu_runtime_svn_for_revision(
+            &mut flags,
+            self.mcu_runtime_svn,
+            crate::hardware_revision()?,
+        )?;
 
         Ok(AuthManifestImageMetadata {
             fw_id: cfg.image_id,
@@ -830,22 +884,13 @@ impl CaliptraBuilder {
         )
     }
 
-    fn caliptra_version() -> Option<String> {
-        let metadata = MetadataCommand::new().exec().unwrap();
-        if let Some(caliptra) = metadata
-            .packages
-            .iter()
-            .find(|p| *p.name == "caliptra-builder")
-        {
-            if let Some(source) = caliptra.source.as_ref() {
-                if source.repr.starts_with("git") && source.repr.contains('#') {
-                    // If the source is a git repository, we can extract the commit hash
-                    return source.repr.split('#').next_back().map(|s| s.to_string());
-                }
-            }
+    fn caliptra_version() -> Result<Option<String>> {
+        let revision = crate::caliptra_source_revision()?;
+        if !crate::caliptra_source_changes()?.is_empty() {
+            println!("Caliptra checkout has local changes; disabling firmware caches");
+            return Ok(None);
         }
-        println!("Could not determine Caliptra version from Cargo metadata, local checkout?");
-        None
+        Ok(Some(revision))
     }
 
     fn compile_caliptra_rom_cached(fpga: bool) -> Result<PathBuf> {
@@ -854,8 +899,9 @@ impl CaliptraBuilder {
         }
 
         let platform = if fpga { "fpga" } else { "emulator" };
-        if let Some(version) = Self::caliptra_version() {
-            let path = target_dir().join(format!("caliptra-rom-{}-{}.bin", version, platform));
+        if let Some(version) = Self::caliptra_version()? {
+            let path =
+                Self::hardware_cache_path(&format!("caliptra-rom-{}-{}.bin", version, platform))?;
             if path.exists() {
                 println!("Using cached Caliptra ROM at {:?}", path);
                 return Ok(path);
@@ -874,17 +920,18 @@ impl CaliptraBuilder {
     }
 
     fn compile_caliptra_rom_current_uncached(fpga: bool) -> Result<PathBuf> {
-        let path = target_dir().join("caliptra-rom.bin");
-        let rom_bytes = if fpga {
-            caliptra_builder::build_firmware_rom(
-                &caliptra_builder::firmware::ROM_FPGA_WITH_UART,
-                // TODO: use &caliptra_builder::firmware::ROM_FPGA_WITH_UART_SS,
-            )?
+        let path = Self::hardware_cache_path("caliptra-rom.bin")?;
+        if fpga {
+            Self::build_core_rom(caliptra_builder::firmware::ROM_FPGA_WITH_UART, &path)?;
+        } else if matches!(
+            caliptra_builder::get_ci_rom_version(),
+            caliptra_builder::CiRomVersion::Latest
+        ) {
+            Self::build_core_rom(*caliptra_builder::firmware::rom_from_env(), &path)?;
         } else {
-            caliptra_builder::rom_for_fw_integration_tests()?.to_vec()
+            std::fs::write(&path, caliptra_builder::rom_for_fw_integration_tests()?)?;
             // TODO: use caliptra_builder::ss_rom_for_fw_integration_tests()?.to_vec()
-        };
-        std::fs::write(&path, rom_bytes)?;
+        }
         Ok(path)
     }
 
@@ -894,7 +941,8 @@ impl CaliptraBuilder {
             |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
             "_",
         );
-        let path = target_dir().join(format!("caliptra-rom-{}-{}.bin", cache_key, platform));
+        let path =
+            Self::hardware_cache_path(&format!("caliptra-rom-{}-{}.bin", cache_key, platform))?;
         if path.exists() {
             println!("Using cached Caliptra ROM at {:?}", path);
             return Ok(path);
@@ -912,6 +960,7 @@ impl CaliptraBuilder {
         );
         let build_dir = target_dir()
             .join("caliptra-rom-build")
+            .join(crate::hardware_revision()?.directory())
             .join(cache_key)
             .join(if fpga { "fpga" } else { "emulator" });
         let src_dir = build_dir.join("src");
@@ -972,6 +1021,10 @@ fn main() -> Result<()> {
         // build vendored OpenSSL leak it to cc as a bogus -D flag. Strip both
         // here so the helper build starts from a clean flag environment.
         let status = Command::new("cargo")
+            .env(
+                caliptra_mcu_hw_revision::ENV,
+                crate::hardware_revision()?.as_str(),
+            )
             .args([
                 "run",
                 "--quiet",
@@ -1006,17 +1059,17 @@ fn main() -> Result<()> {
     ) -> Result<(PathBuf, String)> {
         let platform = if fpga { "fpga" } else { "emulator" };
         let ocp_lock_suffix = if ocp_lock { "-ocp-lock" } else { "" };
-        if let Some(version) = Self::caliptra_version() {
+        if let Some(version) = Self::caliptra_version()? {
             let svn_or_default = svn.unwrap_or_default();
             let key_str = if use_second_key { "key2" } else { "key1" };
             let pqc_key_str = match pqc_key_type {
                 FwVerificationPqcKeyType::LMS => "lms",
                 FwVerificationPqcKeyType::MLDSA => "mldsa",
             };
-            let path = target_dir().join(format!(
+            let path = Self::hardware_cache_path(&format!(
                 "caliptra-fw-bundle-{}-{}{}-{}-{}-{}.bin",
                 version, platform, ocp_lock_suffix, svn_or_default, key_str, pqc_key_str
-            ));
+            ))?;
             if path.exists() {
                 println!("Using cached Caliptra FW bundle at {:?}", path);
                 return Self::parse_fw_bundle(path);
@@ -1164,56 +1217,99 @@ fn main() -> Result<()> {
         pqc_key_type: FwVerificationPqcKeyType,
         use_second_key: bool,
     ) -> Result<(PathBuf, String)> {
-        let opts = caliptra_builder::ImageOptions {
-            pqc_key_type,
-            fw_svn: svn.unwrap_or(0) as u32,
-            vendor_config: if use_second_key {
-                caliptra_image_fake_keys::VENDOR_CONFIG_KEY_1
-            } else {
-                caliptra_image_fake_keys::VENDOR_CONFIG_KEY_0
-            },
-            ..Default::default()
-        };
-
-        let bundle = if fpga {
-            let app = if ocp_lock {
-                &caliptra_builder::firmware::APP_WITH_UART_OCP_LOCK_FPGA
-            } else {
-                &caliptra_builder::firmware::APP_WITH_UART_FPGA
-            };
-            caliptra_builder::build_and_sign_image(
-                &caliptra_builder::firmware::FMC_FPGA_WITH_UART,
-                app,
-                opts,
-            )?
-        } else {
-            let app = if ocp_lock {
-                &caliptra_builder::firmware::APP_WITH_UART_OCP_LOCK
-            } else {
-                &caliptra_builder::firmware::APP_WITH_UART
-            };
-            caliptra_builder::build_and_sign_image(
-                &caliptra_builder::firmware::FMC_WITH_UART,
-                app,
-                opts,
-            )?
-        };
-        let fw_bytes = bundle.to_bytes()?;
         let platform = if fpga { "fpga" } else { "emulator" };
         let ocp_lock_suffix = if ocp_lock { "-ocp-lock" } else { "" };
-        let version = Self::caliptra_version().unwrap_or("no_version".to_string());
+        let version = Self::caliptra_version()?.unwrap_or("no_version".to_string());
         let svn_or_default = svn.unwrap_or_default();
         let key_str = if use_second_key { "key2" } else { "key1" };
         let pqc_key_str = match pqc_key_type {
             FwVerificationPqcKeyType::LMS => "lms",
             FwVerificationPqcKeyType::MLDSA => "mldsa",
         };
-        let path = target_dir().join(format!(
+        let path = Self::hardware_cache_path(&format!(
             "caliptra-fw-bundle-{}-{}{}-{}-{}-{}.bin",
             version, platform, ocp_lock_suffix, svn_or_default, key_str, pqc_key_str
-        ));
-        std::fs::write(&path, fw_bytes)?;
-        Ok((path, Self::vendor_pk_hash_str(bundle.manifest)?))
+        ))?;
+        Self::core_build_command()?
+            .arg("firmware")
+            .arg(&path)
+            .args([
+                fpga.to_string(),
+                ocp_lock.to_string(),
+                svn_or_default.to_string(),
+                pqc_key_str.to_string(),
+                use_second_key.to_string(),
+            ])
+            .status()
+            .context("Failed to run Caliptra firmware helper")
+            .and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    bail!("Caliptra firmware helper failed: {status}")
+                }
+            })?;
+        let fw_bytes = std::fs::read(&path)?;
+        let (manifest, _) = ImageManifest::ref_from_prefix(&fw_bytes)
+            .map_err(|error| anyhow::anyhow!("Invalid Caliptra firmware manifest: {error}"))?;
+        Ok((path, Self::vendor_pk_hash_str(*manifest)?))
+    }
+
+    fn core_build_command() -> Result<Command> {
+        crate::caliptra_source_revision()?;
+        Ok(Self::core_build_command_for_revision(
+            crate::hardware_revision()?,
+        ))
+    }
+
+    fn core_build_command_for_revision(
+        revision: caliptra_mcu_hw_revision::HardwareRevision,
+    ) -> Command {
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(&*crate::PROJECT_ROOT)
+            .env(caliptra_mcu_hw_revision::ENV, revision.as_str())
+            .args([
+                "run",
+                "--quiet",
+                "-p",
+                "caliptra-mcu-builder",
+                "--bin",
+                "caliptra-mcu-core-build",
+                "--",
+            ]);
+        command
+    }
+
+    pub(crate) fn build_core_rom(id: caliptra_builder::FwId<'static>, path: &Path) -> Result<()> {
+        let index = caliptra_builder::firmware::REGISTERED_FW
+            .iter()
+            .position(|registered| **registered == id)
+            .ok_or_else(|| anyhow::anyhow!("Unregistered core firmware ID: {id:?}"))?;
+        let status = Self::core_build_command()?
+            .arg("rom")
+            .arg(path)
+            .arg(index.to_string())
+            .status()
+            .context("Failed to run Caliptra ROM helper")?;
+        if !status.success() {
+            bail!("Caliptra ROM helper failed: {status}");
+        }
+        Ok(())
+    }
+
+    fn hardware_cache_path(name: &str) -> Result<PathBuf> {
+        Ok(Self::cache_path_for_revision(
+            crate::hardware_revision()?,
+            name,
+        ))
+    }
+
+    fn cache_path_for_revision(
+        revision: caliptra_mcu_hw_revision::HardwareRevision,
+        name: &str,
+    ) -> PathBuf {
+        target_dir().join(revision.cache_name(name))
     }
 
     pub fn create_auth_manifest_with_metadata(
@@ -1662,6 +1758,69 @@ impl FromStr for ImageCfg {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_core_cache_version_tracks_the_actual_checkout() {
+        let output = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(crate::caliptra_sw_workspace_root())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let revision = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        assert_eq!(crate::caliptra_source_revision().unwrap(), revision);
+        let expected = crate::caliptra_source_changes()
+            .unwrap()
+            .is_empty()
+            .then_some(revision);
+        assert_eq!(
+            super::CaliptraBuilder::caliptra_version().unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn core_build_process_explicitly_selects_hardware() {
+        use caliptra_mcu_hw_revision::HardwareRevision::{Latest, V2_1};
+        for revision in [V2_1, Latest] {
+            let command = super::CaliptraBuilder::core_build_command_for_revision(revision);
+            assert!(command.get_envs().any(|(key, value)| {
+                key == caliptra_mcu_hw_revision::ENV
+                    && value == Some(std::ffi::OsStr::new(revision.as_str()))
+            }));
+        }
+    }
+
+    #[test]
+    fn hardware_revision_cache_paths_do_not_alias() {
+        use caliptra_mcu_hw_revision::HardwareRevision::{Latest, V2_1};
+        for name in [
+            "caliptra-rom-source-emulator.bin",
+            "caliptra-rom-rom-2_1_2-fpga.bin",
+            "caliptra-fw-bundle-source-emulator-0-key1-lms.bin",
+        ] {
+            let stable = super::CaliptraBuilder::cache_path_for_revision(V2_1, name);
+            let latest = super::CaliptraBuilder::cache_path_for_revision(Latest, name);
+            assert_ne!(stable, latest);
+            assert_ne!(stable, crate::target_dir().join(name));
+            assert_eq!(
+                stable,
+                super::CaliptraBuilder::cache_path_for_revision(V2_1, name)
+            );
+            assert!(stable
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("rev_2_1-"));
+            assert!(latest
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("latest-"));
+        }
+    }
+
     use super::*;
     use caliptra_auth_man_types::OWNER_AUTH_MANIFEST_MARKER;
     use tempfile::tempdir;
@@ -2174,6 +2333,72 @@ mod tests {
         );
         assert_eq!(req.requests.vendor_imc_signatures.digest_sha384.len(), 96);
         assert_eq!(req.requests.owner_imc_signatures.digest_sha384.len(), 96);
+    }
+
+    #[test]
+    fn test_mcu_runtime_svn_flag_encoding_and_validation() {
+        use caliptra_mcu_hw_revision::HardwareRevision::{Latest, V2_1};
+
+        for svn in [0, 1, 42, MAX_MCU_RUNTIME_SVN] {
+            let mut flags = ImageMetadataFlags(0);
+            flags.set_image_source(1);
+            flags.set_exec_bit(5);
+            CaliptraBuilder::encode_mcu_runtime_svn_for_revision(&mut flags, Some(svn), Latest)
+                .unwrap();
+            assert_eq!(flags.image_source(), 1);
+            assert_eq!(flags.exec_bit(), 5);
+            assert_eq!(mcu_runtime_svn_from_flags(flags.0), svn);
+            assert_eq!(flags.0 & !(0xFF << 16), (5 << 8) | 1);
+        }
+
+        let mut flags = ImageMetadataFlags(0);
+        let err = CaliptraBuilder::encode_mcu_runtime_svn_for_revision(
+            &mut flags,
+            Some(MAX_MCU_RUNTIME_SVN + 1),
+            Latest,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
+
+        CaliptraBuilder::encode_mcu_runtime_svn_for_revision(&mut flags, None, V2_1).unwrap();
+        let err = CaliptraBuilder::encode_mcu_runtime_svn_for_revision(&mut flags, Some(0), V2_1)
+            .unwrap_err();
+        assert!(err.to_string().contains("not supported"));
+    }
+
+    #[test]
+    fn test_unsigned_auth_manifest_encodes_independent_mcu_runtime_svn() {
+        let directory = tempdir().unwrap();
+        let firmware = directory.path().join("mcu.bin");
+        std::fs::write(&firmware, b"mcu runtime svn test firmware").unwrap();
+
+        let revision = crate::hardware_revision().unwrap();
+        let mcu_svn = revision
+            .supports(caliptra_mcu_hw_revision::Capability::McuRtSvnFuse)
+            .then_some(42);
+        let mut builder = CaliptraBuilder::new(&crate::CaliptraBuildArgs {
+            mcu_firmware: Some(firmware),
+            soc_manifest_svn: Some(7),
+            mcu_runtime_svn: mcu_svn,
+            target_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        });
+        let manifest_path = directory.path().join("mcu-svn-manifest.bin");
+        let (path, _) = builder
+            .get_unsigned_auth_manifest(manifest_path.to_str(), None)
+            .unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let manifest = AuthorizationManifest::read_from_bytes(&bytes).unwrap();
+        assert_eq!(manifest.preamble.svn, 7);
+        let mcu_ime = manifest.image_metadata_col.image_metadata_list
+            [..manifest.image_metadata_col.entry_count as usize]
+            .iter()
+            .find(|entry| entry.fw_id == MCU_RT_IDENTIFIER)
+            .unwrap();
+        assert_eq!(
+            mcu_runtime_svn_from_flags(mcu_ime.flags),
+            mcu_svn.unwrap_or(0)
+        );
     }
 
     #[test]

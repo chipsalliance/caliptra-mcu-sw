@@ -120,6 +120,10 @@ pub struct LdArgs {
 /// Arguments required for commands which execute the build step of the bundle process.
 #[derive(Args, Default, Debug, Clone)]
 pub struct BuildArgs {
+    /// Explicit binary output path for a single-target build.
+    #[arg(skip)]
+    pub binary_output: Option<PathBuf>,
+
     /// If specified the objcopy binary to use.  If not specified the bundler will attempt to use
     /// `llvm-objcopy` from the rustc compiler.
     #[arg(long, env = "OBJCOPY")]
@@ -129,6 +133,16 @@ pub struct BuildArgs {
     /// Multiple features can be specified as follows: `feature_a,feature_b,etc...`.
     #[arg(long)]
     pub rom_features: Option<String>,
+
+    /// A `--cfg` option to add to the rustflags of the ROM build, for example `rom_patch_demo`.
+    /// Can be given more than once.
+    #[arg(long)]
+    pub rom_cfg: Vec<String>,
+
+    /// Pin a ROM with Cargo features `noinline` for ROM patching, as the default ROM always is
+    /// (see `rom_patching::pinned`).
+    #[arg(long)]
+    pub rom_patchable: bool,
 
     /// If specified the features to enable for the runtime binaries (kernel and apps) being
     /// compiled.  Multiple features can be specified as follows: `feature_a,feature_b,etc...`.

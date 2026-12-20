@@ -134,13 +134,27 @@ impl<U: UsbDeviceDriver, V: VendorHandler> ImageProvider for OcpImageProvider<'_
     }
 
     fn next_bytes(&mut self, data: &mut [u8]) -> Result<(), ()> {
-        match self.active_region.as_ref().ok_or(())? {
+        let active_region = self.active_region.as_ref().ok_or(())?;
+        if data.len() > self.image_size - self.bytes_read {
+            caliptra_mcu_romtime::println!("[mcu-rom] OCP recovery read exceeds remaining image");
+            return Err(());
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        match active_region {
             ActiveRegion::Indirect => {
                 let region = self.state_machine.recovery_cms_region().ok_or(())?;
                 match region {
                     RecoveryCmsRegion::Indirect(r) => {
                         let n = r.device_read(self.bytes_read as u32, data);
                         self.bytes_read += n;
+                        if n != data.len() {
+                            caliptra_mcu_romtime::println!(
+                                "[mcu-rom] OCP recovery ended before read was complete"
+                            );
+                            return Err(());
+                        }
                         Ok(())
                     }
                     RecoveryCmsRegion::Fifo(_) => Err(()),
@@ -176,7 +190,12 @@ impl<U: UsbDeviceDriver, V: VendorHandler> ImageProvider for OcpImageProvider<'_
                             // host writes instead of overflowing.
                             match self.next_action()? {
                                 RecoveryAction::ActivateRecoveryImage => {
-                                    self.bytes_read = self.image_size;
+                                    if self.bytes_read != self.image_size {
+                                        caliptra_mcu_romtime::println!(
+                                            "[mcu-rom] OCP recovery activated before image was complete"
+                                        );
+                                        return Err(());
+                                    }
                                     activation_received = true;
                                 }
                                 _ => {

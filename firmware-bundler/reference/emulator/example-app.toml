@@ -15,7 +15,7 @@ storage_size = 0x1000
 
 [platform.rom]
 offset = 0x8000_0000
-size = 0x1_0000
+size = 0x2_0000
 
 [platform.runtime_memory]
 sram = { offset = 0x4000_0000, size = 0x8_0000 }
@@ -27,6 +27,13 @@ size = 0x3C00
 [platform.handoff]
 offset = 0x50003C00
 size = 1024
+
+# The `.patch_funcs` window in the MCI ROM Patch SRAM (MCI base 0x2100_0000 +
+# patch SRAM offset 0x20_0000 + 0x48) used for ROM replacement functions.
+# It takes the rest of the 4 KiB patch SRAM after its 0x48-byte header.
+[platform.rom_patch_funcs]
+offset = 0x2120_0048
+size = 0xFB8
 
 # This section is optional.
 [rom]

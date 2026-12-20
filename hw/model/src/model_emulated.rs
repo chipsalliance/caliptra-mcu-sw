@@ -22,6 +22,7 @@ use caliptra_emu_cpu::{Cpu, CpuArgs, CpuOrgArgs, InstrTracer, Pic};
 use caliptra_emu_periph::CaliptraRootBus as CaliptraMainRootBus;
 use caliptra_emu_periph::MailboxRequester;
 use caliptra_emu_periph::SocToCaliptraBus;
+use caliptra_emu_periph::TbServicesCb;
 use caliptra_emu_types::RvAddr;
 use caliptra_emu_types::RvData;
 use caliptra_emu_types::RvSize;
@@ -64,7 +65,8 @@ use std::thread::JoinHandle;
 const DEFAULT_AXI_PAUSER: u32 = 0x1;
 const BOOT_CYCLES: u64 = 100_000_000;
 
-/// Emulated model
+/// Emulated model with private flash storage for each instance.
+/// Flash contents survive model resets, but not creation of a new instance.
 pub struct ModelEmulated {
     cpu: Cpu<BusLogger<AutoRootBus>>,
     caliptra_cpu: Cpu<CaliptraMainRootBus>,
@@ -94,7 +96,9 @@ pub struct ModelEmulated {
     i3c_controller_join_handle: Option<JoinHandle<()>>,
     dot_flash: Rc<RefCell<Ram>>,
     otp_partitions: Rc<RefCell<Vec<u8>>>,
+    otp_dai_log: Option<Rc<RefCell<Vec<String>>>>,
     mci_regs: Rc<RefCell<caliptra_emu_periph::mci::MciRegs>>,
+    mci_hw_error_fatal: Rc<Cell<u32>>,
     mcu_mailbox0: caliptra_mcu_emulator_periph::McuMailbox0Internal,
     mcu_mailbox1: caliptra_mcu_emulator_periph::McuMailbox0Internal,
     mcu_mbox_axi_user: u32,
@@ -103,10 +107,32 @@ pub struct ModelEmulated {
     // with the CPU step that advances the clock.
     step_lock: Arc<Mutex<()>>,
     pub usb_host_controller: caliptra_mcu_emulator_periph::UsbHostController,
+    #[cfg(hw_rev = "latest")]
+    pub lpcip_usb_host_controller: caliptra_mcu_emulator_periph::LpcipUsbHostController,
+    #[cfg(hw_rev = "latest")]
+    pub lpcip_usb_hub_host_controller: caliptra_mcu_emulator_periph::LpcipUsbHubHostController,
     /// Per-instance emulator coordination state. Kept alive for as long as
     /// this model exists so that worker threads that hold an Arc clone
     /// (via spawn_with_emulator_state) observe writes from step()/boot().
     state: Arc<EmulatorState>,
+    #[cfg(not(target_arch = "wasm32"))]
+    flash_storage: tempfile::TempDir,
+}
+
+impl ModelEmulated {
+    /// Snapshot the MCU instruction address and ABI registers for host-side
+    /// replacement tracing without changing the replacement's memory effects.
+    pub fn mcu_execution_state(&self) -> (u32, [u32; 3]) {
+        use caliptra_emu_cpu::xreg_file::XReg;
+        (
+            self.cpu.read_pc(),
+            [XReg::X10, XReg::X11, XReg::X1].map(|reg| {
+                self.cpu
+                    .read_xreg(reg)
+                    .expect("reading a valid MCU register")
+            }),
+        )
+    }
 }
 
 fn hash_slice(slice: &[u8]) -> u64 {
@@ -258,7 +284,7 @@ impl McuHwModel for ModelEmulated {
             None
         };
 
-        let otp = Otp::new(
+        let mut otp = Otp::new(
             &clock.clone(),
             OtpArgs {
                 fips_zeroization_cmd: fips_zeroization_cmd.clone(),
@@ -273,15 +299,25 @@ impl McuHwModel for ModelEmulated {
 
         // Get the partitions reference before passing OTP to the bus
         let otp_partitions = otp.partitions_ref();
+        let otp_dai_log = params.log_otp_dai.then(|| otp.enable_dai_log());
 
         // Share OTP partition data with the LC controller for transitions.
         let mut lc = lc;
         lc.set_otp_partitions(otp_partitions.clone());
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let flash_storage = tempfile::tempdir()?;
         let create_flash_controller =
             |default_path: &str, error_irq: u8, event_irq: u8, initial_content: Option<&[u8]>| {
-                // Use a temporary file for flash storage if we're running a test
-                let flash_file = Some(PathBuf::from(default_path));
+                // wasm32 has no filesystem; DummyFlashCtrl keeps the contents
+                // in memory when no file is given.
+                #[cfg(target_arch = "wasm32")]
+                let flash_file = {
+                    let _ = default_path;
+                    None
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let flash_file = Some(flash_storage.path().join(default_path));
 
                 DummyFlashCtrl::new(
                     &clock.clone(),
@@ -349,15 +385,35 @@ impl McuHwModel for ModelEmulated {
             _ => None,
         };
 
-        // Use MCU recovery interface when flash-based boot or network boot is enabled
-        let use_mcu_recovery_interface = params.flash_boot || params.network_boot;
+        #[cfg(hw_rev = "latest")]
+        let usb_recovery = params.usb_recovery;
+        #[cfg(not(hw_rev = "latest"))]
+        let usb_recovery = false;
+        if usb_recovery && (params.flash_boot || params.network_boot) {
+            bail!("USB recovery cannot share the I3C flash/network recovery event channels");
+        }
+        let use_mcu_recovery_interface = params.flash_boot || params.network_boot || usb_recovery;
 
+        // wasm32 cannot set environment variables, so set the offset in the
+        // Caliptra emulator directly there.
+        #[cfg(target_arch = "wasm32")]
+        caliptra_emu_periph::dma::axi_root_bus::set_ss_mci_offset(0x0000_0000_a800_0000);
+        #[cfg(not(target_arch = "wasm32"))]
         if std::env::var("CPTRA_EMULATOR_SS_MCI_OFFSET").is_err() {
             std::env::set_var("CPTRA_EMULATOR_SS_MCI_OFFSET", "0x00000000a8000000");
         }
 
+        let caliptra_tb_services_cb = params.caliptra_uart_to_output.then(|| {
+            let output_sink = output.sink().clone();
+            let timer = clock.timer();
+            TbServicesCb::new(move |ch| {
+                output_sink.set_now(timer.now());
+                output_sink.push_uart_char(ch);
+            })
+        });
+
         let (mut caliptra_cpu, soc_to_caliptra, soc_to_caliptra_bus, ext_mci) =
-            start_caliptra(&StartCaliptraArgs {
+            start_caliptra(StartCaliptraArgs {
                 rom: BytesOrPath::Bytes(params.caliptra_rom.to_vec()),
                 device_lifecycle,
                 req_idevid_csr,
@@ -367,6 +423,7 @@ impl McuHwModel for ModelEmulated {
                 debug_intent: params.debug_intent,
                 prod_dbg_unlock_keypairs: params.prod_dbg_unlock_keypairs.clone(),
                 cptra_obf_key: params.cptra_obf_key,
+                tb_services_cb: caliptra_tb_services_cb,
             })
             .expect("Failed to start Caliptra CPU");
         let soc_to_caliptra_bus = soc_to_caliptra_bus.unwrap();
@@ -377,16 +434,13 @@ impl McuHwModel for ModelEmulated {
         let mci_irq = pic.register_irq(McuRootBus::MCI_IRQ);
         // Start with go-bit unset so ROM-based tests can configure
         // wires before the ROM proceeds (matching FPGA behavior).
-        let mci_generic_input_wires = {
-            let mut wire1 = 0u32;
-            if params.flash_boot {
-                wire1 |= 1 << 29;
-            }
-            if params.force_fuse_owner_pk_hash {
-                wire1 |= 1 << 28;
-            }
-            [0, wire1]
-        };
+        let mut mci_generic_input_wires = params.initial_mcu_generic_input_wires;
+        if params.flash_boot {
+            mci_generic_input_wires[1] |= 1 << 29;
+        }
+        if params.force_fuse_owner_pk_hash {
+            mci_generic_input_wires[1] |= 1 << 28;
+        }
         let mci_regs = ext_mci.regs.clone();
         // Give MCI a view of Caliptra's SoC interface registers so the hitless
         // update reset can coordinate through ss_generic_fw_exec_ctrl, matching
@@ -414,9 +468,26 @@ impl McuHwModel for ModelEmulated {
             Rc::new(Cell::new(true)),
         );
         mci.set_fips_zeroization_cmd(fips_zeroization_cmd);
+        let mci_hw_error_fatal = mci.hw_error_fatal_handle();
 
         let usb_periph = caliptra_mcu_emulator_periph::UsbDevPeriph::new();
         let usb_host_controller = usb_periph.host_controller();
+        #[cfg(hw_rev = "latest")]
+        let usb_combo = caliptra_mcu_emulator_periph::UsbCombo::new_with_irq(
+            &clock,
+            pic.register_irq(McuRootBus::USB_IRQ),
+            usb_host_controller.clone(),
+        );
+        #[cfg(hw_rev = "latest")]
+        let lpcip_usb_host_controller = usb_combo.host_controller();
+        #[cfg(hw_rev = "latest")]
+        let usb_dev0_memory = usb_combo.device0_memory();
+        #[cfg(hw_rev = "latest")]
+        let usb_dev1 = usb_combo.device1();
+        #[cfg(hw_rev = "latest")]
+        let usb_dev1_memory = usb_combo.device1_memory();
+        #[cfg(hw_rev = "latest")]
+        let lpcip_usb_hub_host_controller = usb_combo.hub_host_controller();
         let network_mbox = NetworkMailboxInternal::new(&clock.clone());
 
         let delegates: Vec<Box<dyn caliptra_emu_bus::Bus>> =
@@ -426,6 +497,10 @@ impl McuHwModel for ModelEmulated {
             delegates,
             None,
             Some(Box::new(usb_periph)),
+            #[cfg(hw_rev = "latest")]
+            Some(Box::new(usb_combo)),
+            #[cfg(hw_rev = "latest")]
+            Some(Box::new(usb_dev1)),
             Some(Box::new(i3c)),
             Some(Box::new(caliptra_mcu_emulator_periph::StubI3c1::new())),
             Some(Box::new(primary_flash_controller)),
@@ -433,6 +508,10 @@ impl McuHwModel for ModelEmulated {
             Some(Box::new(network_mbox.clone())),
             Some(Box::new(mci)),
             None,
+            #[cfg(hw_rev = "latest")]
+            Some(Box::new(usb_dev0_memory)),
+            #[cfg(hw_rev = "latest")]
+            Some(Box::new(usb_dev1_memory)),
             None,
             Some(Box::new(otp)),
             Some(Box::new(lc)),
@@ -470,7 +549,22 @@ impl McuHwModel for ModelEmulated {
         // Use MCU recovery interface (I3C) when flash-based boot or network
         // boot is enabled; otherwise use BMC recovery interface.
         let use_mcu_recovery = params.flash_boot || params.network_boot;
-        let bmc = if use_mcu_recovery {
+        let bmc = if usb_recovery {
+            #[cfg(hw_rev = "latest")]
+            cpu.bus
+                .bus
+                .usb_combo_periph
+                .as_mut()
+                .unwrap()
+                .periph
+                .register_event_channels(
+                    caliptra_event_sender,
+                    caliptra_event_receiver,
+                    mcu_event_sender,
+                    mcu_event_receiver,
+                );
+            None
+        } else if use_mcu_recovery {
             // Connect event channels to I3C peripheral for MCU recovery interface
             cpu.bus
                 .bus
@@ -566,14 +660,22 @@ impl McuHwModel for ModelEmulated {
             i3c_controller_join_handle: None,
             dot_flash,
             otp_partitions,
+            otp_dai_log,
             mci_regs,
+            mci_hw_error_fatal,
             mcu_mailbox0,
             mcu_mailbox1,
             mcu_mbox_axi_user: DEFAULT_MCU_MBOX_AXI_PAUSER,
             check_booted_to_runtime: params.check_booted_to_runtime,
             step_lock,
             usb_host_controller,
+            #[cfg(hw_rev = "latest")]
+            lpcip_usb_host_controller,
+            #[cfg(hw_rev = "latest")]
+            lpcip_usb_hub_host_controller,
             state,
+            #[cfg(not(target_arch = "wasm32"))]
+            flash_storage,
         };
         // Turn tracing on if the trace path was set
         m.tracing_hint(true);
@@ -636,6 +738,8 @@ impl McuHwModel for ModelEmulated {
                 }
                 self.caliptra_cpu
                     .step(self.caliptra_trace_fn.as_deref_mut());
+                #[cfg(hw_rev = "latest")]
+                caliptra_mcu_emulator_caliptra::complete_stash_measurements(&mut self.caliptra_cpu);
             }
             if let Some(bmc) = &mut self.bmc {
                 bmc.step();
@@ -743,6 +847,39 @@ impl McuHwModel for ModelEmulated {
         self.otp_partitions.borrow().clone()
     }
 
+    fn key_vault_snapshot(&self) -> Option<caliptra_emu_periph::KeyVaultSnapshot> {
+        Some(self.caliptra_cpu.bus.key_vault.snapshot())
+    }
+
+    fn take_otp_dai_log(&mut self) -> Vec<String> {
+        self.otp_dai_log
+            .as_ref()
+            .map(|log| std::mem::take(&mut *log.borrow_mut()))
+            .unwrap_or_default()
+    }
+
+    fn inject_caliptra_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        #[cfg(hw_rev = "latest")]
+        self.caliptra_cpu.bus.soc_reg.inject_hw_fatal_error(mask);
+
+        #[cfg(hw_rev = "2.1")]
+        {
+            // The pinned 2.1 emulator still models this CSR as software-writable.
+            let mut soc = self.caliptra_soc_manager();
+            let soc_ifc = soc.soc_ifc();
+            let reg = soc_ifc.cptra_hw_error_fatal();
+            let current = u32::from(reg.read());
+            reg.write(|_| (current | mask).into());
+        }
+        Ok(())
+    }
+
+    fn inject_mci_hw_fatal_error(&mut self, mask: u32) -> Result<()> {
+        self.mci_hw_error_fatal
+            .set(self.mci_hw_error_fatal.get() | mask);
+        Ok(())
+    }
+
     fn read_dot_flash(&self) -> Vec<u8> {
         self.dot_flash.borrow().data().to_vec()
     }
@@ -826,6 +963,11 @@ impl McuHwModel for ModelEmulated {
 }
 
 impl ModelEmulated {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_primary_flash(&self) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.flash_storage.path().join("primary_flash"))
+    }
+
     /// Emulator-only handle for deterministic I3C target fault scenarios.
     pub fn i3c_target(&self) -> caliptra_mcu_emulator_periph::I3cTarget {
         self.i3c_controller
@@ -835,6 +977,23 @@ impl ModelEmulated {
 
     fn caliptra_axi_bus(&mut self) -> EmulatedAxiBus<'_> {
         EmulatedAxiBus { model: self }
+    }
+}
+
+#[cfg(all(feature = "test-hooks", hw_rev = "latest"))]
+impl ModelEmulated {
+    /// MCU-side bus access for emulator integration tests.
+    pub fn mcu_bus_for_test(&mut self) -> &mut impl Bus {
+        &mut self.cpu.bus
+    }
+
+    /// Exercise the actual Caliptra DMA and AXI event path in integration tests.
+    pub fn caliptra_dma_for_test(&mut self) -> &mut caliptra_emu_periph::dma::Dma {
+        &mut self.caliptra_cpu.bus.dma
+    }
+
+    pub fn has_bmc_for_test(&self) -> bool {
+        self.bmc.is_some()
     }
 }
 
@@ -945,6 +1104,7 @@ impl SocManager for &mut ModelEmulated {
     }
 
     const SOC_IFC_ADDR: u32 = 0x3003_0000;
+    #[cfg(hw_rev = "2.1")]
     const SOC_IFC_TRNG_ADDR: u32 = 0x3003_0000;
     const SOC_MBOX_ADDR: u32 = 0x3002_0000;
 
@@ -998,6 +1158,132 @@ mod test {
     use super::*;
     use crate::{InitParams, McuHwModel, ModelEmulated};
     use caliptra_mcu_builder::{CaliptraBuildArgs, CaliptraBuilder};
+
+    #[cfg(hw_rev = "latest")]
+    fn lpcip_descriptor_rom(device1: bool) -> Vec<u8> {
+        // Minimal RV32 firmware: configure CSR/SRAM, poll SETUP, publish the
+        // first eight device-descriptor bytes and arm EP0 IN before W1C SETUP.
+        // Keeping this ROM in the test avoids building unrelated firmware.
+        let mut instructions: [u32; 24] = [
+            0x2000_00b7, // lui x1, 0x20000 (USB_COMBO)
+            0x3000_0137, // lui x2, 0x30000 (USB_DEV0_MEM)
+            0x0020_a423, // sw x2, 8(x1) (EPLISTSTART)
+            0x0020_a623, // sw x2, 12(x1) (DATABUFSTART)
+            0x0040_0193, // li x3, 4 (SETUP buffer at SRAM + 0x100)
+            0x0031_2223, // sw x3, 4(x2)
+            0x0001_01b7, // lui x3, 0x10
+            0x0801_8193, // addi x3, x3, 0x80 (DCON | DEV_EN)
+            0x0030_a023, // sw x3, 0(x1)
+            0x0000_a183, // wait: lw x3, 0(x1)
+            0x1001_f193, // andi x3, x3, 0x100 (SETUP)
+            0xfe01_8ce3, // beq x3, zero, wait
+            0x0200_01b7, // lui x3, 0x02000
+            0x1121_8193, // addi x3, x3, 0x112
+            0x2031_2023, // sw x3, 512(x2) ([18, 1, 0, 2])
+            0x4000_01b7, // lui x3, 0x40000
+            0x2031_2223, // sw x3, 516(x2) ([0, 0, 0, 64])
+            0x8000_41b7, // lui x3, 0x80004
+            0x0081_8193, // addi x3, x3, 8 (ACTIVE | NBYTES=8 | offset=8)
+            0x0031_2423, // sw x3, 8(x2) (EP0 IN descriptor)
+            0x0001_01b7, // lui x3, 0x10
+            0x1801_8193, // addi x3, x3, 0x180 (DCON | DEV_EN | SETUP)
+            0x0030_a023, // sw x3, 0(x1)
+            0x0000_006f, // j .
+        ];
+        let mut program = Vec::new();
+        if device1 {
+            instructions[0] = 0x2000_20b7; // Device 1 CSR at 0x2000_2000
+            instructions[1] = 0x3001_0137; // Device 1 SRAM at 0x3001_0000
+            instructions[4] = 0x4040_0193; // SETUP offset includes SRAM page bit
+            instructions[18] = 0x4081_8193; // Likewise for the IN buffer offset
+            program.extend([
+                0x2000_1237, // lui x4, 0x20001 (hub registers)
+                0x0001_01b7, // lui x3, 0x10
+                0x0011_8193, // addi x3, x3, 1 (HUB_ENABLE | DCON)
+                0x0232_2823, // sw x3, 48(x4) (HUB_CONTROL)
+            ]);
+        }
+        program.extend(instructions);
+        program.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[cfg(hw_rev = "latest")]
+    #[test]
+    fn test_lpcip_standard_request_requires_firmware_service() {
+        use caliptra_mcu_emulator_periph::{LpcipUsbError, LpcipUsbSpeed};
+
+        let rom = lpcip_descriptor_rom(false);
+        let mut model = ModelEmulated::new_unbooted(InitParams {
+            mcu_rom: &rom,
+            ..Default::default()
+        })
+        .unwrap();
+        let host = model.lpcip_usb_host_controller.clone();
+        host.set_vbus(true);
+        assert_eq!(host.host_in(0, 0), Err(LpcipUsbError::Disconnected));
+        model.cpu_enabled.set(true);
+        for _ in 0..100 {
+            model.step();
+            if host.connected() {
+                break;
+            }
+        }
+        assert!(host.connected(), "firmware did not enable Device 0");
+        host.bus_reset(LpcipUsbSpeed::Full).unwrap();
+        host.host_setup(0, &[0x80, 6, 0, 1, 0, 0, 8, 0]).unwrap();
+        for _ in 0..10 {
+            assert_eq!(host.host_in(0, 0), Err(LpcipUsbError::Nak));
+        }
+        for _ in 0..100 {
+            model.step();
+        }
+        assert_eq!(host.host_in(0, 0).unwrap(), [18, 1, 0, 2, 0, 0, 0, 64]);
+        assert_eq!(host.host_in(0, 0), Err(LpcipUsbError::Nak));
+    }
+
+    #[cfg(hw_rev = "latest")]
+    #[test]
+    fn test_lpcip_hub_routes_device1_requests_to_firmware() {
+        use caliptra_mcu_emulator_periph::{LpcipUsbError, LpcipUsbSpeed};
+
+        let rom = lpcip_descriptor_rom(true);
+        let mut model = ModelEmulated::new_unbooted(InitParams {
+            mcu_rom: &rom,
+            ..Default::default()
+        })
+        .unwrap();
+        let hub = model.lpcip_usb_hub_host_controller.clone();
+        hub.set_vbus(true);
+        model.cpu_enabled.set(true);
+        for _ in 0..100 {
+            model.step();
+        }
+        assert!(hub.connected(), "firmware did not enable the hub");
+        assert!(!model.lpcip_usb_host_controller.device_enabled());
+        hub.bus_reset(LpcipUsbSpeed::Full).unwrap();
+        hub.host_setup(0, &[0x80, 6, 0, 1, 0, 0, 18, 0]).unwrap();
+        let descriptor = hub.host_in(0, 0).unwrap();
+        assert_eq!(descriptor.len(), 18);
+        assert_eq!(descriptor[4], 9);
+        hub.host_out(0, 0, &[]).unwrap();
+        hub.host_setup(0, &[0, 5, 10, 0, 0, 0, 0, 0]).unwrap();
+        assert!(hub.host_in(0, 0).unwrap().is_empty());
+        hub.host_setup(10, &[0, 9, 1, 0, 0, 0, 0, 0]).unwrap();
+        assert!(hub.host_in(10, 0).unwrap().is_empty());
+        assert_eq!(hub.host_in(10, 1).unwrap(), [4]);
+        hub.host_setup(10, &[0x23, 3, 4, 0, 2, 0, 0, 0]).unwrap();
+        assert!(hub.host_in(10, 0).unwrap().is_empty());
+        hub.port_setup(2, 0, &[0x80, 6, 0, 1, 0, 0, 8, 0]).unwrap();
+        for _ in 0..10 {
+            assert_eq!(hub.port_in(2, 0, 0), Err(LpcipUsbError::Nak));
+        }
+        for _ in 0..100 {
+            model.step();
+        }
+        assert_eq!(hub.port_in(2, 0, 0).unwrap(), [18, 1, 0, 2, 0, 0, 0, 64]);
+        assert_eq!(hub.port_in(2, 0, 0), Err(LpcipUsbError::Nak));
+        assert_eq!(hub.port_in(1, 0, 0), Err(LpcipUsbError::Disconnected));
+    }
 
     #[test]
     fn test_subsystem_warm_reset_preserves_memory_and_clears_readiness() {

@@ -364,7 +364,7 @@ pub mod test {
 
         /// Spawn test thread and run tests.
         pub fn run(
-            socket: MctpVdmSocket,
+            mut socket: MctpVdmSocket,
             debug_level: LevelFilter,
             caliptra_runtime_version: u32,
             core_capabilities: [u8; 16],
@@ -378,6 +378,9 @@ pub mod test {
 
                 // Initialize logger
                 let _ = SimpleLogger::new().with_level(debug_level).init();
+
+                // The runtime has started, so the first request needs no boot delay.
+                socket.set_boot_delay_ticks(0);
 
                 info!("Running MCTP VDM Command Tests");
                 let mut test = VdmCmdTest::new(socket, caliptra_runtime_version, core_capabilities);
@@ -416,16 +419,25 @@ pub mod test {
 
         // FPGA-only setup:
         //   1. MCU flash I/O goes via mcu_mbox0 to ImaginaryFlashController,
-        //      independent of emulator's primary_flash. Seed the file directly.
+        //      independent of emulator's primary_flash. Initialize the host Flash
+        //      file; only Flash-selected runs seed log records there.
         //   2. Sync with the user-space VDM responder before sending the first
         //      Private Write, otherwise the request races the responder's
         //      subscribe and is dropped (MctpUtil sends each request only once).
         #[cfg(feature = "fpga_realtime")]
         {
-            use caliptra_mcu_config_emulator::flash::LOGGING_PARTITION;
+            use caliptra_mcu_config_fpga::flash::LOGGING_PARTITION;
+            let entries = if feature == "test-mctp-vdm-cmds-ram"
+                || caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
+                    == caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
+            {
+                &[][..]
+            } else {
+                config::TEST_DEBUG_LOG_ENTRIES
+            };
             let seeded = caliptra_mcu_testing_common::logging_seed::splice_logging_partition_into_flash_image(
                 None,
-                config::TEST_DEBUG_LOG_ENTRIES,
+                entries,
                 LOGGING_PARTITION.offset,
                 LOGGING_PARTITION.size,
                 256,
@@ -454,10 +466,10 @@ pub mod test {
         let core_req = MailboxReqHeader {
             chksum: calc_checksum(CommandId::CAPABILITIES.into(), &[]),
         };
-        let core_resp = hw
-            .caliptra_mailbox_execute(CommandId::CAPABILITIES.into(), core_req.as_bytes())
-            .expect("Core CAPABILITIES command failed")
-            .expect("Core CAPABILITIES returned no response");
+        // The MCU runtime uses the Caliptra mailbox while it starts, so the lock can be held.
+        let core_resp =
+            crate::runtime::core_request(&mut hw, CommandId::CAPABILITIES, core_req.as_bytes())
+                .expect("Core CAPABILITIES command failed");
         let core_capabilities = CapabilitiesResp::read_from_bytes(&core_resp)
             .expect("invalid Core CAPABILITIES response")
             .capabilities;
@@ -481,6 +493,11 @@ pub mod test {
     #[test]
     fn test_mctp_vdm_cmds() {
         start_vdm_test("test-mctp-vdm-cmds", LevelFilter::Info, false);
+    }
+
+    #[test]
+    fn test_mctp_vdm_cmds_ram() {
+        start_vdm_test("test-mctp-vdm-cmds-ram", LevelFilter::Info, false);
     }
 
     #[test]

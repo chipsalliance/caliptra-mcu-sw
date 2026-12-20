@@ -47,6 +47,7 @@ use caliptra_mcu_libtock_console::Console;
 use core::fmt::Write;
 use core::mem::offset_of;
 
+use crate::image_loader::convert_dma_cptra_addr_to_mcu_addr;
 use crate::{
     sha_dma, sha_finish, sha_init, sha_update, HashAlgo, ScratchAlloc, SHA_CHUNK_SIZE,
     SHA_CONTEXT_SIZE,
@@ -977,7 +978,13 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
         .map(|(offset, len)| StagedAuthManifest::owner(offset, len))
     }
 
-    async fn get_dma_image_staging_address(&self, image_id: u32) -> Result<AXIAddr, ErrorCode> {
+    /// Returns the MCU address of the DMA staging area for `image_len` bytes of `image_id`, after
+    /// checking the whole range against the platform's DMA mapping.
+    async fn get_dma_image_staging_address(
+        &self,
+        image_id: u32,
+        image_len: usize,
+    ) -> Result<AXIAddr, ErrorCode> {
         let mut req = GetImageInfoReq {
             hdr: MailboxReqHeader::default(),
             fw_id: image_id.to_le_bytes(),
@@ -1006,7 +1013,8 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
             Ok(resp) => {
                 let caliptra_axi_addr = ((resp.image_staging_address_high as u64) << 32)
                     | resp.image_staging_address_low as u64;
-                self.dma_mapping.cptra_axi_to_mcu_axi(caliptra_axi_addr)
+                let image_len = u32::try_from(image_len).map_err(|_| ErrorCode::Invalid)?;
+                convert_dma_cptra_addr_to_mcu_addr(self.dma_mapping, caliptra_axi_addr, image_len)
             }
             Err(_) => Err(ErrorCode::Fail),
         }
@@ -1169,7 +1177,7 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
 
         // Get the DMA staging address for the MCU
         let staging_address = self
-            .get_dma_image_staging_address(MCU_RT_IDENTIFIER)
+            .get_dma_image_staging_address(MCU_RT_IDENTIFIER, mcu_image_len)
             .await?;
 
         console_writeln!(

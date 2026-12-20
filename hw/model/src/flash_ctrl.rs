@@ -14,22 +14,25 @@ const PAGE_SIZE: usize = 256;
 const ERASE_SIZE: usize = 4096;
 const NUM_PAGES: usize = (64 * 1024 * 1024) / PAGE_SIZE;
 const IO_COMPLETION_TIMEOUT_MS: u32 = 200;
+/// Time between two reads of the target status while waiting for the MCU to release the mailbox.
+const RELEASE_POLL_INTERVAL: Duration = Duration::from_micros(50);
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum FlashOp {
     Read,
     Write,
     Erase,
-    Unknown,
 }
 
-impl From<u32> for FlashOp {
-    fn from(cmd: u32) -> Self {
+impl FlashOp {
+    /// Returns the flash operation for a mailbox command code, or `None` if the code is not
+    /// one of the flash driver's.
+    fn from_cmd(cmd: u32) -> Option<Self> {
         match cmd {
-            1 => FlashOp::Read,
-            2 => FlashOp::Write,
-            3 => FlashOp::Erase,
-            _ => FlashOp::Unknown,
+            1 => Some(FlashOp::Read),
+            2 => Some(FlashOp::Write),
+            3 => Some(FlashOp::Erase),
+            _ => None,
         }
     }
 }
@@ -80,12 +83,17 @@ impl ImaginaryFlashController {
             return;
         }
 
+        // Mailbox 0 also carries the commands that a test sends to the firmware. Only the
+        // flash driver's command codes are flash requests; the firmware answers the others.
+        let cmd = self.mci.mcu_mbox0_csr_mbox_cmd.get();
+        let Some(op) = FlashOp::from_cmd(cmd) else {
+            return;
+        };
+
         self.busy.store(true, atomic::Ordering::SeqCst);
 
-        let cmd = self.mci.mcu_mbox0_csr_mbox_cmd.get();
         let page_num = self.mci.mcu_mbox0_csr_mbox_sram[0].get();
         let page_size = self.mci.mcu_mbox0_csr_mbox_sram[1].get();
-        let op = FlashOp::from(cmd);
         let status_val = match op {
             FlashOp::Read => {
                 if page_num < NUM_PAGES as u32 && page_size as usize == PAGE_SIZE {
@@ -157,22 +165,37 @@ impl ImaginaryFlashController {
                     MboxTargetStatus::Status::CmdFailure.value
                 }
             }
-            FlashOp::Unknown => MboxTargetStatus::Status::CmdFailure.value,
         };
 
         // Update the target status register
-        self.mci
-            .mcu_mbox0_csr_mbox_target_status
-            .modify(MboxTargetStatus::Status.val(status_val) + MboxTargetStatus::Done::SET);
+        self.mci.mcu_mbox0_csr_mbox_target_status.set(
+            caliptra_mcu_mbox_common::target_status::completion_value(status_val),
+        );
 
-        // Wait for EXECUTE bit to CLEAR with 200ms timeout
+        // Wait up to 200 ms for the MCU to take the result and release the mailbox. The
+        // hardware clears the target status on release and nothing sets it again before the
+        // next result is written here, so a release is seen even when the MCU has already
+        // started its next request. EXECUTE alone can be set again before it is sampled.
+        // The wait ends when the model stops, because the registers must not be read once
+        // the subsystem is in reset.
         let timeout = Duration::from_millis(IO_COMPLETION_TIMEOUT_MS as u64);
         let start = Instant::now();
-        while self.mci.mcu_mbox0_csr_mbox_execute.get() != MboxExecute::Execute::CLEAR.value {
+        let state = caliptra_mcu_testing_common::get_emulator_state();
+        let running = || {
+            state
+                .as_ref()
+                .map_or(true, |state| state.running.load(atomic::Ordering::Relaxed))
+        };
+        while running()
+            && caliptra_mcu_mbox_common::target_status::is_complete(
+                self.mci.mcu_mbox0_csr_mbox_target_status.get(),
+            )
+        {
             if start.elapsed() > timeout {
-                println!("Timeout waiting for EXECUTE bit to clear");
+                println!("Timeout waiting for the MCU to release the flash mailbox");
                 break;
             }
+            std::thread::sleep(RELEASE_POLL_INTERVAL);
         }
         self.busy.store(false, atomic::Ordering::SeqCst);
     }

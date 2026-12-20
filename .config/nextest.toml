@@ -31,8 +31,35 @@ path = "/tmp/junit.xml"
 store-success-output = false
 store-failure-output = true
 
+[profile.usb-host]
+inherits = "emulator"
+default-filter = 'package(caliptra-mcu-tests-integration) and test(usb::usbip_tests::usbip_linux_)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[profile.usb-host.junit]
+path = "/tmp/junit-usb.xml"
+store-success-output = false
+store-failure-output = true
+
+[profile.usb-fpga]
+default-filter = 'package(caliptra-mcu-tests-integration) and test(test_fpga_usb_arch_b)'
+test-threads = 1
+retries = 0
+failure-output = "immediate-final"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.usb-fpga.junit]
+path = "/tmp/junit-usb-fpga.xml"
+store-success-output = true
+store-failure-output = true
+
 [profile.nightly-ci]
 inherits = "nightly"
+# nextest releases before profile inheritance ignore `inherits`, so the settings of
+# `nightly` that the FPGA run depends on are repeated here.
+failure-output = "immediate-final"
+fail-fast = false
+slow-timeout = { period = "5m", terminate-after = 6 }
 retries = 2
 # Tests that program OTP with LifecycleControllerState::Dev as the initial
 # state hang the FPGA at "Taking subsystem out of reset" (confirmed locally
@@ -42,6 +69,8 @@ default-filter = """
 (package(caliptra-mcu-hw-model)
     - test(model_emulated::test::test_new_unbooted)) |
 (package(caliptra-mcu-tests-integration) and test(test_axi_bypass)) |
+(package(caliptra-mcu-tests-integration) and test(test_fpga_usb_arch_b)) |
+(package(caliptra-mcu-tests-integration) and test(test_fpga_usb_stress_dev0)) |
 (package(caliptra-mcu-tests-integration) and test(test_jtag_taps)) |
 (package(caliptra-mcu-tests-integration) and test(test_bare_metal_jtag_sideload)) |
 (package(caliptra-mcu-tests-integration) and test(test_lc_transitions)) |
@@ -72,6 +101,10 @@ default-filter = """
 (package(caliptra-mcu-tests-integration) and test(jtag::test_manuf_debug_unlock)) |
 (package(caliptra-mcu-tests-integration) and test(test_fw_manifest_dot_hitless_lock)) |
 (package(caliptra-mcu-tests-integration) and test(test_log_flash_usermode)) |
+(package(caliptra-mcu-tests-integration) and test(/::test_defmt_logging_vdm$/)) |
+(package(caliptra-mcu-tests-integration) and test(test_log_ram_usermode)) |
+(package(caliptra-mcu-tests-integration) and test(test_log_ram_linear)) |
+(package(caliptra-mcu-tests-integration) and test(test_defmt_logging_vdm_ram)) |
 (package(caliptra-mcu-tests-integration) and test(test_mcu_mbox_cmds)) |
 (package(caliptra-mcu-tests-integration) and test(test_command_authorized_runtime_installs_owner_key)) |
 (package(caliptra-mcu-tests-integration) and test(test_mcu_mbox_fips_periodic)) |
@@ -101,6 +134,11 @@ default-filter = """
 #     poisoned-lock cascade in Drop) when run after the lifecycle tests;
 #     tracked upstream. Still runs on the emulator profile.
 
+[profile.nightly-ci.junit]
+path = "/tmp/junit.xml"
+store-success-output = false
+store-failure-output = true
+
 [[profile.nightly-ci.overrides]]
 filter = "package(caliptra-mcu-tests-integration) and test(test_firmware_update_streaming_fpga)"
 # FPGA PLDM firmware-update streaming transfers are slow and now also cover
@@ -125,10 +163,19 @@ default-filter = """
 
 [profile.nightly-ci-spdm]
 inherits = "nightly"
+# Repeated from `nightly` for nextest releases that ignore `inherits`.
+failure-output = "immediate-final"
+fail-fast = false
+slow-timeout = { period = "5m", terminate-after = 6 }
 default-filter = """
 (package(caliptra-mcu-tests-integration) and test(test_mctp_spdm_attestation_pcr_quote)) |
 (package(caliptra-mcu-tests-integration) and test(test_mctp_spdm_responder_conformance))
 """
+
+[profile.nightly-ci-spdm.junit]
+path = "/tmp/junit.xml"
+store-success-output = false
+store-failure-output = true
 
 [[profile.nightly-ci-spdm.overrides]]
 filter = "package(caliptra-mcu-tests-integration) and test(test_mctp_spdm_responder_conformance)"

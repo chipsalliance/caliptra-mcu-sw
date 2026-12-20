@@ -197,7 +197,8 @@ LAK digests are authentic.
 - Performs cryptographic operations offload(key derivation, HMAC, signature verification)
 - Derives DOT_EFFECTIVE_KEY
 - Authenticates DOT_BLOBs and commands
-- Installs the selected owner public key hash (`INSTALL_OWNER_PK_HASH`)
+- Consumes the selected owner public key hash: `INSTALL_OWNER_PK_HASH` on 2.1,
+  or MCU-programmed and locked `CPTRA_OWNER_PK_HASH` registers on latest (2.2).
 
 ### DOT_FUSE_ARRAY
 - Hardware fuse array
@@ -342,8 +343,12 @@ else DOT_BLOB is present
         end
     end
 end
-opt Selected owner digest is nonzero
-    Caliptra_MCU -> Caliptra_Core : MCU ROM calls INSTALL_OWNER_PK_HASH with selected digest
+alt Hardware is 2.1
+    opt Selected owner digest is nonzero
+        Caliptra_MCU -> Caliptra_Core : MCU ROM calls INSTALL_OWNER_PK_HASH with selected digest
+    end
+else Hardware is latest (2.2)
+    Caliptra_MCU -> Caliptra_Core : Write and verify all owner digest words, then set and verify owner hash lock
 end
 Caliptra_MCU -> Caliptra_Core : MCU ROM asks Core-ROM to run RI_DOWNLOAD_FIRMWARE to boot
 Caliptra_MCU -> Caliptra_MCU : MCU ROM resets and jumps to RT
@@ -368,8 +373,12 @@ states and the `ForceFuse` policy bypass the DOT blob and use the fused owner.
     fused owner remains the fallback until the next boot.
 5. For an authenticated ODD-state blob, ROM selects its nonzero CAK digest;
     otherwise it selects the fused owner PK hash.
-6. ROM sends a nonzero selected digest through `INSTALL_OWNER_PK_HASH`, then
-    continues the normal firmware-load flow.
+6. On 2.1, ROM sends a nonzero selected digest through `INSTALL_OWNER_PK_HASH`.
+    On latest (2.2), ROM writes and verifies all twelve architectural owner-hash
+    words and sets and verifies the owner-hash lock before firmware download.
+    No selected owner means a locked zero digest on latest. A prelocked mismatch
+    or failed readback is fatal; an already locked matching digest is accepted.
+    ROM then continues the normal firmware-load flow.
 
 ### State Determination Logic
 
@@ -1236,10 +1245,16 @@ by the platform.
 |---|---|---|
 | Reset-flow backup | `dot_recovery_reset_flow`, `DotRecoveryPolicy::BackupBlob`, and `dot_recovery_handler` | Restores and re-verifies the active blob, then continues the same cold boot. |
 | Ordered ROM handler chain | `dot_locked_recovery_handlers` when reset coordination is disabled | Tries each configured handler according to its retry policy; the first success triggers a warm reset. |
-| ROM I3C recovery service | `I3cDotLockedRecoveryHandler` with `I3cServicesModes::DOT_RECOVERY` in the ordered chain | Accepts status, blob recovery, and recovery-authority override operations while ROM owns the recovery flow. |
+| ROM I3C DOT command service (2.1 only) | `I3cDotLockedRecoveryHandler` with `I3cServicesModes::DOT_RECOVERY` in the ordered chain | Accepts status, blob recovery, and recovery-authority override operations while ROM owns the recovery flow. |
 | ROM MCI mailbox override | `OverrideChallengeRecoveryHandler` with `Mbox0RecoveryTransport` in the ordered chain | Performs the recovery-authority challenge and override flow. The reference emulator wires this path under its `test-dot-recovery` feature. |
 | Reset coordination | `dot_recovery_reset_flow` when local backup recovery does not succeed | Publishes the DOT failure status and halts so the BMC can select fused-owner recovery or regular DOT verification on the next cold boot. |
 | Runtime native commands | `MDRC`, `DOTW`, and `DOTX` | Available when Runtime is already executing; these commands enforce blob HMAC or recovery-key authentication but are not gated by a ROM recovery-mode signal. |
+
+On 2.2 (`CALIPTRA_HW_REV=latest`), the intended workflow is opt-in
+[BMC-coordinated recovery](dot_i3c.md#system-error-recovery-flow) to boot
+with a provisioned fused owner, then authenticated DOT repair in MCU Runtime.
+Return to normal DOT verification on the next cold boot. This does not disable
+the I3C recovery target or automatically enable the BMC reset handshake.
 
 The sections below describe the command-level recovery and override protocols.
 

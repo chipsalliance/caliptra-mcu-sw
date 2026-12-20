@@ -57,8 +57,12 @@ bitflags::bitflags! {
         const DOT_BOOT = 1 << 7;
         /// MCU ROM has a configured DOT locked-state recovery path.
         const DOT_LOCKED_RECOVERY = 1 << 8;
-        /// MCU ROM supports DOT recovery over I3C.
+        /// MCU ROM supports the legacy 2.1 I3C DOT command service.
         const I3C_DOT_RECOVERY = 1 << 9;
+        /// MCU ROM forwards software-handled USB images into the I3C AXI-bypass FIFO.
+        const AXI_STREAMING_USB_BOOT = 1 << 10;
+        /// USB hardware handles OCP recovery and Caliptra consumes its FIFO directly.
+        const HW_OCP_USB_BOOT = 1 << 11;
     }
 }
 
@@ -71,10 +75,14 @@ pub enum FirmwareBootType {
     Unknown = 0,
     /// Firmware was loaded from flash by MCU ROM.
     Flash = 1,
-    /// Firmware used streaming boot.
+    /// Firmware used I3C streaming boot.
     Streaming = 2,
     /// Firmware was loaded over the network.
     Network = 3,
+    /// Firmware was loaded through hardware-assisted USB OCP recovery.
+    HwOcpUsb = 4,
+    /// MCU ROM forwarded USB images through the I3C AXI-bypass recovery FIFO.
+    UsbStreaming = 5,
 }
 
 impl TryFrom<u8> for FirmwareBootType {
@@ -86,6 +94,8 @@ impl TryFrom<u8> for FirmwareBootType {
             value if value == Self::Flash as u8 => Ok(Self::Flash),
             value if value == Self::Streaming as u8 => Ok(Self::Streaming),
             value if value == Self::Network as u8 => Ok(Self::Network),
+            value if value == Self::HwOcpUsb as u8 => Ok(Self::HwOcpUsb),
+            value if value == Self::UsbStreaming as u8 => Ok(Self::UsbStreaming),
             _ => Err(()),
         }
     }
@@ -407,20 +417,57 @@ pub fn get_mcu_rom_capabilities() -> Option<McuRomCapabilities> {
     HandoffData::get()?.mcu_rom_capabilities()
 }
 
-/// Safe accessor for the entire OCP LOCK state in handoff table.
+/// Return OCP LOCK state when the handoff marker and major version are valid.
 /// Available to kernel capsules without requiring unsafe blocks.
 #[cfg(feature = "ocp-lock")]
 #[allow(clippy::result_unit_err)]
 pub fn get_ocp_lock_state() -> Result<&'static OcpLockState, ()> {
-    // SAFETY: HANDOFF is populated by ROM at boot and is read-only for Runtime.
-    // The linker will place the handoff struct in the correct location.
-    unsafe { Ok(&HANDOFF.rom.ocp_lock) }
+    let handoff = HandoffData::get().ok_or(())?;
+    Ok(&handoff.rom.ocp_lock)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::mem::{offset_of, size_of};
+
+    #[test]
+    #[cfg(feature = "ocp-lock")]
+    fn ocp_lock_state_requires_valid_handoff_header() {
+        // This is the only unit test accessing HANDOFF; the others use local tables.
+        let saved = unsafe { core::ptr::read(core::ptr::addr_of!(HANDOFF)) };
+        for (marker, major, minor, valid) in [
+            (0, 0, 0, false),
+            (0, FHT_MAJOR_VERSION, FHT_MINOR_VERSION, false),
+            (FHT_MARKER ^ 1, FHT_MAJOR_VERSION, FHT_MINOR_VERSION, false),
+            (FHT_MARKER, FHT_MAJOR_VERSION - 1, FHT_MINOR_VERSION, false),
+            (FHT_MARKER, FHT_MAJOR_VERSION + 1, FHT_MINOR_VERSION, false),
+            (FHT_MARKER, FHT_MAJOR_VERSION, 0, true),
+            (FHT_MARKER, FHT_MAJOR_VERSION, FHT_MINOR_VERSION, true),
+            (FHT_MARKER, FHT_MAJOR_VERSION, u16::MAX, true),
+        ] {
+            let mut handoff = HandoffData::default();
+            handoff.rom.fht_marker = marker;
+            handoff.rom.fht_major_ver = major;
+            handoff.rom.fht_minor_ver = minor;
+            handoff.rom.ocp_lock.hek_state.active_slot = 2;
+            handoff.rom.ocp_lock.hek_state.total_slots = 8;
+            handoff.rom.ocp_lock.hek_state.active_state = crate::ocp_lock::HekSeedState::Programmed;
+            unsafe { core::ptr::write(core::ptr::addr_of_mut!(HANDOFF), handoff) };
+
+            let result = get_ocp_lock_state();
+            assert_eq!(result.is_ok(), valid, "header {marker:#x}, {major}.{minor}");
+            if let Ok(state) = result {
+                assert_eq!(state.hek_state.active_slot, 2);
+                assert_eq!(state.hek_state.total_slots, 8);
+                assert_eq!(
+                    state.hek_state.active_state,
+                    crate::ocp_lock::HekSeedState::Programmed
+                );
+            }
+        }
+        unsafe { core::ptr::write(core::ptr::addr_of_mut!(HANDOFF), saved) };
+    }
 
     #[test]
     fn handoff_layout_is_append_only() {
@@ -482,6 +529,24 @@ mod tests {
             Some(FirmwareBootType::Network)
         );
 
+        handoff.rom.firmware_boot_type = 4;
+        assert_eq!(
+            handoff.firmware_boot_type(),
+            Some(FirmwareBootType::HwOcpUsb)
+        );
+
+        handoff.rom.firmware_boot_type = 5;
+        assert_eq!(
+            handoff.firmware_boot_type(),
+            Some(FirmwareBootType::UsbStreaming)
+        );
+
+        handoff.rom.firmware_boot_type = 6;
+        assert_eq!(
+            handoff.read_firmware_boot_type(),
+            Err(FirmwareBootTypeReadError::Invalid)
+        );
+
         handoff.rom.firmware_boot_type = u8::MAX;
         assert_eq!(handoff.firmware_boot_type(), None);
         assert_eq!(
@@ -524,5 +589,7 @@ mod tests {
         assert_eq!(McuRomCapabilities::DOT_BOOT.bits(), 1 << 7);
         assert_eq!(McuRomCapabilities::DOT_LOCKED_RECOVERY.bits(), 1 << 8);
         assert_eq!(McuRomCapabilities::I3C_DOT_RECOVERY.bits(), 1 << 9);
+        assert_eq!(McuRomCapabilities::AXI_STREAMING_USB_BOOT.bits(), 1 << 10);
+        assert_eq!(McuRomCapabilities::HW_OCP_USB_BOOT.bits(), 1 << 11);
     }
 }

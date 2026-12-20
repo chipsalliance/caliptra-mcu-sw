@@ -13,9 +13,10 @@ use caliptra_hw_model::{
     CaliptraHwVersion, DeviceLifecycle, HwModel, InitParams as CaliptraInitParams,
     ModelFpgaSubsystem, Output, SecurityState, SubsystemInitParams, XI3CWrapper,
 };
+use caliptra_image_types::FwVerificationPqcKeyType;
 use caliptra_mcu_emulator_registers_generated::network_mbox::NetworkMboxPeripheral;
 use caliptra_mcu_romtime::LifecycleControllerState;
-use caliptra_mcu_romtime::McuBootMilestones;
+use caliptra_mcu_romtime::{McuBootMilestones, McuRomBootStatus};
 use caliptra_mcu_testing_common::i3c::{
     I3cBusCommand, I3cBusResponse, I3cTcriCommand, I3cTcriResponseXfer, ResponseDescriptor,
 };
@@ -40,6 +41,39 @@ const SPDM_READINESS_POLL_CYCLES: u64 = 10_000_000;
 /// carry a pending-read length in bytes 1-2.
 const MCTP_MDB: u8 = 0xAE;
 
+/// Extends the 32 bit cycle counter of the FPGA wrapper to 64 bits.
+///
+/// The hardware counter wraps every 2^32 core clock cycles (240 s at 17.9 MHz, 72 s at 60 MHz)
+/// and restarts from zero while the subsystem is held in reset. `update` must be called at
+/// least once every 2^28 cycles to see each wrap.
+#[derive(Default)]
+struct CycleCounter {
+    last_raw: u32,
+    /// Cycles since the subsystem last left reset.
+    since_reset: u64,
+    /// Cycles counted since the model was created, across subsystem resets.
+    total: u64,
+}
+
+impl CycleCounter {
+    fn update(&mut self, raw: u32) {
+        // A wrap takes the counter from the top sixteenth of its range to the bottom
+        // sixteenth. Any other step backwards is a restart after a subsystem reset.
+        const WRAP_FROM: u32 = 0xf000_0000;
+        const WRAP_TO: u32 = 0x1000_0000;
+        let last = self.last_raw;
+        self.last_raw = raw;
+        if raw >= last || (last >= WRAP_FROM && raw < WRAP_TO) {
+            let delta = u64::from(raw.wrapping_sub(last));
+            self.since_reset += delta;
+            self.total += delta;
+        } else {
+            self.since_reset = u64::from(raw);
+            self.total += u64::from(raw);
+        }
+    }
+}
+
 /// Default private-read length used when the client requests a read
 /// but the IBI did not carry a length (non-MCTP flows).
 const DEFAULT_PRIVATE_READ_LEN: u16 = 256;
@@ -47,6 +81,88 @@ const DEFAULT_PRIVATE_READ_LEN: u16 = 256;
 /// Maximum number of step() calls to retry a client-requested private
 /// read before giving up (target may not have data queued yet).
 const CLIENT_READ_MAX_RETRIES: u32 = 5000;
+
+/// How long the model's teardown waits for the threads spawned with the emulator state.
+const HELPER_THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct OtpBackdoor {
+    ptr: *mut u32,
+    map_size: usize,
+}
+
+impl OtpBackdoor {
+    const SIZE: usize = 8192;
+
+    fn new(base: &ModelFpgaSubsystem) -> Result<Self> {
+        let map_size = base.devs[0]
+            .map_size(4)
+            .map_err(|error| anyhow::anyhow!("OTP mapping size: {error:?}"))?;
+        anyhow::ensure!(map_size >= Self::SIZE, "OTP backdoor mapping is too small");
+        let ptr = base.devs[0]
+            .map_mapping(4)
+            .map_err(|error| anyhow::anyhow!("map OTP backdoor: {error:?}"))?
+            .cast::<u32>();
+        Ok(Self { ptr, map_size })
+    }
+
+    fn read(&self) -> Vec<u8> {
+        let mut data = Vec::with_capacity(Self::SIZE);
+        for index in 0..Self::SIZE / 4 {
+            // FPGA OTP RAM only supports word-wide MMIO, never byte/vector loads.
+            data.extend_from_slice(&unsafe { self.ptr.add(index).read_volatile() }.to_ne_bytes());
+        }
+        data
+    }
+
+    fn write(&mut self, data: &[u8]) {
+        assert_eq!(data.len(), Self::SIZE);
+        for (index, chunk) in data.chunks_exact(4).enumerate() {
+            unsafe {
+                self.ptr
+                    .add(index)
+                    .write_volatile(u32::from_ne_bytes(chunk.try_into().unwrap()));
+            }
+        }
+    }
+}
+
+impl Drop for OtpBackdoor {
+    fn drop(&mut self) {
+        if unsafe { libc::munmap(self.ptr.cast(), self.map_size) } != 0 {
+            eprintln!(
+                "Unmapping FPGA OTP backdoor failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+/// Explicit vendor key parameters override `otp_memory`, as on the emulator.
+fn apply_vendor_key_overrides(
+    otp: &mut [u8],
+    vendor_pk_hash: Option<[u8; 48]>,
+    vendor_pqc_type: Option<FwVerificationPqcKeyType>,
+) {
+    use caliptra_mcu_registers_generated::fuses;
+    if let Some(hash) = vendor_pk_hash {
+        let offset = fuses::OTP_CPTRA_CORE_VENDOR_PK_HASH_0.byte_offset;
+        for (dst, src) in otp[offset..offset + 48]
+            .chunks_exact_mut(4)
+            .zip(hash.chunks_exact(4))
+        {
+            dst.copy_from_slice(&[src[3], src[2], src[1], src[0]]);
+        }
+    }
+    if let Some(pqc_type) = vendor_pqc_type {
+        // Two-bit one-hot linear value, duplicated three times.
+        let value: u8 = match pqc_type {
+            FwVerificationPqcKeyType::MLDSA => 0x07,
+            FwVerificationPqcKeyType::LMS => 0x3f,
+        };
+        let offset = fuses::OTP_CPTRA_CORE_PQC_KEY_TYPE_0.byte_offset;
+        otp[offset..offset + 4].copy_from_slice(&[value, 0, 0, 0]);
+    }
+}
 
 struct CaliptraMmio {
     ptr: *mut u32,
@@ -70,6 +186,7 @@ impl CaliptraMmio {
 }
 
 pub struct ModelFpgaRealtime {
+    otp_backdoor: OtpBackdoor,
     pub base: ModelFpgaSubsystem,
     // TODO(timothytrippel): remove old mechanism of connecting to OpenOCD.
     openocd: Option<TcpStream>,
@@ -89,6 +206,8 @@ pub struct ModelFpgaRealtime {
     i3c_ibi_reads_pending: u32,
     flash_boot: bool,
     check_booted_to_runtime: bool,
+    /// Extension of the 32 bit hardware cycle counter.
+    cycles: CycleCounter,
     caliptra_firmware: Option<Vec<u8>>,
     soc_manifest: Option<Vec<u8>>,
     mcu_firmware: Option<Vec<u8>>,
@@ -107,7 +226,11 @@ impl ModelFpgaRealtime {
     }
 
     fn sync_spdm_responder_readiness(&mut self) {
-        let cycle = self.cycle_count();
+        // Use the count that keeps running across subsystem resets, so that polling does not
+        // pause after a reset.
+        self.cycles
+            .update(self.base.wrapper.regs().cycle_count.get());
+        let cycle = self.cycles.total;
         if cycle < self.next_spdm_readiness_poll_cycle {
             return;
         }
@@ -228,7 +351,15 @@ impl ModelFpgaRealtime {
         read_requests: Arc<Mutex<VecDeque<u16>>>,
     ) {
         while running.load(Ordering::Relaxed) {
-            for rx in i3c_rx.try_iter() {
+            // Block for a short time so that this thread does not spin on a core that the
+            // main loop needs.
+            let rx = match i3c_rx.recv_timeout(Duration::from_millis(1)) {
+                Ok(rx) => rx,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                // No client is left to send commands.
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            {
                 match rx.cmd.cmd {
                     I3cTcriCommand::Regular(ref cmd) => {
                         if cmd.rnw() == 1 {
@@ -244,8 +375,9 @@ impl ModelFpgaRealtime {
                             read_requests.lock().unwrap().push_back(len);
                         } else if !rx.cmd.data.is_empty() {
                             // wait for space in the write FIFOs
-                            while controller.cmd_fifo_level() == 0
-                                || controller.write_fifo_level() < 16
+                            while running.load(Ordering::Relaxed)
+                                && (controller.cmd_fifo_level() == 0
+                                    || controller.write_fifo_level() < 16)
                             {
                                 std::thread::sleep(Duration::from_millis(1));
                             }
@@ -423,9 +555,36 @@ impl ModelFpgaRealtime {
 impl McuHwModel for ModelFpgaRealtime {
     fn step(&mut self) {
         self.base.step();
+        // The custom boot path bypasses Core's boot-time end-of-stash helper.
+        // FPGA MCU tests publish no early SoC measurements. Wait for live Core
+        // registers without delaying ROM-only tests.
+        #[cfg(hw_rev = "latest")]
+        if self.base.mmio.caliptra_mmio().is_some()
+            && self
+                .base
+                .soc_ifc()
+                .cptra_flow_status()
+                .read()
+                .ready_for_mb_processing()
+            && !self.base.soc_ifc().stash_bank_status().read().end_stash()
+        {
+            self.base.assert_end_of_stash();
+            let status = self.base.soc_ifc().stash_bank_status().read();
+            assert!(
+                status.end_stash(),
+                "FPGA END_STASH notification did not latch: {:#010x}",
+                u32::from(status)
+            );
+            println!("[fpga-boot] END_STASH latched");
+        }
         self.handle_i3c();
         self.sync_spdm_responder_readiness();
-        update_ticks(self.cycle_count() / 100); // notify tests about current time, but reduce effective speed
+        // Notify tests about the current time, but reduce effective speed. The tick count
+        // never goes backwards: it keeps counting across wraps of the hardware cycle counter
+        // and across subsystem resets.
+        self.cycles
+            .update(self.base.wrapper.regs().cycle_count.get());
+        update_ticks(self.cycles.total / 100);
     }
 
     fn new_unbooted(params: InitParams) -> Result<Self>
@@ -490,6 +649,9 @@ impl McuHwModel for ModelFpgaRealtime {
             cptra_obf_key: params.cptra_obf_key,
             csr_hmac_key: params.csr_hmac_key,
             itrng_nibbles: params.itrng_nibbles,
+            // The standard MCU FPGA fixtures do not request ES1.
+            #[cfg(hw_rev = "latest")]
+            itrng1_nibbles: None,
             etrng_responses: params.etrng_responses,
             trng_mode: Some(caliptra_hw_model::TrngMode::Internal),
             random_sram_puf: params.random_sram_puf,
@@ -511,29 +673,47 @@ impl McuHwModel for ModelFpgaRealtime {
                     .map(|s| caliptra_hw_model::LifecycleControllerState::from(u8::from(s))),
                 use_strap_secrets: params.use_strap_secrets,
                 target_provisioning_stage: params.target_provisioning_stage,
+                // The reset is released below, after the input wires and the OTP memory are
+                // final.
+                #[cfg(hw_rev = "latest")]
+                hold_in_reset: true,
                 ..Default::default()
             },
         };
         println!("Starting base model");
         let mut base = ModelFpgaSubsystem::new_unbooted(cptra_init)
             .map_err(|e| anyhow::anyhow!("Failed to initialized base model: {e}"))?;
+        let mut otp_backdoor = OtpBackdoor::new(&base)?;
+        for (reg, value) in base
+            .wrapper
+            .regs()
+            .mci_generic_input_wires
+            .iter()
+            .zip(params.initial_mcu_generic_input_wires)
+        {
+            reg.set(value);
+        }
 
         // Overlay test-provided OTP fuse contents (e.g. DOT/recovery fuses) on
         // top of the standard fuses the base model already provisioned. The
-        // base `new_unbooted` powers the subsystem up at the end, latching the
-        // OTP image (buffered secret partitions latch at power-up); mutating
-        // the OTP backing while the controller is live corrupts its background
-        // integrity/consistency checks. Hold the subsystem in reset, OR in the
-        // requested fuses, then power back up so the OTP controller latches
-        // them cleanly. OTP is one-time programmable (bits only go 0->1), and
+        // OTP controller latches the OTP image when the subsystem powers up
+        // (buffered secret partitions latch at power-up); mutating the OTP
+        // backing while the controller is live corrupts its background
+        // integrity/consistency checks. The subsystem is in reset while the
+        // requested fuses are ORed in, so the OTP controller latches them
+        // cleanly. OTP is one-time programmable (bits only go 0->1), and
         // the DOT/vendor-secret partitions are zero in the base image, so the
-        // standard fuses are preserved. The read-modify-write goes through a
-        // heap Vec + `copy_from_slice` so LLVM emits a memcpy: byte-by-byte
-        // writes to the FPGA block RAM fault with SIGBUS.
+        // standard fuses are preserved. Backdoor accesses must stay word-wide
+        // and volatile: byte or vector accesses can fault with SIGBUS.
         if let Some(otp_memory) = params.otp_memory {
-            base.set_subsystem_reset(true);
-            std::thread::sleep(Duration::from_micros(1));
-            let mut otp_data = base.otp_slice().to_vec();
+            // For hw 2.1 the base model has no `hold_in_reset` and has powered the subsystem
+            // up, so it is reset again around the write.
+            #[cfg(not(hw_rev = "latest"))]
+            {
+                base.set_subsystem_reset(true);
+                std::thread::sleep(Duration::from_micros(1));
+            }
+            let mut otp_data = otp_backdoor.read();
             if otp_memory.len() > otp_data.len() {
                 bail!(
                     "otp_memory ({} bytes) is larger than the OTP backing memory ({} bytes)",
@@ -552,8 +732,36 @@ impl McuHwModel for ModelFpgaRealtime {
             for (dst, src) in otp_data.iter_mut().zip(otp_memory.iter()) {
                 *dst |= *src;
             }
-            base.otp_slice().copy_from_slice(&otp_data);
+            apply_vendor_key_overrides(
+                &mut otp_data,
+                params.vendor_pk_hash,
+                params.vendor_pqc_type,
+            );
+            otp_backdoor.write(&otp_data);
+            #[cfg(not(hw_rev = "latest"))]
             base.set_subsystem_reset(false);
+        }
+        // The subsystem is still in reset, so the OTP controller has not read the seed that
+        // the base model wrote.
+        #[cfg(hw_rev = "latest")]
+        if params.blank_uds_seed {
+            use caliptra_mcu_registers_generated::fuses::{
+                SECRET_MANUF_PARTITION_BYTE_OFFSET, SECRET_MANUF_PARTITION_BYTE_SIZE,
+            };
+            let mut otp_data = otp_backdoor.read();
+            otp_data[SECRET_MANUF_PARTITION_BYTE_OFFSET
+                ..SECRET_MANUF_PARTITION_BYTE_OFFSET + SECRET_MANUF_PARTITION_BYTE_SIZE]
+                .fill(0);
+            otp_backdoor.write(&otp_data);
+        }
+        // The first boot starts here. Resetting the subsystem again once the MCU ROM runs
+        // can cut one of its bus transactions short, and its next bus access then hangs.
+        #[cfg(hw_rev = "latest")]
+        {
+            println!("Taking subsystem out of reset");
+            base.set_subsystem_reset(false);
+            // The base model skips this check while it holds the subsystem in reset.
+            base.check_itrng1_mode().map_err(|e| anyhow::anyhow!(e))?;
         }
 
         // In Manufacturing lifecycle, enable IDevID CSR generation by writing
@@ -621,6 +829,7 @@ impl McuHwModel for ModelFpgaRealtime {
 
         let mut m = Self {
             base,
+            otp_backdoor,
 
             openocd: None,
             // TODO: start the I3C socket and hook up to the FPGA model
@@ -634,6 +843,7 @@ impl McuHwModel for ModelFpgaRealtime {
             i3c_ibi_reads_pending: 0,
             flash_boot: params.flash_boot,
             check_booted_to_runtime: params.check_booted_to_runtime,
+            cycles: CycleCounter::default(),
             caliptra_firmware: Some(params.caliptra_firmware.to_vec()).filter(|f| !f.is_empty()),
             soc_manifest: Some(params.soc_manifest.to_vec()).filter(|f| !f.is_empty()),
             mcu_firmware: Some(params.mcu_firmware.to_vec()).filter(|f| !f.is_empty()),
@@ -654,7 +864,7 @@ impl McuHwModel for ModelFpgaRealtime {
         }
 
         // OTP fuse contents were already provisioned above (before boot) using
-        // the SIGBUS-safe Vec + copy_from_slice path. Do NOT write again here:
+        // the word-wide volatile backdoor path. Do NOT write again here:
         // byte-by-byte writes to FPGA block RAM fault with SIGBUS, corrupting
         // the data (only the last byte of each 32-bit word survives).
 
@@ -665,20 +875,15 @@ impl McuHwModel for ModelFpgaRealtime {
     where
         Self: Sized,
     {
-        // Notify MCU ROM it can start loading the fuse registers and boot to runtime
-        let gpio1 = 0xc000_0000;
-        // Notify MCU ROM whether or not we are going to flash boot
-        let gpio1 = if self.flash_boot {
-            gpio1 | (1 << 29)
-        } else {
-            gpio1
-        };
-        let mci_generic_input_wires = &[0, gpio1];
+        // Signal boot and select flash or recovery without clearing the input straps.
+        let wires = &self.base.wrapper.regs().mci_generic_input_wires;
+        let gpio1 = (wires[1].get() | 0xc000_0000) & !(1 << 29);
+        let gpio1 = gpio1 | (u32::from(self.flash_boot) << 29);
         println!(
             "Setting: MCI generic input wires: {:08x?}",
-            mci_generic_input_wires
+            [wires[0].get(), gpio1]
         );
-        self.set_mcu_generic_input_wires(mci_generic_input_wires);
+        wires[1].set(gpio1);
 
         let skip_recovery = self.caliptra_firmware.is_none() && !self.flash_boot;
 
@@ -716,7 +921,6 @@ impl McuHwModel for ModelFpgaRealtime {
             assert!(self
                 .mci_boot_milestones()
                 .contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE));
-            caliptra_mcu_testing_common::set_runtime_started(true);
             // turn off recovery
             self.base.recovery_started = false;
             println!("Resetting I3C controller");
@@ -726,13 +930,29 @@ impl McuHwModel for ModelFpgaRealtime {
                 ctrl.ready.set(false);
             }
             self.base.i3c_controller().unwrap().configure();
+            // Test threads start to use the I3C bus when they see this flag, so set it only
+            // after the controller has been set up again.
+            caliptra_mcu_testing_common::set_runtime_started(true);
         } else {
             // ROM-only mode: wait for recovery to deliver firmware, but don't
             // assert FIRMWARE_BOOT_FLOW_COMPLETE since the ROM may stay in a
             // service loop instead of booting the runtime.
+            // A ROM that enters its I3C services loop reports that in the boot checkpoint, and
+            // a ROM that jumps to firmware sets the boot flow milestone. Either ends the wait
+            // early.
             const ROM_ONLY_WAIT_CYCLES: u64 = 800_000_000;
+            let services_ready = [
+                u16::from(McuRomBootStatus::I3cServicesReady),
+                u16::from(McuRomBootStatus::I3cServicesComplete),
+            ];
             let start_cycle = self.cycle_count();
-            self.step_until(|hw| hw.cycle_count() - start_cycle >= ROM_ONLY_WAIT_CYCLES);
+            self.step_until(|hw| {
+                hw.cycle_count() - start_cycle >= ROM_ONLY_WAIT_CYCLES
+                    || services_ready.contains(&hw.mci_boot_checkpoint())
+                    || hw
+                        .mci_boot_milestones()
+                        .contains(McuBootMilestones::FIRMWARE_BOOT_FLOW_COMPLETE)
+            });
             println!(
                 "ROM-only boot wait completed at cycle count {}, flow status {}",
                 self.cycle_count(),
@@ -819,17 +1039,20 @@ impl McuHwModel for ModelFpgaRealtime {
         todo!()
     }
 
+    /// Returns the core clock cycles since the subsystem last left reset.
     fn cycle_count(&mut self) -> u64 {
-        self.base.wrapper.regs().cycle_count.get() as u64
+        self.cycles
+            .update(self.base.wrapper.regs().cycle_count.get());
+        self.cycles.since_reset
     }
 
     fn save_otp_memory(&self, path: &Path) -> Result<()> {
-        let s = crate::vmem::write_otp_vmem_data(self.base.otp_slice())?;
+        let s = crate::vmem::write_otp_vmem_data(&self.otp_backdoor.read())?;
         Ok(std::fs::write(path, s.as_bytes())?)
     }
 
     fn read_otp_memory(&self) -> Vec<u8> {
-        self.base.otp_slice().to_vec()
+        self.otp_backdoor.read()
     }
 
     fn mcu_manager(&mut self) -> impl McuManager {
@@ -972,6 +1195,7 @@ impl McuManager for &mut ModelFpgaRealtime {
 
 impl SocManager for &mut ModelFpgaRealtime {
     const SOC_IFC_ADDR: u32 = 0x3003_0000;
+    #[cfg(hw_rev = "2.1")]
     const SOC_IFC_TRNG_ADDR: u32 = 0x3003_0000;
     const SOC_MBOX_ADDR: u32 = 0x3002_0000;
 
@@ -993,6 +1217,9 @@ impl SocManager for &mut ModelFpgaRealtime {
 
 impl Drop for ModelFpgaRealtime {
     fn drop(&mut self) {
+        // Ask the threads that use this model's registers to stop.
+        self.state.stop();
+
         self.close_openocd();
 
         // ensure that we put the I3C target into a state where we will reset it properly
@@ -1010,13 +1237,91 @@ impl Drop for ModelFpgaRealtime {
         if let Some(handle) = self.i3c_handle.take() {
             handle.join().expect("Failed to join I3C thread");
         }
+
+        // Dropping the base model puts the subsystem in reset and resets the AXI bus. A
+        // register access by another thread during either reset can hang the board, so
+        // wait for the threads that hold pointers to the registers.
+        let still_running = self
+            .state
+            .wait_for_spawned_threads(HELPER_THREAD_EXIT_TIMEOUT);
+        for location in still_running {
+            println!("Thread spawned at {location} is still running at model teardown");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cycle_counter_counts_across_wrap() {
+        let mut counter = CycleCounter::default();
+        counter.update(0xffff_ff00);
+        assert_eq!(counter.since_reset, 0xffff_ff00);
+        counter.update(0x0000_0100);
+        assert_eq!(counter.since_reset, 0x1_0000_0100);
+        assert_eq!(counter.total, 0x1_0000_0100);
+        counter.update(0x0000_0200);
+        assert_eq!(counter.since_reset, 0x1_0000_0200);
+    }
+
+    #[test]
+    fn test_cycle_counter_restarts_after_reset() {
+        let mut counter = CycleCounter::default();
+        counter.update(500_000_000);
+        // The subsystem was reset and has run for 1000 cycles since.
+        counter.update(1_000);
+        assert_eq!(counter.since_reset, 1_000);
+        assert_eq!(counter.total, 500_001_000);
+        counter.update(3_000);
+        assert_eq!(counter.since_reset, 3_000);
+        assert_eq!(counter.total, 500_003_000);
+    }
+
+    #[test]
+    fn test_cycle_counter_reset_near_top_of_range() {
+        let mut counter = CycleCounter::default();
+        counter.update(0xf800_0000);
+        // A step back that does not end in the bottom sixteenth is a reset.
+        counter.update(0x2000_0000);
+        assert_eq!(counter.since_reset, 0x2000_0000);
+        assert_eq!(counter.total, 0xf800_0000 + 0x2000_0000);
+    }
     use crate::new;
+
+    #[test]
+    fn otp_backdoor_round_trip_and_bounds() {
+        let map_size = OtpBackdoor::SIZE + 4096;
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        let ptr = mapping.cast::<u32>();
+        let sentinel = 0xDEAD_BEEFu32;
+        unsafe {
+            ptr.add(OtpBackdoor::SIZE / 4).write_volatile(sentinel);
+        }
+
+        let mut backdoor = OtpBackdoor { ptr, map_size };
+        let expected: Vec<u8> = (0..OtpBackdoor::SIZE)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        backdoor.write(&expected);
+        assert_eq!(backdoor.read(), expected);
+        assert_eq!(
+            unsafe { ptr.add(OtpBackdoor::SIZE / 4).read_volatile() },
+            sentinel
+        );
+        drop(backdoor);
+    }
 
     #[ignore] // temporarily while we debug the FPGA tests
     #[cfg(feature = "fpga_realtime")]

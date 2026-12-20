@@ -3,7 +3,10 @@
 #![cfg_attr(target_arch = "riscv32", no_std)]
 
 pub mod flash;
+pub mod ram;
+pub use caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM;
 use caliptra_mcu_config::{McuMemoryMap, McuStraps, MemoryRegionType};
+use caliptra_mcu_rom_patch::BLOB_AREA_SIZE;
 
 pub const FPGA_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     rom_offset: 0xb004_0000,
@@ -56,7 +59,10 @@ pub const FPGA_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     handoff_size: 1024,
 
     staging_sram_offset: 0xb00c_0000,
-    staging_sram_size: 256 * 1024,
+    // The FPGA's staging SRAM is 256 KiB. The window stops short of its end, which holds the ROM
+    // patch blob (`staging_sram_offset + staging_sram_size`..): the ROM reads it on every pass,
+    // so nothing else may use it.
+    staging_sram_size: 256 * 1024 - BLOB_AREA_SIZE as u32,
 };
 
 pub const FPGA_MCU_STRAPS: McuStraps = McuStraps {

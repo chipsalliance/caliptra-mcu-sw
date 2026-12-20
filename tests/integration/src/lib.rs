@@ -34,7 +34,10 @@ mod test_i3c_dcr;
 mod test_i3c_faults;
 mod test_i3c_simple;
 mod test_log_flash_usermode;
+mod test_log_ram_usermode;
 mod test_mctp_capsule_loopback;
+#[cfg(not(feature = "fpga_realtime"))]
+mod test_mctp_i3c_pec;
 mod test_mctp_spdm_attestation;
 mod test_mctp_spdm_attestation_pcr_quote;
 mod test_mctp_spdm_responder_conformance;
@@ -44,14 +47,17 @@ mod test_mcu_mbox;
 mod test_ocp_dev_identity_provision_tool;
 mod test_owner_stable_key;
 mod test_pldm_fw_update;
+mod test_pmp_rom_patching;
 mod test_raw_lifecycle_boot;
-#[cfg(all(test, not(feature = "fpga_realtime")))]
+#[cfg(all(test, not(feature = "fpga_realtime"), not(target_arch = "wasm32")))]
 mod test_rom_runtime_compatibility;
 mod test_soc_boot;
 mod test_svn_manifest;
 mod test_sw_pcr_store;
 mod test_timer_alarm;
 mod test_usb_ocp_recovery;
+#[cfg(all(test, hw_rev = "latest"))]
+mod usb;
 
 pub fn platform() -> &'static str {
     if cfg!(feature = "fpga_realtime") {
@@ -75,10 +81,11 @@ mod test {
     use caliptra_mcu_emulator_periph::TapDevice;
     use caliptra_mcu_hw_model::{DefaultHwModel, Fuses, InitParams, McuHwModel, McuManager};
     use caliptra_mcu_testing_common::{i3c::DynamicI3cAddress, DeviceLifecycle, EmulatorState};
+    use caliptra_ureg::MmioMut;
     use random_port::PortPicker;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::AtomicU32;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
     use std::{
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
@@ -123,6 +130,8 @@ mod test {
         pub otp_memory: Option<Vec<u8>>,
         /// Enable FIPS zeroization PPD signal for cold boot testing.
         pub fips_zeroization: bool,
+        /// MCU generic input straps to set before boot.
+        pub initial_mcu_generic_input_wires: [u32; 2],
         pub ocp_lock_en: bool,
         /// If true, drive the MCI generic input wire strap that forces the ROM
         /// to use the `CPTRA_SS_OWNER_PK_HASH` fuse as the owner, bypassing DOT.
@@ -145,14 +154,17 @@ mod test {
         /// Production debug unlock keypairs (ECC384 pub key bytes, MLDSA87 pub key bytes).
         pub prod_dbg_unlock_keypairs: Vec<([u8; 96], [u8; 2592])>,
         pub use_strap_secrets: bool,
-        /// If set, the kernel logging-flash partition is host-side seeded
-        /// with these entries before the firmware boots. Honored on both
-        /// emulator and FPGA via `BootParams::primary_flash_initial_contents`.
+        /// Seed Flash before boot. With RAM selected, use test firmware to
+        /// append TEST_DEBUG_LOG_ENTRIES before starting command services.
         pub seeded_log_entries: Option<&'static [&'static [u8]]>,
         /// If true, include the example app in the runtime build instead of the user app.
         pub example_app: bool,
         /// Cargo profile to use for a from-source runtime build.
         pub profile: Option<&'a str>,
+        /// `(address, bytes)` pairs written over the model's bus after the model
+        /// is created and before it boots, e.g. a ROM patch blob in staging SRAM
+        /// or a preloaded MCI ROM Patch SRAM. Each length must be a multiple of 4.
+        pub sram_preload: Vec<(u32, Vec<u8>)>,
         /// Override the Caliptra firmware SVN. Forces a from-source
         /// Caliptra FW + SoC manifest build (ignoring any prebuilt
         /// Caliptra FW) so the reported `FW_INFO.fw_svn` is known. Only
@@ -161,6 +173,9 @@ mod test {
         /// If true, leave external OTP partitions 0x01/0x02 erased (`0xFF`) at boot
         /// instead of pre-seeding `ECC_DEVID_CERT_DER` and `MLDSA_IDEVID_CERT`.
         pub unprovisioned_idevid_otp: bool,
+        /// If true, capture MCU emulator exit codes in `mcu_exit_status()` instead
+        /// of terminating the test process.
+        pub capture_mcu_exit: bool,
     }
 
     impl Default for TestParams<'_> {
@@ -182,6 +197,7 @@ mod test {
                 custom_caliptra_fw: None,
                 otp_memory: None,
                 fips_zeroization: false,
+                initial_mcu_generic_input_wires: [0; 2],
                 ocp_lock_en: false,
                 force_fuse_owner_pk_hash: false,
                 custom_mcu_rom: None,
@@ -198,12 +214,14 @@ mod test {
                 seeded_log_entries: None,
                 example_app: false,
                 profile: None,
+                sram_preload: Vec::new(),
                 caliptra_svn: None,
                 unprovisioned_idevid_otp: false,
+                capture_mcu_exit: false,
             }
         }
     }
-    static PROJECT_ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
+    pub(crate) static PROJECT_ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
         Path::new(&env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -241,7 +259,9 @@ mod test {
                     format!("mcu_rom_prebuilt_{}.bin", safe_name)
                 };
                 let output = target_binary(&filename);
-                if !output.exists() {
+                // A file left by a run with another bundle or hardware revision is replaced.
+                let up_to_date = std::fs::read(&output).is_ok_and(|old| old == rom_data);
+                if !up_to_date {
                     if let Some(parent) = output.parent() {
                         std::fs::create_dir_all(parent).ok();
                     }
@@ -275,6 +295,30 @@ mod test {
     pub static TEST_LOCK: LazyLock<Mutex<AtomicU32>> =
         LazyLock::new(|| Mutex::new(AtomicU32::new(0)));
 
+    /// Held across every MCU firmware build and while its outputs are read: the bundler writes
+    /// fixed output paths, and the ROM patch tests edit the ROM source while they build.
+    pub(crate) static ROM_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Proof that the caller holds [`ROM_BUILD_LOCK`], and the same lock across test processes.
+    pub(crate) struct BuildLock {
+        _guard: MutexGuard<'static, ()>,
+        _file: std::fs::File,
+    }
+
+    pub(crate) fn build_lock() -> BuildLock {
+        // A failed build poisons the lock; the other tests can still build.
+        let guard = ROM_BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PROJECT_ROOT.join("target");
+        std::fs::create_dir_all(&dir).expect("creating the target directory");
+        let file = std::fs::File::create(dir.join("firmware-build.lock"))
+            .expect("creating the firmware build lock file");
+        file.lock().expect("locking the firmware build lock file");
+        BuildLock {
+            _guard: guard,
+            _file: file,
+        }
+    }
+
     // Compile the ROM for a given feature flag (empty string for default ROM).
     pub fn get_rom_with_feature(feature: &str) -> PathBuf {
         get_or_compile_rom(feature)
@@ -288,8 +332,27 @@ mod test {
         }
     }
 
-    fn compile_rom(feature: &str) -> PathBuf {
-        let requested_feature = feature;
+    pub(crate) fn compile_rom(feature: &str) -> PathBuf {
+        let lock = build_lock();
+        let output = build_rom(&lock, feature, &[], false);
+        if feature.is_empty() {
+            let stable_output = target_binary(&format!("mcu_rom_default_{}.bin", platform()));
+            std::fs::copy(&output, &stable_output).expect("Failed to copy default MCU ROM");
+            stable_output
+        } else {
+            output
+        }
+    }
+
+    /// Builds the ROM with the given features and `--cfg` options. With `patchable`, for ROM
+    /// patching: pinned `noinline` whatever its features, so that a patch can be built for it,
+    /// with its ELF and LLVM IR next to the returned binary, as `<rom>.elf` and `<rom>.ll`.
+    pub(crate) fn build_rom(
+        _lock: &BuildLock,
+        feature: &str,
+        cfgs: &[&str],
+        patchable: bool,
+    ) -> PathBuf {
         let feature = if TEST_HW_REVISION == "2.1.0" {
             if feature.is_empty() {
                 "hw-2-1".to_string()
@@ -306,17 +369,13 @@ mod test {
         let output: PathBuf = caliptra_mcu_builder::rom_build(&CaliptraBuildArgs {
             platform: Some(platform()),
             features: Some(&feature),
+            rom_cfgs: cfgs.iter().map(|cfg| cfg.to_string()).collect(),
+            rom_patchable: patchable,
             ..Default::default()
         })
         .expect("ROM build failed");
         assert!(output.exists());
-        if requested_feature.is_empty() {
-            let stable_output = target_binary(&format!("mcu_rom_default_{}.bin", platform()));
-            std::fs::copy(&output, &stable_output).expect("Failed to copy default MCU ROM");
-            stable_output
-        } else {
-            output
-        }
+        output
     }
 
     pub fn compile_runtime(feature: Option<&str>, example_app: bool) -> PathBuf {
@@ -325,6 +384,16 @@ mod test {
     }
 
     pub fn compile_runtime_with_profile(
+        feature: Option<&str>,
+        example_app: bool,
+        profile: Option<&str>,
+    ) -> PathBuf {
+        build_runtime(&build_lock(), feature, example_app, profile)
+    }
+
+    /// [`compile_runtime_with_profile`] for a caller that holds the build lock.
+    pub(crate) fn build_runtime(
+        _lock: &BuildLock,
         feature: Option<&str>,
         example_app: bool,
         profile: Option<&str>,
@@ -753,6 +822,48 @@ mod test {
     }
 
     pub fn start_runtime_hw_model(params: TestParams) -> DefaultHwModel {
+        let ram_seed_features;
+        let ram_logging = caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
+            == caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
+            || matches!(
+                params.feature,
+                Some(
+                    "test-mctp-vdm-cmds-ram"
+                        | "test-mcu-mbox-cmds-ram"
+                        | "test-defmt-logging-release-ram"
+                )
+            );
+        let params = if ram_logging && params.seeded_log_entries.is_some() {
+            assert_eq!(
+                params.seeded_log_entries.unwrap(),
+                caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES,
+                "RAM test seeding supports the shared debug-log fixture"
+            );
+            assert!(
+                params.custom_mcu_runtime.is_none() && params.firmware_prefix.is_none(),
+                "RAM test seeding requires a runtime built with test-log-ram-seed"
+            );
+            ram_seed_features = match params.feature {
+                Some("test-mctp-vdm-cmds" | "test-mctp-vdm-cmds-ram") => {
+                    "test-mctp-vdm-cmds-ram".to_string()
+                }
+                Some("test-mcu-mbox-cmds" | "test-mcu-mbox-cmds-ram") => {
+                    "test-mcu-mbox-cmds-ram".to_string()
+                }
+                Some("test-defmt-logging-release" | "test-defmt-logging-release-ram") => {
+                    "test-defmt-logging-release-ram".to_string()
+                }
+                Some(feature) if !feature.is_empty() => format!("{feature},test-log-ram-seed"),
+                _ => "test-log-ram-seed".to_string(),
+            };
+            TestParams {
+                feature: Some(&ram_seed_features),
+                seeded_log_entries: None,
+                ..params
+            }
+        } else {
+            params
+        };
         let TestBinaries {
             vendor_pk_hash_u8,
             caliptra_rom,
@@ -814,6 +925,7 @@ mod test {
                 .ok()
                 .and_then(|binaries| binaries.network_rom(params.network_rom_feature).ok())
                 .unwrap_or_else(|| {
+                    let _lock = build_lock();
                     caliptra_mcu_builder::network_rom_build(params.network_rom_feature)
                         .ok()
                         .and_then(|path| std::fs::read(path).ok())
@@ -931,7 +1043,7 @@ mod test {
             params.seeded_log_entries,
         );
 
-        caliptra_mcu_hw_model::new(InitParams {
+        let mut hw = caliptra_mcu_hw_model::new_unbooted(InitParams {
             fuses: Fuses {
                 fuse_pqc_key_type: params.vendor_pqc_type.map(|t| t as u32).unwrap_or(0),
                 vendor_pk_hash,
@@ -959,6 +1071,7 @@ mod test {
             network_boot: params.network_boot,
             ocp_lock_en: params.ocp_lock_en,
             fips_zeroization: params.fips_zeroization,
+            initial_mcu_generic_input_wires: params.initial_mcu_generic_input_wires,
             force_fuse_owner_pk_hash: params.force_fuse_owner_pk_hash,
             debug_intent: params.debug_intent,
             prod_dbg_unlock_keypairs: params
@@ -968,9 +1081,31 @@ mod test {
                 .collect(),
             active_i3c1: params.active_i3c1,
             use_strap_secrets: params.use_strap_secrets,
+            capture_mcu_exit: params.capture_mcu_exit,
             ..Default::default()
         })
-        .unwrap()
+        .unwrap();
+        for (addr, bytes) in &params.sram_preload {
+            write_words(&mut hw, *addr, bytes);
+        }
+        hw.boot().unwrap();
+        hw
+    }
+
+    /// Writes `bytes` as 32-bit words at bus address `addr` (staging SRAM, MCI ROM Patch SRAM,
+    /// ...).
+    pub(crate) fn write_words(hw: &mut DefaultHwModel, addr: u32, bytes: &[u8]) {
+        assert!(
+            bytes.len().is_multiple_of(4),
+            "SRAM preload must be whole words"
+        );
+        let mut mcu = hw.mcu_manager();
+        let mmio = mcu.mmio_mut();
+        for (i, word) in bytes.chunks_exact(4).enumerate() {
+            let word = u32::from_le_bytes(word.try_into().unwrap());
+            // SAFETY: the model's bus decodes the address.
+            unsafe { mmio.write_volatile((addr as usize + i * 4) as *mut u32, word) };
+        }
     }
 
     pub(crate) fn write_valid_partition_table_for_runtime_flash_load(flash: &mut Vec<u8>) {
@@ -1060,6 +1195,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
     ) -> i32 {
@@ -1077,6 +1213,7 @@ mod test {
             caliptra_builder,
             hw_revision,
             fuse_soc_manifest_svn,
+            fuse_mcu_runtime_svn,
             fuse_soc_manifest_max_svn,
             fuse_vendor_test_partition,
         );
@@ -1099,6 +1236,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
     ) -> Command {
@@ -1295,6 +1433,13 @@ mod test {
                 emulator_args.extend([
                     "--fuse-soc-manifest-svn".to_string(),
                     soc_manifest_svn.to_string(),
+                ]);
+            }
+
+            if let Some(mcu_runtime_svn) = fuse_mcu_runtime_svn {
+                emulator_args.extend([
+                    "--fuse-mcu-runtime-svn".to_string(),
+                    mcu_runtime_svn.to_string(),
                 ]);
             }
 
@@ -1526,6 +1671,7 @@ mod test {
         caliptra_builder: Option<CaliptraBuilder>,
         hw_revision: Option<String>,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         fuse_vendor_test_partition: Option<Vec<u8>>,
         primary_flash_file: Option<tempfile::NamedTempFile>,
@@ -1549,6 +1695,7 @@ mod test {
             caliptra_builder,
             hw_revision,
             fuse_soc_manifest_svn,
+            fuse_mcu_runtime_svn,
             fuse_soc_manifest_max_svn,
             fuse_vendor_test_partition,
         );
@@ -1689,6 +1836,7 @@ mod test {
             secondary_flash_path,
             Some(caliptra_builder),
             Some("2.1.0".to_string()),
+            None,
             None,
             None,
             None,
@@ -1876,6 +2024,7 @@ mod test {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(0, test);
 
@@ -1886,7 +2035,22 @@ mod test {
         lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Starts the flash service with the ECC and ML-DSA IDevID certificates in the external
+    /// OTP partition.
     pub fn run_imaginary_flash_controller_service(hw: &mut DefaultHwModel) {
+        start_imaginary_flash_controller_service(hw, true)
+    }
+
+    /// Starts the flash service with an erased external OTP partition.
+    ///
+    /// For tests that do not use the IDevID certificates. When the certificates are present
+    /// the runtime reads them at start with one flash page request per word, about 2,000
+    /// requests.
+    pub fn run_imaginary_flash_controller_service_without_idevid_certs(hw: &mut DefaultHwModel) {
+        start_imaginary_flash_controller_service(hw, false)
+    }
+
+    fn start_imaginary_flash_controller_service(hw: &mut DefaultHwModel, seed_idevid_certs: bool) {
         #[cfg(feature = "fpga_realtime")]
         {
             use crate::test::{
@@ -1894,8 +2058,8 @@ mod test {
             };
             let primary_flash_initial_contents = build_primary_flash_initial_contents(
                 hw.primary_flash_initial_contents().map(Vec::from),
-                Some(&ECC_DEVID_CERT_DER),
-                Some(&MLDSA_IDEVID_CERT),
+                seed_idevid_certs.then_some(&ECC_DEVID_CERT_DER[..]),
+                seed_idevid_certs.then_some(&MLDSA_IDEVID_CERT[..]),
                 None,
             );
             let mci_ptr = hw.base.mmio.mci().unwrap().ptr as u64;
@@ -1906,7 +2070,8 @@ mod test {
         }
         #[cfg(not(feature = "fpga_realtime"))]
         {
-            let _ = hw; // suppress unused variable warning
+            // The emulator's flash is part of the model.
+            let _ = (hw, seed_idevid_certs);
         }
     }
 
@@ -1961,6 +2126,7 @@ mod test {
     run_test!(test_doe_transport_loopback, example_app);
     run_test!(test_doe_user_loopback, example_app);
     run_test!(test_doe_discovery, example_app);
+    run_test!(test_spdm_session_retention, nightly);
     run_test!(test_get_device_state, example_app);
     run_test!(test_flash_ctrl_init);
     run_test!(test_flash_ctrl_read_write_page);
@@ -1972,6 +2138,52 @@ mod test {
     run_test!(test_log_flash_linear);
     #[cfg(not(feature = "fpga_realtime"))]
     run_test!(test_log_flash_usermode, example_app);
+    #[cfg(not(feature = "fpga_realtime"))]
+    #[test]
+    fn test_logging_driver() {
+        let lock = TEST_LOCK.lock().unwrap();
+        lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let feature = "test-logging-driver";
+        let runtime = get_or_compile_runtime(feature, true);
+        let builder = create_caliptra_builder_with_prebuilt(runtime.clone(), feature);
+        let flash_storage = tempfile::tempdir().expect("Failed to create test flash directory");
+        let output = runtime_command(
+            feature,
+            ROM.to_path_buf(),
+            runtime,
+            PortPicker::new().random(true).pick().unwrap().to_string(),
+            true,
+            DeviceLifecycle::Production,
+            None,
+            None,
+            None,
+            None,
+            builder,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .arg("--flash-storage-dir")
+        .arg(flash_storage.path())
+        .output()
+        .expect("Failed to run logging driver regression");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        print!("{stdout}");
+        eprint!("{stderr}");
+        assert!(output.status.success(), "Logging driver emulator failed");
+        assert!(
+            stderr.contains("logging-driver: PASS"),
+            "logging driver regressions did not reach their completion marker"
+        );
+        lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "fpga_realtime"))]
+    run_test!(test_log_ram_usermode, example_app);
+    #[cfg(not(feature = "fpga_realtime"))]
+    run_test!(test_log_ram_linear, example_app);
     run_test!(test_mctp_ctrl_cmds);
     run_test!(test_mctp_user_loopback, example_app);
     run_test!(test_pldm_discovery);
@@ -2014,6 +2226,7 @@ mod test {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(0, test);
 
@@ -2047,6 +2260,7 @@ mod test {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(0, test);
 
@@ -2062,6 +2276,7 @@ mod test {
         };
         let name = format!("runtime-{}.bin", feature);
         println!("Compiling test firmware {}", &feature);
+        let build = build_lock();
         let test_runtime = caliptra_mcu_builder::runtime_build_with_apps(&CaliptraBuildArgs {
             features: Some(feature),
             output_name: Some(name),
@@ -2071,6 +2286,7 @@ mod test {
         })
         .expect("Runtime build failed");
         assert!(test_runtime.exists());
+        drop(build);
 
         let fuse_vendor_hashes_prod_partition = {
             let n = if fuse_svn > 128 { 128 } else { fuse_svn };
@@ -2093,6 +2309,7 @@ mod test {
             i3c_port,
             true,
             DeviceLifecycle::Production,
+            None,
             None,
             None,
             None,

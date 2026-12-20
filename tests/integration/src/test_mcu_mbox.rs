@@ -71,6 +71,33 @@ pub mod test {
     type Hkdf384 = Hkdf<Sha384>;
     type Hkdf512 = Hkdf<Sha512>;
 
+    /// Longest wait for the firmware's mailbox service, in emulator ticks.
+    const MAILBOX_READY_TIMEOUT_TICKS: u32 = 5_000_000;
+    /// Emulator ticks between two checks for the firmware's mailbox service.
+    const MAILBOX_READY_POLL_TICKS: u32 = 1_000;
+
+    /// Waits until the firmware reports that its mailbox service is running, for at most
+    /// `MAILBOX_READY_TIMEOUT_TICKS`.
+    fn wait_for_mailbox_ready(mci_ptr: u64) {
+        use caliptra_mcu_romtime::McuBootMilestones;
+        use tock_registers::interfaces::Readable;
+        // SAFETY: `mci_ptr` is the address of the model's MCI register mapping. The test joins
+        // the thread that calls this before it drops the model.
+        let mci = unsafe { caliptra_mcu_romtime::StaticRef::new(mci_ptr as *const mci::regs::Mci) };
+        let mut waited_ticks = 0;
+        while waited_ticks < MAILBOX_READY_TIMEOUT_TICKS
+            && caliptra_mcu_testing_common::is_emulator_running()
+        {
+            let milestones =
+                McuBootMilestones::from((mci.mci_reg_fw_flow_status.get() >> 16) as u16);
+            if milestones.contains(McuBootMilestones::FIRMWARE_MAILBOX_READY) {
+                return;
+            }
+            sleep_emulator_ticks(MAILBOX_READY_POLL_TICKS);
+            waited_ticks += MAILBOX_READY_POLL_TICKS;
+        }
+    }
+
     struct StopEmulatorOnDrop;
 
     impl Drop for StopEmulatorOnDrop {
@@ -82,16 +109,24 @@ pub mod test {
     /// Chunk size for splitting large AES-GCM payloads.
     /// Set to 2048 to ensure total request (headers ~140 bytes + data) fits within 4K SRAM.
     const AES_GCM_CHUNK_SIZE: usize = 2048;
+    /// Emulator ticks between two checks for a mailbox response.
+    const RESPONSE_POLL_TICKS: u32 = 1_000;
 
     #[derive(Clone, Copy)]
     enum McuMboxTestSuite {
         All,
         AesCommandValidation,
+        LogCommands,
     }
 
     #[test]
     pub fn test_mcu_mbox_cmds() {
         start_mcu_mbox_tests("test-mcu-mbox-cmds", McuMboxTestSuite::All);
+    }
+
+    #[test]
+    pub fn test_mcu_mbox_cmds_ram_logs() {
+        start_mcu_mbox_tests("test-mcu-mbox-cmds-ram", McuMboxTestSuite::LogCommands);
     }
 
     #[test]
@@ -247,7 +282,20 @@ pub mod test {
         // sending a command over mbox0. If this host service is not running to process
         // the read, the MCU will hold the mailbox lock forever, causing the integration
         // test thread to time out waiting for the lock.
-        crate::test_fpga_flash_ctrl::test::run_imaginary_flash_controller_service(mci_ptr);
+        // The flash file outlives a test run, so write the contents this test expects: an
+        // erased flash with the seeded log entries.
+        let flash_entries = if feature == "test-mcu-mbox-cmds-ram"
+            || caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM
+                == caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
+        {
+            &[][..]
+        } else {
+            caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES
+        };
+        crate::test_fpga_flash_ctrl::test::run_imaginary_flash_controller_service_with_log(
+            mci_ptr,
+            flash_entries,
+        );
         let caliptra_runtime_version = hw
             .caliptra_soc_manager()
             .soc_ifc()
@@ -257,10 +305,10 @@ pub mod test {
         let core_req = CoreReqHeader {
             chksum: calc_checksum(CommandId::CAPABILITIES.into(), &[]),
         };
-        let core_resp = hw
-            .caliptra_mailbox_execute(CommandId::CAPABILITIES.into(), core_req.as_bytes())
-            .expect("Core CAPABILITIES command failed")
-            .expect("Core CAPABILITIES returned no response");
+        // The MCU runtime uses the Caliptra mailbox while it starts, so the lock can be held.
+        let core_resp =
+            crate::runtime::core_request(&mut hw, CommandId::CAPABILITIES, core_req.as_bytes())
+                .expect("Core CAPABILITIES command failed");
         let core_capabilities = CapabilitiesResp::read_from_bytes(&core_resp)
             .expect("invalid Core CAPABILITIES response")
             .capabilities;
@@ -271,8 +319,7 @@ pub mod test {
             if !caliptra_mcu_testing_common::is_emulator_running() {
                 exit(-1);
             }
-            // Wait for firmware to initialize
-            sleep_emulator_ticks(5_000_000);
+            wait_for_mailbox_ready(mci_ptr);
             let mci_base =
                 unsafe { caliptra_mcu_romtime::StaticRef::new(mci_ptr as *const mci::regs::Mci) };
             let mbox_transport = McuMailboxTransport::new(mci_base);
@@ -288,6 +335,7 @@ pub mod test {
                     .direct_test_process_and_check(&feature)
                     .and_then(|_| test.test_send_receive(&feature)),
                 McuMboxTestSuite::AesCommandValidation => test.add_aes_command_validation_tests(),
+                McuMboxTestSuite::LogCommands => test.add_log_cmds_tests(),
             };
             if result.is_err() {
                 println!("Failed");
@@ -392,7 +440,7 @@ pub mod test {
                             );
                             return Err(McuMailboxError::Timeout);
                         }
-                        sleep_emulator_ticks(100_000);
+                        sleep_emulator_ticks(RESPONSE_POLL_TICKS);
                     }
                     Err(e) => {
                         if continue_on_error {
@@ -403,7 +451,7 @@ pub mod test {
                                 );
                                 return Err(McuMailboxError::Timeout);
                             }
-                            sleep_emulator_ticks(100_000);
+                            sleep_emulator_ticks(RESPONSE_POLL_TICKS);
                         } else {
                             return Err(e);
                         }
@@ -1038,8 +1086,9 @@ pub mod test {
                     .map_err(|_| ())?;
                 assert_eq!(resp_hdr.data_len as usize, req_len);
 
-                // Check random data generated is non-zero for lengths > 0
-                if req_len > 0 {
+                // Check random data generated is non-zero. Short outputs are skipped: a single
+                // random byte is zero once in 256 runs.
+                if req_len >= 16 {
                     let random_data = &resp[VAR_HEADER_SIZE..VAR_HEADER_SIZE + req_len];
                     assert!(
                         random_data.iter().copied().reduce(|a, b| (a | b)).unwrap() != 0,
@@ -1733,23 +1782,31 @@ pub mod test {
             let shared_secret = deriver.derive_to_vec().unwrap();
             println!("  Computed shared secret via OpenSSL");
 
-            // Step 3: Calculate the shared secret using the MCU mailbox
+            // Step 3: Calculate the shared secret using the MCU mailbox. The raw
+            // ECDH secret can only be used as input to HKDF Extract.
             let mut send_exchange_data = [0u8; CMB_ECDH_EXCHANGE_DATA_MAX_SIZE];
             send_exchange_data[..b_exchange_data.len()].copy_from_slice(b_exchange_data);
-            let cmk = self.ecdh_finish(&resp, &send_exchange_data, CmKeyUsage::Aes)?;
-            println!("  Derived shared key via mailbox");
+            let shared_secret_cmk =
+                self.ecdh_finish(&resp, &send_exchange_data, CmKeyUsage::Hmac)?;
+            println!("  Derived shared secret via mailbox");
 
-            // Step 4: Verify by comparing AES-GCM encryption
-            // Use the CMK to encrypt a known plaintext via mailbox
+            // Derive an AES key from the ECDH shared secret on both sides.
+            let salt = [0x42; 48];
+            let info = b"Caliptra MCU ECDH test AES key";
+            let salt_cmk = self.import_key(&salt, CmKeyUsage::Hmac)?;
+            let prk_cmk =
+                self.hkdf_extract(&shared_secret_cmk, &salt_cmk, CmHashAlgorithm::Sha384)?;
+            let cmk =
+                self.hkdf_expand(&prk_cmk, CmHashAlgorithm::Sha384, CmKeyUsage::Aes, 32, info)?;
+            let expected_key =
+                rustcrypto_hkdf(CmHashAlgorithm::Sha384, &shared_secret, &salt, info, 32);
+
+            // Verify by comparing AES-GCM encryption using the derived key.
             let plaintext = [0u8; 16];
             let (iv, tag, ciphertext) = self.aes_gcm_encrypt(&cmk, &[], &plaintext)?;
-            println!("  Encrypted test data via mailbox");
+            let (rtag, rciphertext) = rustcrypto_gcm_encrypt(&expected_key, &iv, &[], &plaintext);
 
-            // Encrypt the same plaintext using RustCrypto with OpenSSL-derived shared secret
-            let (rtag, rciphertext) =
-                rustcrypto_gcm_encrypt(&shared_secret[..32], &iv, &[], &plaintext);
-
-            // Compare results - if they match, both sides derived the same shared secret
+            // Matching outputs confirm both sides derived the same AES key.
             assert_eq!(
                 ciphertext, rciphertext,
                 "Ciphertext should match between mailbox and OpenSSL"
@@ -1760,8 +1817,11 @@ pub mod test {
             );
             println!("  Verified: ciphertext and tags match!");
 
-            // Clean up CMK created by ecdh_finish to avoid resource leaks
+            // Clean up CMKs created during ECDH and HKDF.
             self.delete_key(&cmk)?;
+            self.delete_key(&prk_cmk)?;
+            self.delete_key(&salt_cmk)?;
+            self.delete_key(&shared_secret_cmk)?;
 
             println!("ECDH tests passed");
             Ok(())
@@ -2897,7 +2957,7 @@ pub mod test {
                 McuCommandId::MC_AES_GCM_DECRYPT_INIT.0,
                 &CmAesGcmDecryptInitReq {
                     cmk: cmk.clone(),
-                    iv: *iv,
+                    iv: <[u32; 3]>::read_from_bytes(iv.as_bytes()).unwrap(),
                     aad_size: (MAX_CMB_DATA_SIZE + 1) as u32,
                     ..Default::default()
                 },
@@ -2984,7 +3044,7 @@ pub mod test {
                 let mut request = CmAesGcmDecryptFinalReq {
                     context,
                     tag_len,
-                    tag: *tag,
+                    tag: <[u32; 4]>::read_from_bytes(tag.as_bytes()).unwrap(),
                     ciphertext_size: ciphertext.len() as u32,
                     ..Default::default()
                 };
@@ -3011,7 +3071,7 @@ pub mod test {
             let mut request = CmAesGcmDecryptFinalReq {
                 context,
                 tag_len,
-                tag,
+                tag: <[u32; 4]>::read_from_bytes(tag.as_bytes()).unwrap(),
                 ciphertext_size: ciphertext.len() as u32,
                 ..Default::default()
             };
@@ -3055,7 +3115,7 @@ pub mod test {
         ) -> Result<[u8; CMB_AES_GCM_ENCRYPTED_CONTEXT_SIZE], ()> {
             let mut request = CmAesGcmDecryptInitReq {
                 cmk: cmk.clone(),
-                iv: *iv,
+                iv: <[u32; 3]>::read_from_bytes(iv.as_bytes()).unwrap(),
                 aad_size: aad.len() as u32,
                 ..Default::default()
             };
@@ -3543,7 +3603,6 @@ pub mod test {
             Ok(())
         }
 
-        #[allow(dead_code)] // disabled on FPGA pending flash arbitration
         fn add_log_cmds_tests(&mut self) -> Result<(), ()> {
             println!("Running MC_GET_LOG / MC_CLEAR_LOG tests");
 

@@ -63,7 +63,7 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalAlloc for McuSpdmPal<
     }
 
     fn large_buffered_msg_capacity(&self) -> usize {
-        self.large_buffered_msg_capacity
+        self.large_buffered_msg_capacity as usize
     }
 
     type LargeBuf = BitmapBytes<'static>;

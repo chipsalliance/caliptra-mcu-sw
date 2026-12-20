@@ -1,6 +1,14 @@
 # DOT I3C Recovery Protocol
 
-This document specifies the I3C-based transport protocol used for Device Ownership Transfer (DOT) recovery and override in the MCU ROM. For the overall DOT specification, see [Device Ownership Transfer](dot.md). For the general I3C services framework and framing, see [ROM I3C Services](rom_i3c_services.md).
+The interactive MCU ROM DOT recovery and override commands described here are
+available only on Caliptra 2.1. On 2.2 (`latest`), use the separate
+[BMC reset coordination](#system-error-recovery-flow) and the
+[MCU Runtime DOT commands](dot.md#recovery-mechanisms) instead. The I3C OCP
+recovery target remains available for the reset handshake and firmware
+streaming on both revisions.
+
+For the overall DOT specification, see [Device Ownership Transfer](dot.md).
+For legacy I3C services framing, see [ROM I3C Services](rom_i3c_services.md).
 
 ## Overview
 
@@ -181,7 +189,7 @@ The DOT recovery reset flow uses the following `DEVICE_STATUS_0` value:
 4. MCU ROM validates the DOT blob HMAC through Caliptra Core HMAC services.
 5. If the DOT blob is empty/corrupt or DOT blob HMAC validation fails, MCU ROM enters the Caliptra SS error handling flow. A low-level DOT flash read error is a direct fatal error.
 6. If DOT blob HMAC validation succeeds, MCU ROM obtains the owner PK hash from the DOT blob.
-7. MCU ROM sends the owner PK hash to Caliptra Core with `INSTALL_OWNER_PK_HASH`.
+7. MCU ROM installs the owner PK hash in Caliptra Core using `INSTALL_OWNER_PK_HASH` on 2.1 or the owner-hash registers on 2.2.
 8. MCU ROM sends `RI_DOWNLOAD_FIRMWARE` to Caliptra Core.
 9. If non-streaming/SPI boot is used, Caliptra Core loads the firmware bundle through the AXI recovery/streaming boot path.
 10. If I3C streaming boot is used, Caliptra Core loads the firmware bundle through the I3C streaming boot path.
@@ -196,6 +204,10 @@ The DOT recovery reset flow uses the following `DEVICE_STATUS_0` value:
 
 ### System Error Recovery Flow
 
+This flow requires platform opt-in via `dot_recovery_reset_flow`, a BMC
+that answers the handshake on each cold boot, and a provisioned fused owner
+for the fallback. It does not use the legacy ROM command service.
+
 1. BMC waits for the device to indicate clean boot through `I3CCSR.I3C_EC.SecFwRecoveryIf.DEVICE_STATUS_0`.
 2. If there is an error, BMC reads the failing scenario or error code from device status, fatal error registers, boot status, or platform-specific sideband state. Example failures include:
     - SPI firmware flash boot failed / switch to streaming boot.
@@ -209,5 +221,5 @@ The DOT recovery reset flow uses the following `DEVICE_STATUS_0` value:
     - `0x11`: continue with regular boot.
 6. Caliptra MCU ROM waits for `I3CCSR.I3C_EC.SecFwRecoveryIf.DEVICE_RESET.RESET_CTRL` to be either `0x10` or `0x11` early in cold boot.
 7. Caliptra MCU ROM goes through the boot flow:
-    - If `I3CCSR.I3C_EC.SecFwRecoveryIf.DEVICE_RESET.RESET_CTRL = 0x10`, MCU ROM loads the fused owner PK hash into Caliptra Core with `INSTALL_OWNER_PK_HASH`.
+    - If `I3CCSR.I3C_EC.SecFwRecoveryIf.DEVICE_RESET.RESET_CTRL = 0x10`, MCU ROM installs the fused owner PK hash through the interface for the selected revision.
     - If `I3CCSR.I3C_EC.SecFwRecoveryIf.DEVICE_RESET.RESET_CTRL = 0x11`, MCU ROM continues with regular DOT HMAC blob verification and the remaining boot flow.

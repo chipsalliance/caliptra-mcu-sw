@@ -47,6 +47,7 @@ mod test {
         builder: Option<CaliptraBuilder>,
         flash_offset: usize,
         fuse_soc_manifest_svn: Option<u8>,
+        fuse_mcu_runtime_svn: Option<u8>,
         fuse_soc_manifest_max_svn: Option<u8>,
         device_security_state: Option<DeviceLifecycle>,
     }
@@ -243,6 +244,7 @@ mod test {
             opts.builder.clone(),
             Some("2.1.0".to_string()),
             opts.fuse_soc_manifest_svn,
+            opts.fuse_mcu_runtime_svn,
             opts.fuse_soc_manifest_max_svn,
             None,
         )
@@ -360,6 +362,106 @@ mod test {
         assert_eq!(0, test);
     }
 
+    #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+    fn rebuild_boot_images_for_manifest(opts: &TestOptions, new_options: &mut TestOptions) {
+        let new_soc_manifest = new_options
+            .builder
+            .as_mut()
+            .unwrap()
+            .get_soc_manifest(None)
+            .ok();
+        let owner_auth_manifest = new_options
+            .builder
+            .as_mut()
+            .unwrap()
+            .get_owner_auth_manifest(None)
+            .ok();
+        let owner_measurement_policy = new_options
+            .builder
+            .as_mut()
+            .unwrap()
+            .get_owner_measurement_policy(None)
+            .ok();
+
+        if opts.primary_flash_image_path.is_some() {
+            let flash_offset = opts
+                .partition_table
+                .as_ref()
+                .and_then(|pt| pt.get_active_partition().1.as_ref().map(|p| p.offset))
+                .unwrap_or(0);
+            let (_, flash_image_path) = create_flash_image_with_owner_manifest(
+                new_options.builder.as_mut().unwrap().get_caliptra_fw().ok(),
+                new_soc_manifest.clone(),
+                Some(opts.runtime.clone()),
+                owner_auth_manifest.clone(),
+                owner_measurement_policy.clone(),
+                Some(new_options.soc_images.clone()),
+                Some(new_options.owner_soc_images.clone()),
+                opts.partition_table.clone(),
+                flash_offset,
+                new_options.soc_images_paths.clone(),
+            );
+            new_options.primary_flash_image_path = Some(flash_image_path.clone());
+            new_options.secondary_flash_image_path = Some(flash_image_path);
+        }
+
+        if opts.pldm_fw_pkg_path.is_some() {
+            let (_, flash_image_path) = create_flash_image_with_owner_manifest(
+                new_options.builder.as_mut().unwrap().get_caliptra_fw().ok(),
+                new_soc_manifest,
+                Some(opts.runtime.clone()),
+                owner_auth_manifest,
+                owner_measurement_policy,
+                Some(new_options.soc_images.clone()),
+                Some(new_options.owner_soc_images.clone()),
+                None,
+                0,
+                new_options.soc_images_paths.clone(),
+            );
+            let flash_image = std::fs::read(flash_image_path).expect("Failed to read flash image");
+            let pldm_manifest =
+                get_streaming_boot_pldm_fw_manifest(&get_device_uuid(), &flash_image);
+            new_options.pldm_fw_pkg_path = Some(create_pldm_fw_package(&pldm_manifest));
+        }
+    }
+
+    #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+    fn test_mcu_runtime_svn_lt_fuse(opts: &TestOptions) {
+        let mut new_options = opts.clone();
+        let builder = new_options.builder.as_mut().unwrap();
+        builder.set_mcu_runtime_svn(Some(8));
+        builder
+            .replace_manifest_config(new_options.soc_images.clone(), Some(10))
+            .unwrap();
+        new_options.fuse_soc_manifest_svn = Some(9);
+        new_options.fuse_soc_manifest_max_svn = Some(13);
+        new_options.fuse_mcu_runtime_svn = Some(10);
+        new_options.device_security_state = Some(DeviceLifecycle::Manufacturing);
+        rebuild_boot_images_for_manifest(opts, &mut new_options);
+        let test = run_runtime_with_options(&new_options);
+        assert_ne!(0, test);
+    }
+
+    #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+    fn test_mcu_runtime_svn_good(opts: &TestOptions) {
+        let mut new_options = opts.clone();
+        let builder = new_options.builder.as_mut().unwrap();
+        // Set MCU Runtime SVN above FUSE_SOC_MANIFEST_MAX_SVN (13) and
+        // distinct from SoC Manifest SVN (10) to confirm independence.
+        builder.set_mcu_runtime_svn(Some(20));
+        builder
+            .replace_manifest_config(new_options.soc_images.clone(), Some(10))
+            .unwrap();
+        new_options.fuse_soc_manifest_svn = Some(9);
+        new_options.fuse_soc_manifest_max_svn = Some(13);
+        new_options.fuse_mcu_runtime_svn = Some(20);
+        new_options.device_security_state = Some(DeviceLifecycle::Manufacturing);
+        rebuild_boot_images_for_manifest(opts, &mut new_options);
+
+        let test = run_runtime_with_options(&new_options);
+        assert_eq!(0, test);
+    }
+
     // Test case: Image ID in the SOC manifest is different from the one being authorized in the firmware
     fn test_boot_invalid_image_id(opts: &TestOptions) {
         let mut new_options = opts.clone();
@@ -456,10 +558,26 @@ mod test {
             .unwrap();
 
         // Update the SOC manifest in the flash image
-        let (_, flash_image_path) = create_flash_image(
+        let owner_auth_manifest = new_options
+            .builder
+            .as_mut()
+            .unwrap()
+            .get_owner_auth_manifest(None)
+            .unwrap();
+        let owner_measurement_policy = new_options
+            .builder
+            .as_mut()
+            .unwrap()
+            .get_owner_measurement_policy(None)
+            .unwrap();
+        let (_, flash_image_path) = create_flash_image_with_owner_manifest(
             new_options.builder.as_mut().unwrap().get_caliptra_fw().ok(),
             Some(soc_manifest),
             Some(new_options.runtime.clone()),
+            Some(owner_auth_manifest),
+            Some(owner_measurement_policy),
+            Some(new_options.soc_images.clone()),
+            Some(new_options.owner_soc_images.clone()),
             new_options.partition_table.clone(),
             new_options.flash_offset,
             new_options.soc_images_paths.clone(),
@@ -471,7 +589,7 @@ mod test {
         };
 
         let test = run_runtime_with_options(&new_options);
-        assert_ne!(0, test);
+        assert_eq!(1, test, "invalid image range must fail in MCU firmware");
     }
 
     // Test case: Test booting from secondary flash
@@ -1047,6 +1165,7 @@ mod test {
             builder: Some(builder),
             flash_offset,
             fuse_soc_manifest_svn: None,
+            fuse_mcu_runtime_svn: None,
             fuse_soc_manifest_max_svn: None,
             device_security_state: None,
             _temp_dir: temp_dir,
@@ -1264,6 +1383,7 @@ mod test {
             builder: Some(builder.clone()),
             flash_offset,
             fuse_soc_manifest_svn: None,
+            fuse_mcu_runtime_svn: None,
             fuse_soc_manifest_max_svn: None,
             device_security_state: None,
             _temp_dir: temp_dir,
@@ -1464,6 +1584,24 @@ mod test {
         let lock = TEST_LOCK.lock().unwrap();
         let opts = create_soc_boot_options(false);
         test_soc_manifest_good_svn(&opts);
+        lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+    #[test]
+    fn test_streaming_soc_boot_mcu_runtime_svn_lt_fuse() {
+        let lock = TEST_LOCK.lock().unwrap();
+        let opts = create_soc_boot_options(false);
+        test_mcu_runtime_svn_lt_fuse(&opts);
+        lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(hw_capability = "mcu-rt-svn-fuse")]
+    #[test]
+    fn test_streaming_soc_boot_mcu_runtime_svn_good() {
+        let lock = TEST_LOCK.lock().unwrap();
+        let opts = create_soc_boot_options(false);
+        test_mcu_runtime_svn_good(&opts);
         lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 

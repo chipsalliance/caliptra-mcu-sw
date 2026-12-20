@@ -57,18 +57,9 @@ impl<C: CryptoBackend> CoseSign1Verifier<C> {
         let algorithm = SigningAlgorithm::from_cose_algorithm(cose_alg)?;
 
         // 2. Verify signature using coset's Sig_structure construction
-        let crypto = &self.crypto;
-        decoded
-            .inner
-            .verify_signature(&[], |signature, tbs| {
-                crypto
-                    .verify_signature(algorithm, cert_der, signature, tbs)
-                    .map_err(|_| {
-                        coset::CoseError::UnexpectedItem("invalid signature", "valid signature")
-                    })
-            })
-            .map_err(|_| CoseSign1Error::SignatureVerification)?;
-
-        Ok(())
+        decoded.inner.verify_signature(&[], |signature, tbs| {
+            self.crypto
+                .verify_signature(algorithm, cert_der, signature, tbs)
+        })
     }
 }

@@ -9,3 +9,9 @@ edition.workspace = true
 [dependencies]
 bitflags.workspace = true
 caliptra-mcu-registers-generated.workspace = true
+
+[build-dependencies]
+caliptra-mcu-hw-revision.workspace = true
+
+[features]
+test-ram-log = []

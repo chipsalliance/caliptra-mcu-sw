@@ -62,6 +62,10 @@ fn clippy_rom_variants(variants: &[RomVariant]) -> Result<()> {
             }
         }
         args.extend(["--".to_string(), "-D".to_string(), "warnings".to_string()]);
+        // A `--cfg` goes to clippy-driver, which passes it to every workspace crate it lints.
+        for cfg in variant.rom_cfgs() {
+            args.extend(["--cfg".to_string(), cfg]);
+        }
 
         let status = Command::new("cargo")
             .current_dir(&*PROJECT_ROOT)

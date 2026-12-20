@@ -94,7 +94,7 @@ impl CaliptraCmdHandler for NonCryptoCmdHandlerMock {
     }
 
     async fn get_log(&self, log_type: u32, data: &mut [u8]) -> CaliptraCmdResult<GetLogResult> {
-        // Delegate to the production backend so the real Tock logging-flash
+        // Delegate to the production backend so the selected Tock logging
         // path is exercised end-to-end by mailbox command tests.
         CaliptraCmdBackend.get_log(log_type, data).await
     }
@@ -145,8 +145,11 @@ impl CaliptraCmdHandler for NonCryptoCmdHandlerMock {
             .await
     }
 
-    async fn field_entropy_already_provisioned(&self) -> CaliptraCmdResult<bool> {
-        self.0.field_entropy_already_provisioned().await
+    async fn field_entropy_status<Alloc: ScratchAlloc>(
+        &self,
+        alloc: &Alloc,
+    ) -> CaliptraCmdResult<u32> {
+        self.0.field_entropy_status(alloc).await
     }
 
     async fn vendor_pk_hash_status(&self) -> CaliptraCmdResult<(u32, [u8; 16])> {

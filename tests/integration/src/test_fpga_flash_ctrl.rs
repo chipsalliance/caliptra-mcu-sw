@@ -15,6 +15,10 @@ pub mod test {
     use std::process::exit;
     use std::sync::atomic::Ordering;
 
+    /// Emulator ticks between two checks for a flash request from the MCU. The firmware
+    /// reads a page per request, and some tests read a few thousand pages while booting.
+    const FLASH_SERVICE_POLL_TICKS: u32 = 100;
+
     #[test]
     pub fn test_imaginary_flash_controller() {
         let feature = "test-fpga-flash-ctrl";
@@ -47,6 +51,20 @@ pub mod test {
         run_imaginary_flash_controller_service_with_init(mci_base, None)
     }
 
+    /// Variant that starts from an erased flash whose logging partition holds `entries`.
+    pub fn run_imaginary_flash_controller_service_with_log(mci_base: u64, entries: &[&[u8]]) {
+        use caliptra_mcu_config_fpga::flash::LOGGING_PARTITION;
+        let seeded =
+            caliptra_mcu_testing_common::logging_seed::splice_logging_partition_into_flash_image(
+                None,
+                entries,
+                LOGGING_PARTITION.offset,
+                LOGGING_PARTITION.size,
+                256,
+            );
+        run_imaginary_flash_controller_service_with_init(mci_base, Some(seeded))
+    }
+
     /// Variant that accepts initial flash content.
     pub fn run_imaginary_flash_controller_service_with_init(
         mci_base: u64,
@@ -70,7 +88,7 @@ pub mod test {
                     break;
                 }
                 flash_controller.process_flash_ios();
-                sleep_emulator_ticks(1_000);
+                sleep_emulator_ticks(FLASH_SERVICE_POLL_TICKS);
             }
         });
     }

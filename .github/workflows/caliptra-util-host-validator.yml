@@ -6,6 +6,12 @@ on:
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
     inputs:
+      hw-revision:
+        description: Hardware and pinned Caliptra software revision
+        required: false
+        type: choice
+        options: ["2.1", "latest"]
+        default: "2.1"
       run-validator-tests:
         description: Run the Caliptra Util Host validator tests
         required: false
@@ -13,16 +19,21 @@ on:
         default: true
   workflow_call:
     inputs:
+      hw-revision:
+        description: Hardware and pinned Caliptra software revision
+        required: false
+        type: string
+        default: "2.1"
       run-validator-tests:
         description: Run the Caliptra Util Host validator tests
         required: false
         type: boolean
         default: true
 
+# ROM, FMC and runtime follow the selected core/caliptra-sw pin together.
+
 env:
-  # Pin the Caliptra core ROM to a release tag; image/update crates continue
-  # to use the Cargo.toml caliptra-sw rev. main-2.1 pins rom-2.1.2 instead.
-  CALIPTRA_ROM_REF: rom-2.1.2
+  CALIPTRA_HW_REV: ${{ inputs.hw-revision || '2.1' }}
 
 jobs:
   precheckin:
@@ -51,6 +62,7 @@ jobs:
 
       - name: Fetch cargo git dependencies
         run: |
+          CALIPTRA_HW_REV=latest cargo xtask switch-version "$CALIPTRA_HW_REV"
           pushd caliptra-util-host
           cargo fetch
           popd
@@ -121,6 +133,7 @@ jobs:
 
       - name: Fetch cargo git dependencies
         run: |
+          CALIPTRA_HW_REV=latest cargo xtask switch-version "$CALIPTRA_HW_REV"
           pushd caliptra-util-host
           cargo fetch
           popd
@@ -189,6 +202,7 @@ jobs:
           popd
           echo "SPDM_VALIDATOR_BIN=${GITHUB_WORKSPACE}/target/caliptra-util-host/debug/caliptra-spdm-validator" >> $GITHUB_ENV
           echo "OCP_DEV_IDENTITY_PROVISION_TOOL_BIN=${GITHUB_WORKSPACE}/target/caliptra-util-host/debug/ocp_dev_identity_provision_tool" >> $GITHUB_ENV
+          echo "SPDM_TEST_SESSION_RETENTION_BIN=${GITHUB_WORKSPACE}/target/caliptra-util-host/debug/spdm-test-session-retention" >> $GITHUB_ENV
 
       - name: Run Caliptra Util Host tests
         run: |
@@ -198,8 +212,8 @@ jobs:
 
       - name: Build validator test firmware bundle
         run: |
-          cargo xtask all-build --separate-runtimes \
-            --runtime-features test-caliptra-util-host-validator,test-caliptra-util-host-mctp-vdm-validator,test-caliptra-util-host-spdm-vdm-validator,test-mctp-spdm-set-certificate
+          cargo xtask all-build --output target/all-fw.zip --separate-runtimes \
+            --runtime-features test-caliptra-util-host-validator,test-caliptra-util-host-mctp-vdm-validator,test-caliptra-util-host-spdm-vdm-validator,test-mctp-spdm-set-certificate,test-spdm-session-retention
 
       - name: Run Caliptra Util Host validator tests
         env:
@@ -250,11 +264,18 @@ jobs:
           cargo test --package caliptra-mcu-tests-integration --lib -- test_ocp_dev_identity_provision_tool::test::test_mctp_spdm_set_certificate_with_ocp_provision_tool --exact --nocapture --include-ignored
           sccache --show-stats
 
+      - name: Run SPDM secure session retention tests
+        env:
+          CPTRA_FIRMWARE_BUNDLE: ${{ github.workspace }}/target/all-fw.zip
+        run: |
+          cargo test --package caliptra-mcu-tests-integration --lib -- test::test_spdm_session_retention --exact --nocapture --include-ignored
+          sccache --show-stats
+
       - name: Upload test results and logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: caliptra-util-host-validator-test-results
+          name: caliptra-util-host-validator-test-results-${{ inputs.hw-revision }}
           path: |
             target/*/debug/*.log
             target/*/debug/*.txt

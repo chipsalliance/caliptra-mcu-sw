@@ -21,10 +21,24 @@ pub mod transport;
 pub mod vdm;
 
 pub use requester::{
-    split_der_certificates, verify_x509_certificate_chain, KeyPairInfo, SpdmRequester,
+    split_der_certificates, verify_x509_certificate_chain, KeyPairInfo, MeasurementResponse,
+    SpdmRequester,
 };
-pub use transport::{SpdmDeviceIo, SpdmSocketDeviceIo, TcpSpdmDeviceIo};
+pub use transport::{
+    SpdmDeviceIo, SpdmSocketDeviceIo, TcpSpdmDeviceIo, SOCKET_SPDM_COMMAND_OOB_HITLESS_UPDATE,
+    SOCKET_TRANSPORT_TYPE_MCTP, SOCKET_TRANSPORT_TYPE_PCI_DOE,
+};
 pub use vdm::SpdmVdmDriverImpl;
+
+/// SPDM transport framing layer registered with libspdm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpdmTransport {
+    /// MCTP over I3C/SMBus/etc.
+    #[default]
+    Mctp,
+    /// PCIe Data Object Exchange (DOE).
+    Doe,
+}
 
 /// Peer trust anchor for libspdm certificate-chain validation.
 #[derive(Debug, Clone)]
@@ -42,6 +56,12 @@ pub struct SpdmConfig {
     pub slot_id: u8,
     /// Maximum SPDM message size.
     pub max_spdm_msg_size: u32,
+    /// Transport layer framing registered with libspdm (MCTP by default).
+    pub transport: SpdmTransport,
+    /// Advertise secure-session and measurement negotiation parameters
+    /// (`KEY_SCHEDULE = HMAC_HASH`, DMTF SHA-384 measurements, single-key
+    /// connection).
+    pub enable_session_caps: bool,
     /// Accept peer certificate chains returned by GET_CERTIFICATE without
     /// libspdm's built-in X.509 responder-identity validation.
     pub accept_unverified_peer_cert_chain: bool,
@@ -56,6 +76,8 @@ impl Default for SpdmConfig {
         Self {
             slot_id: 0,
             max_spdm_msg_size: libspdm::spdm::LIBSPDM_MAX_SPDM_MSG_SIZE,
+            transport: SpdmTransport::Mctp,
+            enable_session_caps: false,
             accept_unverified_peer_cert_chain: false,
             peer_root_certs: Vec::new(),
         }

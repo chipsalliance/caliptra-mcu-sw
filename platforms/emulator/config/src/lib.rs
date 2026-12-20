@@ -3,11 +3,14 @@
 #![cfg_attr(target_arch = "riscv32", no_std)]
 
 pub mod flash;
+pub mod ram;
+pub use caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM;
 use caliptra_mcu_config::{McuMemoryMap, McuStraps, MemoryRegionType};
+use caliptra_mcu_rom_patch::BLOB_AREA_SIZE;
 
 pub const EMULATOR_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     rom_offset: 0x8000_0000,
-    rom_size: 64 * 1024,
+    rom_size: 128 * 1024,
     rom_stack_size: 0x2f00,
     rom_estack_size: 0x100,
     rom_properties: MemoryRegionType::MEMORY,
@@ -61,7 +64,10 @@ pub const EMULATOR_MEMORY_MAP: McuMemoryMap = McuMemoryMap {
     handoff_size: 1024,
 
     staging_sram_offset: 0xb00c_0000,
-    staging_sram_size: 1024 * 1024,
+    // The emulator's staging SRAM is 1 MiB. The window stops short of its end, which holds the
+    // ROM patch blob (`staging_sram_offset + staging_sram_size`..): the ROM reads it on every
+    // pass, so nothing else may use it.
+    staging_sram_size: 1024 * 1024 - BLOB_AREA_SIZE as u32,
 };
 
 const ACTIVE_I3C: u8 = if cfg!(feature = "active-i3c1") { 1 } else { 0 };

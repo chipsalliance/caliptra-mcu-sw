@@ -8,15 +8,15 @@ Abstract:
 
 use crate::i3c_protocol::{I3cController, I3cIbiOutcome, I3cIbiStatus};
 use crate::{I3cIncomingCommandClient, I3cTarget};
-use caliptra_emu_bus::{Clock, ReadWriteRegister, Timer};
+use caliptra_emu_bus::{ActionHandle, Clock, ReadWriteRegister, Timer};
 use caliptra_emu_bus::{Device, Event, EventData};
 use caliptra_emu_cpu::Irq;
 use caliptra_emu_types::RvData;
 use caliptra_mcu_emulator_registers_generated::i3c::{I3cGenerated, I3cPeripheral};
 use caliptra_mcu_registers_generated::i3c::bits::{
-    DeviceStatus0, ExtcapHeader, IndirectFifoCtrl0, IndirectFifoStatus0, InterruptEnable,
-    InterruptStatus, RecIntfCfg, RecoveryCtrl, Status, StbyCrCapabilities, StbyCrDeviceAddr,
-    TtiQueueSize,
+    DeviceReset, DeviceStatus0, ExtcapHeader, IndirectFifoCtrl0, IndirectFifoStatus0,
+    InterruptEnable, InterruptStatus, RecIntfCfg, RecoveryCtrl, Status, StbyCrCapabilities,
+    StbyCrDeviceAddr, TtiQueueSize,
 };
 use caliptra_mcu_testing_common::i3c::{
     DynamicI3cAddress, I3cTcriCommand, I3cTcriResponseXfer, IbiDescriptor, ResponseDescriptor,
@@ -84,6 +84,7 @@ pub struct I3c {
         caliptra_mcu_registers_generated::i3c::bits::DeviceStatus0::Register,
     >,
     i3c_ec_sec_fw_recovery_if_recovery_status: ReadWriteRegister<u32>,
+    i3c_ec_sec_fw_recovery_if_device_reset: ReadWriteRegister<u32, DeviceReset::Register>,
     i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_0: ReadWriteRegister<
         u32,
         caliptra_mcu_registers_generated::i3c::bits::IndirectFifoCtrl0::Register,
@@ -118,6 +119,8 @@ pub struct I3c {
     events_from_mcu: Option<mpsc::Receiver<Event>>,
 
     incoming_poll_pending: Arc<AtomicBool>,
+    /// The scheduled periodic poll.
+    next_poll: Option<ActionHandle>,
 }
 
 impl I3c {
@@ -128,6 +131,17 @@ impl I3c {
     /// coarser I3C interrupt-check granularity. 5000 ticks is enough for
     /// MCTP / SPDM exchanges and roughly 5x faster than the previous value.
     const HCI_TICKS: u64 = 5000;
+
+    /// Clock cycles between periodic polls. poll() forwards the recovery
+    /// events between Caliptra and the MCU, so it runs on every cycle while
+    /// the event channels are registered.
+    fn poll_interval(&self) -> u64 {
+        if self.events_from_caliptra.is_some() {
+            1
+        } else {
+            Self::HCI_TICKS
+        }
+    }
 
     pub fn new(
         clock: &Clock,
@@ -140,7 +154,7 @@ impl I3c {
 
         controller.attach_target(i3c_target.clone()).unwrap();
         let timer = Timer::new(clock);
-        timer.schedule_poll_in(Self::HCI_TICKS);
+        let next_poll = Some(timer.schedule_poll_in(Self::HCI_TICKS));
         let incoming_poll_pending = Arc::new(AtomicBool::new(false));
         let poll_scheduler = PollScheduler {
             pending: incoming_poll_pending.clone(),
@@ -164,6 +178,7 @@ impl I3c {
             i3c_ec_sec_fw_recovery_if_prot_cap_2: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_device_status_0: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_recovery_status: ReadWriteRegister::new(0),
+            i3c_ec_sec_fw_recovery_if_device_reset: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_0: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_1: ReadWriteRegister::new(0),
             // Initialize with Empty bit set (bit 0) to indicate FIFO can receive data
@@ -185,6 +200,7 @@ impl I3c {
             events_to_mcu: None,
             events_from_mcu: None,
             incoming_poll_pending,
+            next_poll,
         }
     }
 
@@ -313,6 +329,10 @@ impl I3c {
             polls_remaining,
         });
         self.tti_ibi_buffer.drain(..padded_len);
+        // A newly queued IBI must not wait for the slow idle poll.
+        if polls_remaining.is_some() {
+            self.timer.schedule_poll_in(1);
+        }
     }
 
     fn complete_pending_ibi(&mut self) {
@@ -550,9 +570,10 @@ impl I3c {
                 Ok(())
             }
             0x038 => {
-                self.write_i3c_ec_sec_fw_recovery_if_device_reset(
-                    caliptra_emu_bus::ReadWriteRegister::new(val),
-                );
+                // Recovery-controller ingress is a hardware update, not W1C.
+                self.i3c_ec_sec_fw_recovery_if_device_reset
+                    .reg
+                    .set(val & 0x00ff_ffff);
                 Ok(())
             }
             0x03c => {
@@ -610,6 +631,10 @@ impl I3cPeripheral for I3c {
         self.events_from_caliptra = Some(events_from_caliptra);
         self.events_to_mcu = Some(events_to_mcu);
         self.events_from_mcu = Some(events_from_mcu);
+        if let Some(next_poll) = self.next_poll.take() {
+            self.timer.cancel(next_poll);
+        }
+        self.next_poll = Some(self.timer.schedule_poll_in(self.poll_interval()));
     }
     fn read_i3c_base_hci_version(&mut self) -> RvData {
         RvData::from(Self::HCI_VERSION)
@@ -726,8 +751,19 @@ impl I3cPeripheral for I3c {
     }
 
     fn write_i3c_ec_tti_tx_data_port(&mut self, val: u32) {
-        if self.hw_revision == Version::new(2, 0, 0) {
-            // for HW revision 2.0.0, data is written to i3c core target
+        let bypass_cfg = self
+            .i3c_ec_soc_mgmt_if_rec_intf_cfg
+            .reg
+            .read(RecIntfCfg::RecIntfBypass);
+        // The i3c-core in both HW revisions sends these writes to the
+        // recovery FIFO while REC_INTF_BYPASS is set, so the 2.0.x path below,
+        // which sends data to the i3c core target, is only for writes without
+        // bypass.
+        if self.hw_revision >= Version::new(2, 0, 0)
+            && self.hw_revision < Version::new(2, 1, 0)
+            && bypass_cfg != I3C_REC_INT_BYPASS_AXI_DIRECT
+        {
+            // for HW revision 2.0.x, data is written to i3c core target
             self.tti_tx_data_raw
                 .back_mut()
                 .unwrap()
@@ -735,10 +771,6 @@ impl I3cPeripheral for I3c {
             self.write_tx_data_into_target();
         } else {
             // for HW revision 2.1.0 and later, data can be written to i3c core or recovery interface
-            let bypass_cfg = self
-                .i3c_ec_soc_mgmt_if_rec_intf_cfg
-                .reg
-                .read(RecIntfCfg::RecIntfBypass);
             if bypass_cfg == I3C_REC_INT_BYPASS_I3C_CORE || !self.tti_tx_data_raw.is_empty() {
                 // Route to I3C core TTI when bypass is not set, OR when a TTI TX
                 // descriptor is pending (tti_tx_data_raw non-empty). The latter case
@@ -932,6 +964,22 @@ impl I3cPeripheral for I3c {
         u32,
         caliptra_mcu_registers_generated::i3c::bits::IndirectFifoStatus0::Register,
     > {
+        // Without Caliptra connected (streaming boot), only MCU firmware can
+        // drain the FIFO, so report EMPTY and FULL from the FIFO level as the
+        // i3c-core does. With Caliptra connected (flash boot), return the
+        // stored register, which keeps EMPTY set: the MCU ROM waits for EMPTY
+        // before writing each chunk, and the emulated Caliptra drains the
+        // FIFO only after the whole image is loaded.
+        if self.events_to_caliptra.is_none() {
+            let used = self
+                .indirect_fifo_words_written
+                .saturating_sub(self.indirect_fifo_words_read);
+            return caliptra_emu_bus::ReadWriteRegister::new(
+                (IndirectFifoStatus0::Empty.val(u32::from(used == 0))
+                    + IndirectFifoStatus0::Full.val(u32::from(used >= INDIRECT_FIFO_DEPTH)))
+                .value,
+            );
+        }
         caliptra_emu_bus::ReadWriteRegister::new(
             self.i3c_ec_sec_fw_recovery_if_indirect_fifo_status_0
                 .reg
@@ -955,6 +1003,23 @@ impl I3cPeripheral for I3c {
         &mut self,
     ) -> caliptra_emu_types::RvData {
         INDIRECT_FIFO_DEPTH
+    }
+
+    fn read_i3c_ec_sec_fw_recovery_if_device_reset(
+        &mut self,
+    ) -> ReadWriteRegister<u32, DeviceReset::Register> {
+        ReadWriteRegister::new(self.i3c_ec_sec_fw_recovery_if_device_reset.reg.get())
+    }
+
+    fn write_i3c_ec_sec_fw_recovery_if_device_reset(
+        &mut self,
+        val: ReadWriteRegister<u32, DeviceReset::Register>,
+    ) {
+        let value = val.reg.get();
+        let reset_ctrl = self.i3c_ec_sec_fw_recovery_if_device_reset.reg.get() & 0xff & !value;
+        self.i3c_ec_sec_fw_recovery_if_device_reset
+            .reg
+            .set(reset_ctrl | (value & 0x00ff_ff00));
     }
 
     fn read_i3c_ec_sec_fw_recovery_if_recovery_ctrl(
@@ -1045,12 +1110,16 @@ impl I3cPeripheral for I3c {
         let new_device_reset = self.i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access.reg.read(
             caliptra_mcu_registers_generated::i3c::bits::RecIntfRegW1cAccess::DeviceResetCtrl,
         );
-        let device_reset = self.read_i3c_ec_sec_fw_recovery_if_device_reset();
-        device_reset.reg.modify(
-            caliptra_mcu_registers_generated::i3c::bits::DeviceReset::ResetCtrl
-                .val(new_device_reset),
-        );
-        self.write_i3c_ec_sec_fw_recovery_if_device_reset(device_reset);
+        if self
+            .i3c_ec_soc_mgmt_if_rec_intf_cfg
+            .reg
+            .read(RecIntfCfg::RecIntfBypass)
+            == I3C_REC_INT_BYPASS_AXI_DIRECT
+        {
+            self.i3c_ec_sec_fw_recovery_if_device_reset
+                .reg
+                .modify(DeviceReset::ResetCtrl.val(new_device_reset));
+        }
     }
 
     fn poll(&mut self) {
@@ -1059,12 +1128,16 @@ impl I3cPeripheral for I3c {
         self.read_rx_data_into_buffer();
         self.write_tx_data_into_target();
         self.check_interrupts();
-        let next_poll = if self.incoming_poll_pending.swap(false, Ordering::Relaxed) {
-            1
-        } else {
-            Self::HCI_TICKS
-        };
-        self.timer.schedule_poll_in(next_poll);
+        if self.incoming_poll_pending.swap(false, Ordering::Relaxed) {
+            self.timer.schedule_poll_in(1);
+        }
+        // Every peripheral's poll request polls the whole bus, so schedule
+        // the periodic poll only once the previous one has fired. Scheduling
+        // one on every call multiplies the pending polls until one fires on
+        // every clock cycle.
+        if self.timer.fired(&mut self.next_poll) {
+            self.next_poll = Some(self.timer.schedule_poll_in(self.poll_interval()));
+        }
 
         if let Some(events_from_caliptra) = &self.events_from_caliptra {
             // Collect all events first to avoid borrowing issues
@@ -1138,6 +1211,53 @@ mod tests {
 
     const TTI_RX_DESC_QUEUE_PORT: RvAddr = 0x270;
 
+    #[test]
+    fn device_reset_distinguishes_software_w1c_and_hardware_updates() {
+        let clock = Clock::new();
+        let pic = Pic::new();
+        let mut controller = I3cController::default();
+        let mut i3c = I3c::new(
+            &clock,
+            &mut controller,
+            pic.register_irq(2),
+            Version::new(2, 1, 0),
+            Arc::new(Mutex::new(())),
+        );
+        let read = |i3c: &mut I3c| i3c.read_i3c_ec_sec_fw_recovery_if_device_reset().reg.get();
+        assert_eq!(read(&mut i3c), 0);
+        i3c.write_i3c_ec_sec_fw_recovery_if_device_reset(ReadWriteRegister::new(0x0056_3411));
+        assert_eq!(read(&mut i3c), 0x0056_3400);
+
+        // The SoC mock aperture is effective only in bypass mode.
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access(ReadWriteRegister::new(0x11));
+        assert_eq!(read(&mut i3c), 0x0056_3400);
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_cfg(ReadWriteRegister::new(
+            I3C_REC_INT_BYPASS_AXI_DIRECT,
+        ));
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access(ReadWriteRegister::new(0x11));
+        assert_eq!(read(&mut i3c), 0x0056_3411);
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access(ReadWriteRegister::new(0x10));
+        assert_eq!(read(&mut i3c), 0x0056_3410);
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_reg_w1_c_access(ReadWriteRegister::new(0x11));
+        i3c.write_i3c_ec_sec_fw_recovery_if_device_reset(ReadWriteRegister::new(0x0056_3401));
+        assert_eq!(read(&mut i3c), 0x0056_3410);
+        i3c.write_i3c_ec_sec_fw_recovery_if_device_reset(ReadWriteRegister::new(0x0056_3410));
+        assert_eq!(read(&mut i3c), 0x0056_3400);
+
+        // Actual recovery ingress also sets bits, instead of acknowledging them.
+        i3c.write_i3c_ec_soc_mgmt_if_rec_intf_cfg(ReadWriteRegister::new(
+            I3C_REC_INT_BYPASS_I3C_CORE,
+        ));
+        i3c.write_recovery_interface(RvSize::Word, 0x38, 0xff12_3411)
+            .unwrap();
+        assert_eq!(read(&mut i3c), 0x0012_3411);
+        i3c.write_recovery_interface(RvSize::Word, 0x38, 0x0012_3410)
+            .unwrap();
+        assert_eq!(read(&mut i3c), 0x0012_3410);
+        i3c.write_i3c_ec_sec_fw_recovery_if_device_reset(ReadWriteRegister::new(0x0012_34ff));
+        assert_eq!(read(&mut i3c), 0x0012_3400);
+    }
+
     /// The indirect FIFO indices must wrap at the FIFO depth like hardware,
     /// so firmware cannot use them to track how much of an image was sent.
     #[test]
@@ -1196,6 +1316,120 @@ mod tests {
         );
     }
 
+    /// With bypass set, the i3c-core sends TTI_TX_DATA_PORT writes to the
+    /// recovery FIFO in both HW revisions.
+    #[test]
+    fn bypass_tx_data_goes_to_recovery_fifo() {
+        for version in [Version::new(2, 0, 0), Version::new(2, 1, 0)] {
+            let clock = Clock::new();
+            let pic = Pic::new();
+            let mut i3c_controller = I3cController::default();
+            let mut i3c = I3c::new(
+                &clock,
+                &mut i3c_controller,
+                pic.register_irq(2),
+                version.clone(),
+                Arc::new(Mutex::new(())),
+            );
+            i3c.write_i3c_ec_soc_mgmt_if_rec_intf_cfg(ReadWriteRegister::new(
+                I3C_REC_INT_BYPASS_AXI_DIRECT,
+            ));
+            i3c.write_i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_1(2);
+            i3c.write_i3c_ec_tti_tx_data_port(0x1234_5678);
+            i3c.write_i3c_ec_tti_tx_data_port(0x9abc_def0);
+
+            assert_eq!(
+                i3c.read_i3c_ec_sec_fw_recovery_if_indirect_fifo_status_1(),
+                2,
+                "HW revision {version}"
+            );
+            assert_eq!(
+                i3c.read_i3c_ec_sec_fw_recovery_if_indirect_fifo_data(),
+                0x1234_5678,
+                "HW revision {version}"
+            );
+            assert_eq!(
+                i3c.read_i3c_ec_sec_fw_recovery_if_indirect_fifo_data(),
+                0x9abc_def0,
+                "HW revision {version}"
+            );
+        }
+    }
+
+    /// When the MCU drains the recovery FIFO (Caliptra not connected), EMPTY
+    /// and FULL follow the FIFO level.
+    #[test]
+    fn recovery_fifo_status_follows_level() {
+        for version in [Version::new(2, 0, 0), Version::new(2, 1, 0)] {
+            let clock = Clock::new();
+            let pic = Pic::new();
+            let mut i3c_controller = I3cController::default();
+            let mut i3c = I3c::new(
+                &clock,
+                &mut i3c_controller,
+                pic.register_irq(2),
+                version.clone(),
+                Arc::new(Mutex::new(())),
+            );
+            let empty_full = |i3c: &mut I3c| {
+                let status = i3c.read_i3c_ec_sec_fw_recovery_if_indirect_fifo_status_0();
+                (
+                    status.reg.is_set(IndirectFifoStatus0::Empty),
+                    status.reg.is_set(IndirectFifoStatus0::Full),
+                )
+            };
+            i3c.write_i3c_ec_soc_mgmt_if_rec_intf_cfg(ReadWriteRegister::new(
+                I3C_REC_INT_BYPASS_AXI_DIRECT,
+            ));
+            i3c.write_i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_1(INDIRECT_FIFO_DEPTH);
+            assert_eq!(empty_full(&mut i3c), (true, false), "HW revision {version}");
+
+            for word in 0..INDIRECT_FIFO_DEPTH {
+                i3c.write_i3c_ec_tti_tx_data_port(word);
+            }
+            assert_eq!(empty_full(&mut i3c), (false, true), "HW revision {version}");
+
+            i3c.read_i3c_ec_sec_fw_recovery_if_indirect_fifo_data();
+            assert_eq!(
+                empty_full(&mut i3c),
+                (false, false),
+                "HW revision {version}"
+            );
+
+            for _ in 1..INDIRECT_FIFO_DEPTH {
+                i3c.read_i3c_ec_sec_fw_recovery_if_indirect_fifo_data();
+            }
+            assert_eq!(empty_full(&mut i3c), (true, false), "HW revision {version}");
+        }
+    }
+
+    #[test]
+    fn queued_ibi_wakes_idle_peripheral() {
+        let clock = Clock::new();
+        let pic = Pic::new();
+        let mut controller = I3cController::default();
+        let mut i3c = I3c::new(
+            &clock,
+            &mut controller,
+            pic.register_irq(2),
+            Version::new(2, 0, 0),
+            Arc::new(Mutex::new(())),
+        );
+        i3c.i3c_target
+            .set_address(DynamicI3cAddress::new(8).unwrap());
+
+        let mut descriptor = IbiDescriptor(0xae << 24);
+        descriptor.set_data_length(2);
+        i3c.write_i3c_ec_tti_tti_ibi_port(descriptor.0);
+        i3c.write_i3c_ec_tti_tti_ibi_port(0x4400);
+        assert!(i3c.ibi_status.is_none());
+        assert!(clock
+            .increment(1)
+            .contains(&caliptra_emu_bus::TimerAction::Poll));
+        i3c.poll();
+        assert_eq!(i3c.ibi_status.as_ref().unwrap().reg.get(), 0);
+    }
+
     #[test]
     fn receive_i3c_cmd() {
         let clock = Clock::new();
@@ -1228,7 +1462,15 @@ mod tests {
             vec![],
             None,
             None,
+            #[cfg(hw_rev = "latest")]
+            None,
+            #[cfg(hw_rev = "latest")]
+            None,
             Some(i3c),
+            #[cfg(hw_rev = "latest")]
+            None,
+            #[cfg(hw_rev = "latest")]
+            None,
             None,
             None,
             None,

@@ -1,6 +1,10 @@
 // Licensed under the Apache-2.0 license
 
 use crate::interrupts::EmulatorPeripherals;
+#[cfg(feature = "test-logging-driver")]
+use crate::tests::logging_driver_test::{
+    ControlledLog, CONTROL_DRIVER, EXIT_CONTROL_DRIVER, EXIT_LOG_DRIVER, LOG_DRIVER,
+};
 use crate::MCU_MEMORY_MAP;
 #[cfg(any(
     feature = "spdm",
@@ -33,6 +37,8 @@ use caliptra_mcu_capsules_runtime::mcu_mbox::McuMboxDriver;
 use caliptra_mcu_components::doe_component_static;
 #[cfg(feature = "userspace-log")]
 use caliptra_mcu_components::instantiate_logging_flash;
+#[cfg(feature = "userspace-ram-log")]
+use caliptra_mcu_components::instantiate_logging_ram;
 #[cfg(any(
     feature = "spdm",
     feature = "streaming-boot",
@@ -54,11 +60,12 @@ use caliptra_mcu_components::mcu_mbox_component_static;
 use caliptra_mcu_components::memory_flash_partition_component_static;
 use caliptra_mcu_components::{
     dpe_handle_store_component_static, external_otp_component_static, mailbox_component_static,
-    mbox_sram_component_static, soft_pcr_store_component_static,
+    mbox_sram_component_static, persistent_sram_store_component_static,
+    soft_pcr_store_component_static,
 };
 #[cfg(any(feature = "flash-boot", feature = "firmware-update"))]
 use caliptra_mcu_components::{flash_partition_component_static, instantiate_flash_partitions};
-#[cfg(feature = "crash-log")]
+#[cfg(all(feature = "crash-log", feature = "userspace-log"))]
 use caliptra_mcu_config_emulator::flash::CRASH_LOG_PARTITION;
 use caliptra_mcu_config_emulator::flash::EMULATED_EXT_OTP_PARTITION;
 #[cfg(feature = "userspace-log")]
@@ -69,6 +76,8 @@ use caliptra_mcu_config_emulator::flash::{
 };
 #[cfg(feature = "userspace-log")]
 use caliptra_mcu_config_emulator::logging_flash_list;
+#[cfg(feature = "userspace-ram-log")]
+use caliptra_mcu_config_emulator::logging_ram_list;
 #[cfg(any(feature = "flash-boot", feature = "firmware-update"))]
 use caliptra_mcu_config_emulator::{flash_partition_list_primary, flash_partition_list_secondary};
 #[cfg(feature = "doe")]
@@ -176,6 +185,11 @@ pub static mut PIC: Pic = Pic::new(MCU_MEMORY_MAP.pic_offset);
 /// A structure representing this platform that holds references to all
 /// capsules for this platform.
 struct VeeR {
+    #[cfg(feature = "test-logging-driver")]
+    test_logs:
+        [&'static caliptra_mcu_capsules_runtime::logging::driver::LoggingFlashDriver<'static>; 2],
+    #[cfg(feature = "test-logging-driver")]
+    test_log_controls: [&'static ControlledLog; 2],
     alarm: &'static capsules_core::alarm::AlarmDriver<
         'static,
         VirtualMuxAlarm<'static, InternalTimers<'static>>,
@@ -215,6 +229,10 @@ struct VeeR {
     logging_flash: [Option<
         &'static caliptra_mcu_capsules_runtime::logging::driver::LoggingFlashDriver<'static>,
     >; caliptra_mcu_config_emulator::flash::LOGGING_FLASH_INSTANCE_COUNT],
+    #[cfg(feature = "userspace-ram-log")]
+    logging_ram: [Option<
+        &'static caliptra_mcu_capsules_runtime::logging::driver::LoggingRamDriver<'static>,
+    >; caliptra_mcu_config_emulator::ram::LOGGING_RAM_INSTANCE_COUNT],
     mci: &'static caliptra_mcu_capsules_runtime::mci::Mci,
     #[cfg(feature = "mcu-mbox-service")]
     mcu_mbox0: &'static caliptra_mcu_capsules_runtime::mcu_mbox::McuMboxDriver<
@@ -229,6 +247,8 @@ struct VeeR {
     external_otp: &'static caliptra_mcu_capsules_runtime::external_otp::ExternalOtpCapsule<'static>,
     dpe_handle_store: &'static caliptra_mcu_capsules_runtime::dpe_handle_store::DpeHandleStore,
     pcr_store: &'static caliptra_mcu_capsules_runtime::soft_pcr_store::SoftPcrStore,
+    spdm_state_store:
+        &'static caliptra_mcu_capsules_runtime::persistent_sram_store::PersistentSramStore,
     #[cfg(any(feature = "dot-mci-mailbox", feature = "dot-spdm-vdm"))]
     dot_blob_store: &'static FlashPartition<'static>,
     system: &'static caliptra_mcu_capsules_runtime::system::System<'static, EmulatorExiter>,
@@ -241,6 +261,14 @@ impl SyscallDriverLookup for VeeR {
         F: FnOnce(Option<&dyn kernel::syscall::SyscallDriver>) -> R,
     {
         match driver_num {
+            #[cfg(feature = "test-logging-driver")]
+            LOG_DRIVER => f(Some(self.test_logs[0])),
+            #[cfg(feature = "test-logging-driver")]
+            EXIT_LOG_DRIVER => f(Some(self.test_logs[1])),
+            #[cfg(feature = "test-logging-driver")]
+            CONTROL_DRIVER => f(Some(self.test_log_controls[0])),
+            #[cfg(feature = "test-logging-driver")]
+            EXIT_CONTROL_DRIVER => f(Some(self.test_log_controls[1])),
             capsules_core::alarm::DRIVER_NUM => f(Some(self.alarm)),
             capsules_core::console::DRIVER_NUM => f(self
                 .console
@@ -301,6 +329,18 @@ impl SyscallDriverLookup for VeeR {
             caliptra_mcu_capsules_runtime::mcu_mbox::MCU_MBOX0_DRIVER_NUM => {
                 f(Some(self.mcu_mbox0))
             }
+            #[cfg(feature = "userspace-ram-log")]
+            n if caliptra_mcu_config_emulator::ram::LOGGING_RAM_DRIVER_NUMS
+                .iter()
+                .any(|d| *d as usize == n) =>
+            {
+                for drv in self.logging_ram.iter().flatten() {
+                    if drv.get_driver_num() == driver_num {
+                        return f(Some(*drv));
+                    }
+                }
+                f(None)
+            }
             caliptra_mcu_capsules_runtime::mbox_sram::DRIVER_NUM_MCU_MBOX1_SRAM => {
                 f(Some(self.mcu_mbox1_staging_sram))
             }
@@ -312,6 +352,9 @@ impl SyscallDriverLookup for VeeR {
                 f(Some(self.dpe_handle_store))
             }
             caliptra_mcu_capsules_runtime::soft_pcr_store::DRIVER_NUM => f(Some(self.pcr_store)),
+            caliptra_mcu_capsules_runtime::persistent_sram_store::DRIVER_NUM => {
+                f(Some(self.spdm_state_store))
+            }
             #[cfg(any(feature = "dot-mci-mailbox", feature = "dot-spdm-vdm"))]
             n if n == caliptra_mcu_config::DOT_BLOB_STORE_DRIVER_NUM as usize => {
                 f(Some(self.dot_blob_store))
@@ -580,7 +623,17 @@ pub unsafe fn main() {
 
     caliptra_mcu_romtime::println!("PMP Regions:");
     caliptra_mcu_romtime::println!("{}", pmp_regions);
+    #[cfg(feature = "test-pmp-rom-patching")]
+    let (pmp_test_scenario, actual_kernel_entries) = (
+        crate::tests::pmp_rom_patching_test::pre_pmp_init(),
+        pmp_regions.total_entries(),
+    );
     let epmp = VeeRProtectionMMLEPMP::new(pmp_regions).unwrap();
+    #[cfg(feature = "test-pmp-rom-patching")]
+    crate::tests::pmp_rom_patching_test::verify_post_pmp_init(
+        pmp_test_scenario,
+        actual_kernel_entries,
+    );
     caliptra_mcu_romtime::println!("Finished setting up PMP");
 
     // initialize capabilities
@@ -843,10 +896,6 @@ pub unsafe fn main() {
             "[mcu-runtime] Active I3C core for MCTP: {}",
             MCU_STRAPS.active_i3c
         );
-        #[cfg(feature = "test-mctp-linux-i3c")]
-        active_i3c_core
-            .set_pending_read_ibi_mdb_only(true)
-            .expect("I3C must be idle during MCTP initialization");
         caliptra_mcu_components::mux_mctp::MCTPMuxComponent::new(active_i3c_core, mux_alarm)
             .with_uuid(mctp_endpoint_uuid)
             .finalize(mctp_mux_component_static!(InternalTimers, MCTPI3CBinding))
@@ -959,6 +1008,38 @@ pub unsafe fn main() {
         )
         .finalize(memory_flash_partition_component_static!());
 
+    #[cfg(feature = "test-logging-driver")]
+    let (test_logs, test_log_controls) = {
+        use caliptra_mcu_capsules_runtime::logging::driver::{LoggingFlashDriver, BUF_LEN};
+        use kernel::hil::log::{LogRead, LogWrite};
+
+        let log = static_init!(ControlledLog, ControlledLog::new(board_kernel));
+        let exit_log = static_init!(ControlledLog, ControlledLog::new(board_kernel));
+        let driver = static_init!(
+            LoggingFlashDriver<'static>,
+            LoggingFlashDriver::new(
+                log,
+                LOG_DRIVER,
+                board_kernel.create_grant(LOG_DRIVER, &memory_allocation_cap),
+                static_init!([u8; BUF_LEN], [0; BUF_LEN]),
+            )
+        );
+        let exit_driver = static_init!(
+            LoggingFlashDriver<'static>,
+            LoggingFlashDriver::new(
+                exit_log,
+                EXIT_LOG_DRIVER,
+                board_kernel.create_grant(EXIT_LOG_DRIVER, &memory_allocation_cap),
+                static_init!([u8; BUF_LEN], [0; BUF_LEN]),
+            )
+        );
+        log.set_read_client(driver);
+        log.set_append_client(driver);
+        exit_log.set_read_client(exit_driver);
+        exit_log.set_append_client(exit_driver);
+        ([&*driver, &*exit_driver], [&*log, &*exit_log])
+    };
+
     #[cfg(feature = "userspace-log")]
     let mut logging_flash: [Option<
         &'static caliptra_mcu_capsules_runtime::logging::driver::LoggingFlashDriver<'static>,
@@ -978,12 +1059,38 @@ pub unsafe fn main() {
     );
 
     const CALIPTRA_SRAM_AXI_BASE: u32 = 0xA8C0_0000;
+    // Exclude the persistent storage reservation (_sstorage.._estorage) at the end
+    // of SRAM so DMA cannot read or write kernel-only storage.
+    // When built outside the firmware-bundler (e.g. cargo check), _sstorage ==
+    // _estorage == 0, so fall back to the full declared SRAM size.
+    let dma_sram_size = if addr_of!(_sstorage) as usize != addr_of!(_estorage) as usize {
+        (addr_of!(_sstorage) as u32)
+            .saturating_sub(MCU_MEMORY_MAP.sram_offset)
+            .min(MCU_MEMORY_MAP.sram_size)
+    } else {
+        MCU_MEMORY_MAP.sram_size
+    };
+
+    #[cfg(feature = "userspace-ram-log")]
+    let mut logging_ram: [Option<
+        &'static caliptra_mcu_capsules_runtime::logging::driver::LoggingRamDriver<'static>,
+    >; caliptra_mcu_config_emulator::ram::LOGGING_RAM_INSTANCE_COUNT] =
+        [None; caliptra_mcu_config_emulator::ram::LOGGING_RAM_INSTANCE_COUNT];
+
+    #[cfg(feature = "userspace-ram-log")]
+    instantiate_logging_ram!(
+        logging_ram_list,
+        logging_ram,
+        board_kernel,
+        !cfg!(feature = "test-log-ram-linear")
+    );
+
     let dma = caliptra_mcu_components::dma::DmaComponent::new(
         &emulator_peripherals.dma,
         board_kernel,
         caliptra_mcu_capsules_emulator::dma::DMA_CTRL_DRIVER_NUM,
         MCU_MEMORY_MAP.sram_offset,
-        MCU_MEMORY_MAP.sram_size,
+        dma_sram_size,
         CALIPTRA_SRAM_AXI_BASE,
     )
     .finalize(kernel::static_buf!(
@@ -1055,25 +1162,36 @@ pub unsafe fn main() {
     )
     .finalize(external_otp_component_static!());
 
-    // DPE Handle Store + Software PCR Store: both backed by the persistent storage
-    // SRAM reservation (_sstorage.._estorage).  The region is split as:
-    //   [_sstorage .. _sstorage + DPE_STORE_SIZE)  → DPE Handle Store
-    //   [_sstorage + DPE_STORE_SIZE .. _estorage)   → Software PCR Store
+    // DPE Handle Store + Software PCR Store + SPDM Retained SRAM Store: backed by
+    // the persistent storage SRAM reservation (_sstorage.._estorage). The region
+    // is split as:
+    //   [_sstorage .. _sstorage + DPE_STORE_SIZE)                    → DPE Handle Store
+    //   [_sstorage + DPE_STORE_SIZE .. + PCR_STORE_SIZE)             → Software PCR Store
+    //   [_sstorage + DPE_STORE_SIZE + PCR_STORE_SIZE .. _estorage)   → SPDM State Store
     // When built outside the firmware-bundler (e.g. cargo check), _sstorage ==
-    // _estorage == 0 so both slices are empty, which is safe.
+    // _estorage == 0 so all slices are empty, which is safe.
     // Storage layout constants: board owns the split, capsules derive capacity
     // from the slice length they receive.
     const DPE_STORE_SIZE: usize = 0x400; // 1 KiB → DPE Handle Store
-    const PCR_STORE_SIZE: usize = 0xC00; // 3 KiB → Software PCR Store
-    let (dpe_handle_store, pcr_store) = {
+    #[cfg(not(feature = "test-spdm-session-retention"))]
+    const PCR_STORE_SIZE: usize = 0xA00; // 2.5 KiB → Software PCR Store
+    #[cfg(not(feature = "test-spdm-session-retention"))]
+    const SPDM_STORE_SIZE: usize = 0x200; // 512 B → SPDM Persistent SRAM Store (1 session)
+    #[cfg(feature = "test-spdm-session-retention")]
+    const PCR_STORE_SIZE: usize = 0x800; // 2 KiB → Software PCR Store
+    #[cfg(feature = "test-spdm-session-retention")]
+    const SPDM_STORE_SIZE: usize = 0x400; // 1 KiB → SPDM Persistent SRAM Store (2 sessions)
+    let (dpe_handle_store, pcr_store, spdm_state_store) = {
         let start = addr_of!(_sstorage) as *mut u8;
         let end = addr_of!(_estorage) as usize;
         let total_len = end.saturating_sub(start as usize);
         let dpe_len = DPE_STORE_SIZE.min(total_len);
         let pcr_len = PCR_STORE_SIZE.min(total_len.saturating_sub(dpe_len));
+        let spdm_len = SPDM_STORE_SIZE.min(total_len.saturating_sub(dpe_len + pcr_len));
         let full: &'static mut [u8] = core::slice::from_raw_parts_mut(start, total_len);
         let (dpe_sram, rest) = full.split_at_mut(dpe_len);
-        let pcr_sram = &mut rest[..pcr_len];
+        let (pcr_sram, rest) = rest.split_at_mut(pcr_len);
+        let spdm_sram = &mut rest[..spdm_len];
         let dpe = caliptra_mcu_components::dpe_handle_store::DpeHandleStoreComponent::new(
             board_kernel,
             caliptra_mcu_capsules_runtime::dpe_handle_store::DRIVER_NUM,
@@ -1086,7 +1204,14 @@ pub unsafe fn main() {
             pcr_sram,
         )
         .finalize(soft_pcr_store_component_static!());
-        (dpe, pcr)
+        let spdm =
+            caliptra_mcu_components::persistent_sram_store::PersistentSramStoreComponent::new(
+                board_kernel,
+                caliptra_mcu_capsules_runtime::persistent_sram_store::DRIVER_NUM,
+                spdm_sram,
+            )
+            .finalize(persistent_sram_store_component_static!());
+        (dpe, pcr, spdm)
     };
 
     // MCU mailbox0 capsule
@@ -1163,8 +1288,14 @@ pub unsafe fn main() {
             mailbox,
             caliptra,
             dma,
+            #[cfg(feature = "test-logging-driver")]
+            test_logs,
+            #[cfg(feature = "test-logging-driver")]
+            test_log_controls,
             #[cfg(feature = "userspace-log")]
             logging_flash,
+            #[cfg(feature = "userspace-ram-log")]
+            logging_ram,
             mci,
             #[cfg(feature = "mcu-mbox-service")]
             mcu_mbox0,
@@ -1173,6 +1304,7 @@ pub unsafe fn main() {
             external_otp,
             dpe_handle_store,
             pcr_store,
+            spdm_state_store,
             #[cfg(any(feature = "dot-mci-mailbox", feature = "dot-spdm-vdm"))]
             dot_blob_store,
             system,
@@ -1199,6 +1331,26 @@ pub unsafe fn main() {
         caliptra_mcu_romtime::println!("[mcu-runtime] Error loading processes!");
         caliptra_mcu_romtime::println!("{:?}", err);
     });
+
+    #[cfg(feature = "test-logging-driver")]
+    {
+        let mut loaded = 0;
+        board_kernel.process_each_capability(&process_mgmt_cap, |process| {
+            loaded += 1;
+            caliptra_mcu_romtime::println!(
+                "[logging-driver] loaded {} state {:?}",
+                process.get_process_name(),
+                process.get_state()
+            );
+        });
+        if loaded != 2 {
+            caliptra_mcu_romtime::println!(
+                "logging-driver: FAIL: expected 2 loaded processes, found {}",
+                loaded
+            );
+            crate::io::exit_emulator(1);
+        }
+    }
 
     // Used by flash driver integration tests.
     {

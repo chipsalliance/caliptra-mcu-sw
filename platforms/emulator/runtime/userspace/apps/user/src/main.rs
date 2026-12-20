@@ -38,6 +38,7 @@ mod cert_store;
 #[cfg(any(
     feature = "test-defmt-logging-mailbox",
     feature = "test-defmt-logging-release",
+    feature = "test-defmt-logging-panic",
     feature = "test-defmt-logging-vdm"
 ))]
 mod defmt_test;
@@ -119,17 +120,89 @@ async fn start() {
 }
 
 pub(crate) async fn async_main() {
+    #[cfg(feature = "test-logging-driver")]
+    {
+        use caliptra_mcu_libtock_platform::{
+            share, AllowRo, AllowRw, DefaultConfig, ErrorCode, Syscalls,
+        };
+        use caliptra_mcu_libtock_runtime::TockSyscalls as S;
+
+        // Two independent held requests outlive this real Tock process.
+        // Driver numbers match tests::logging_driver_test in the emulator board.
+        let mut read = [0; 16];
+        let append = [0x5a; 16];
+        share::scope::<(AllowRw<S, 0x9001_f000, 0>, AllowRo<S, 0x9001_f002, 0>), _, _>(|allows| {
+            let (read_allow, append_allow) = allows.split();
+            S::allow_rw::<DefaultConfig, 0x9001_f000, 0>(read_allow, &mut read).unwrap();
+            S::allow_ro::<DefaultConfig, 0x9001_f002, 0>(append_allow, &append).unwrap();
+            for control in [0x9001_f001, 0x9001_f003] {
+                S::command(control, 4, 0, 0)
+                    .to_result::<(), ErrorCode>()
+                    .unwrap();
+            }
+            S::command(0x9001_f000, 1, 16, 0)
+                .to_result::<(), ErrorCode>()
+                .unwrap();
+            S::command(0x9001_f002, 2, 16, 0)
+                .to_result::<(), ErrorCode>()
+                .unwrap();
+            S::exit_terminate(0);
+        });
+    }
+
+    #[cfg(any(
+        feature = "test-defmt-logging-vdm-ram",
+        feature = "test-mctp-vdm-cmds-ram",
+        feature = "test-mcu-mbox-cmds-ram",
+        feature = "test-defmt-logging-release-ram",
+        feature = "test-defmt-logging-release-ram-roundtrip"
+    ))]
+    assert_eq!(
+        caliptra_mcu_config::DEFAULT_LOGGING_DRIVER_NUM,
+        caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM
+    );
+
+    #[cfg(feature = "test-log-ram-seed")]
+    {
+        let log: caliptra_mcu_libsyscall_caliptra::logging::LoggingSyscall =
+            caliptra_mcu_libsyscall_caliptra::logging::LoggingSyscall::new(
+                caliptra_mcu_config::LOGGING_RAM_DRIVER_NUM,
+            );
+        for entry in caliptra_mcu_mbox_common::config::TEST_DEBUG_LOG_ENTRIES {
+            log.append_entry(entry).await.expect("seed RAM debug log");
+        }
+    }
+
     // Initialize measurement state before spawning any task that could consume
     // it (image loading, firmware update, SPDM/evidence, MCU mailbox).
+    //
+    // A successful boot_init validates DpeHandleStore and SoftPcrStore in
+    // `_sstorage.._estorage`, proving the persistent storage layout is intact.
     let soc_image_load_list = soc_image_descriptors::SOC_IMAGE_LOAD_LIST;
-    if let Err(err) = measurement::boot_init(
+    let storage_layout_valid = match measurement::boot_init(
         measurement::attestation_manifest_bytes(),
         soc_image_load_list,
     )
     .await
     {
-        measurement::log_boot_init_error(err);
-        caliptra_mcu_measurement_api::disable_attestation().await;
+        Ok(()) => true,
+        Err(err) => {
+            measurement::log_boot_init_error(err);
+            caliptra_mcu_measurement_api::disable_attestation().await;
+            false
+        }
+    };
+
+    // When session retention is disabled, scrub any retained SPDM session state
+    // (CMKs and header) if the persistent storage layout is valid.
+    #[cfg(not(feature = "spdm-session-retention"))]
+    if storage_layout_valid {
+        let _ = caliptra_mcu_libsyscall_caliptra::persistent_sram_store::PersistentSramStore::<
+            caliptra_mcu_libsyscall_caliptra::DefaultSyscalls,
+        >::new(
+            caliptra_mcu_libsyscall_caliptra::persistent_sram_store::SPDM_STATE_STORE_DRIVER_NUM,
+        )
+        .clear(0, 0);
     }
 
     EXECUTOR
@@ -147,7 +220,7 @@ pub(crate) async fn async_main() {
         let scratch = unsafe { spdm::borrow_boot_scratch() };
         match cert_store::init(&scratch).await {
             Ok(()) => {
-                spdm::spawn_spdm_tasks(&EXECUTOR.get().spawner(), scratch);
+                spdm::spawn_spdm_tasks(&EXECUTOR.get().spawner(), scratch, storage_layout_valid);
             }
             Err(e) => {
                 let mut cw = caliptra_mcu_libtock_console::Console::<
@@ -203,7 +276,7 @@ pub(crate) async fn async_main() {
         .map_err(|_| log_spawn_error())
         .ok();
 
-    // Production userspace defmt logging: drain staged frames to the flash log
+    // Production userspace defmt logging: drain staged frames to the selected log
     // capsule for host-side decoding. Device-only (defmt's linker section).
     #[cfg(all(feature = "userspace-log", target_arch = "riscv32"))]
     EXECUTOR
@@ -219,6 +292,9 @@ pub(crate) async fn async_main() {
         feature = "test-defmt-logging-vdm"
     ))]
     defmt_test::emit_test_frames();
+
+    #[cfg(feature = "test-defmt-logging-panic")]
+    defmt_test::trigger_panic_with_suspended_append();
 
     loop {
         EXECUTOR.get().poll();
