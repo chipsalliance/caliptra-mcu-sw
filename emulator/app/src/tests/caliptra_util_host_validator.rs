@@ -72,6 +72,8 @@ pub fn run_caliptra_util_host_validator() {
         let output = Command::new("cargo")
             .arg("xtask")
             .arg("validator")
+            .arg("--hw-revision")
+            .arg(env!("CALIPTRA_MCU_HW_REV"))
             .arg("--server")
             .arg(format!("{}:{}", addr.ip(), addr.port()))
             .arg("--config")

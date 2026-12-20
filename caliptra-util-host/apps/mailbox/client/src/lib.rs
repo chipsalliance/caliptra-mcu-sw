@@ -10,7 +10,9 @@ mod network_driver;
 pub mod validator;
 
 pub use network_driver::UdpTransportDriver;
-pub use validator::{run_basic_validation, run_verbose_validation, ValidationResult, Validator};
+pub use validator::{
+    run_basic_validation, run_verbose_validation, CaliptraHwRevision, ValidationResult, Validator,
+};
 
 // Re-export the debug unlock signer trait and types from the common crate
 pub use caliptra_mcu_debug_unlock_signer::{
@@ -47,7 +49,8 @@ use caliptra_mcu_core_util_host_command_types::crypto_hash::{
     ShaAlgorithm, ShaFinalResponse, ShaInitResponse, ShaUpdateResponse, SHA_CONTEXT_SIZE,
 };
 use caliptra_mcu_core_util_host_command_types::crypto_hmac::{
-    CmKeyUsage, Cmk, HmacAlgorithm, HmacKdfCounterResponse, HmacResponse,
+    CmKeyUsage, Cmk, HkdfExpandResponse, HkdfExtractResponse, HmacAlgorithm,
+    HmacKdfCounterResponse, HmacResponse,
 };
 use caliptra_mcu_core_util_host_command_types::crypto_import::ImportResponse;
 use caliptra_mcu_core_util_host_command_types::debug_unlock::{
@@ -93,7 +96,8 @@ use caliptra_util_host_commands::api::crypto_hash::{
     caliptra_cmd_sha_final, caliptra_cmd_sha_init, caliptra_cmd_sha_update,
 };
 use caliptra_util_host_commands::api::crypto_hmac::{
-    caliptra_cmd_hmac, caliptra_cmd_hmac_kdf_counter,
+    caliptra_cmd_hkdf_expand, caliptra_cmd_hkdf_extract, caliptra_cmd_hmac,
+    caliptra_cmd_hmac_kdf_counter,
 };
 use caliptra_util_host_commands::api::crypto_import::caliptra_cmd_import;
 use caliptra_util_host_commands::api::debug_unlock::{
@@ -456,6 +460,48 @@ impl<'a> MailboxClient<'a> {
                 Err(anyhow::anyhow!("HMAC KDF Counter command failed: {:?}", e))
             }
         }
+    }
+
+    /// Execute HKDF-Extract and return its PRK as an encrypted CMK.
+    pub fn hkdf_extract(
+        &mut self,
+        salt: &Cmk,
+        ikm: &Cmk,
+        algorithm: HmacAlgorithm,
+    ) -> Result<HkdfExtractResponse> {
+        let mut session = CaliptraSession::new(
+            1,
+            &mut self.transport as &mut dyn caliptra_mcu_core_util_host_transport::Transport,
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to create session: {e:?}"))?;
+
+        session
+            .connect()
+            .map_err(|e| anyhow::anyhow!("Failed to connect to device: {e:?}"))?;
+        caliptra_cmd_hkdf_extract(&mut session, salt, ikm, algorithm)
+            .map_err(|e| anyhow::anyhow!("HKDF-Extract command failed: {e:?}"))
+    }
+
+    /// Execute HKDF-Expand and return its output key as an encrypted CMK.
+    pub fn hkdf_expand(
+        &mut self,
+        prk: &Cmk,
+        algorithm: HmacAlgorithm,
+        key_usage: CmKeyUsage,
+        key_size: u32,
+        info: &[u8],
+    ) -> Result<HkdfExpandResponse> {
+        let mut session = CaliptraSession::new(
+            1,
+            &mut self.transport as &mut dyn caliptra_mcu_core_util_host_transport::Transport,
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to create session: {e:?}"))?;
+
+        session
+            .connect()
+            .map_err(|e| anyhow::anyhow!("Failed to connect to device: {e:?}"))?;
+        caliptra_cmd_hkdf_expand(&mut session, prk, algorithm, key_usage, key_size, info)
+            .map_err(|e| anyhow::anyhow!("HKDF-Expand command failed: {e:?}"))
     }
 
     /// Execute Import command

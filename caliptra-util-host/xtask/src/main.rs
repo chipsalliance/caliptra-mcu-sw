@@ -126,6 +126,9 @@ enum Commands {
         /// Path to TOML configuration file with test parameters
         #[arg(short, long)]
         config: Option<String>,
+        /// Caliptra hardware revision under test: 2.0, 2.1, 2.2, or latest
+        #[arg(long, default_value = "latest")]
+        hw_revision: String,
         /// Build in release mode before running
         #[arg(short, long)]
         release: bool,
@@ -169,8 +172,9 @@ fn main() -> Result<()> {
             server,
             verbose,
             config,
+            hw_revision,
             release,
-        } => run_validator(server, verbose, config, release),
+        } => run_validator(server, verbose, config, hw_revision, release),
     }
 }
 
@@ -357,6 +361,7 @@ fn run_validator(
     server: String,
     verbose: bool,
     config: Option<String>,
+    hw_revision: String,
     release: bool,
 ) -> Result<()> {
     println!("Starting Mailbox validator (connecting to {})", server);
@@ -378,7 +383,7 @@ fn run_validator(
         "../target/caliptra-util-host/{}/validator",
         target_dir
     ));
-    cmd.args(["--server", &server]);
+    cmd.args(["--server", &server, "--hw-revision", &hw_revision]);
 
     if verbose {
         cmd.arg("--verbose");

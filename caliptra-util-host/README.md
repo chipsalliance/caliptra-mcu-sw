@@ -226,7 +226,12 @@ cargo xtask validator
 
 # Run validator against a custom server with verbose output
 cargo xtask validator --server 192.168.1.100:9090 --verbose
+
+# Validate a Caliptra 2.1 target (default: latest)
+cargo xtask validator --hw-revision 2.1
 ```
+
+`--hw-revision` selects revision-specific command policy. For example, Caliptra 2.2 requires ECDH output to be derived through HKDF before use as an AES key, while 2.0/2.1 use it directly.
 
 ## Building and Testing with XTask
 

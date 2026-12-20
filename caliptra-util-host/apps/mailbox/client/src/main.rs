@@ -6,7 +6,7 @@
 //! with Caliptra mailbox servers using the caliptra-mailbox-client library.
 
 use anyhow::Result;
-use caliptra_mailbox_client::{TestConfig, Validator};
+use caliptra_mailbox_client::{CaliptraHwRevision, TestConfig, Validator};
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -42,6 +42,14 @@ struct Args {
         help = "Path to TOML configuration file with test parameters"
     )]
     config: Option<PathBuf>,
+
+    /// Caliptra hardware revision under test
+    #[arg(
+        long,
+        default_value = "latest",
+        help = "Caliptra hardware revision under test: 2.0, 2.1, 2.2, or latest"
+    )]
+    hw_revision: CaliptraHwRevision,
 }
 
 fn main() -> Result<()> {
@@ -75,8 +83,10 @@ fn main() -> Result<()> {
             }
         }
     }
-    .set_verbose(args.verbose);
+    .set_verbose(args.verbose)
+    .set_hw_revision(args.hw_revision);
 
+    println!("Hardware revision: {}", args.hw_revision.as_str());
     if args.verbose {
         println!("Verbose mode: enabled\n");
     }
