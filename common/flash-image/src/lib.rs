@@ -83,8 +83,8 @@ impl FlashImageVersion {
         match rom_version {
             None => matches!(self, Self::V1 | Self::V2),
             Some(0x0201_0000) => self == Self::V2,
-            // ROM 2.1.1 introduced the version handoff and requires v3 images.
-            Some(0x0201_0001..=0x0201_ffff | 0x0202_0000) => self == Self::V3,
+            // ROM versions 2.1.1 through 2.2.0 require v3 images.
+            Some(0x0201_0001..=0x0202_0000) => self == Self::V3,
             Some(_) => false,
         }
     }
