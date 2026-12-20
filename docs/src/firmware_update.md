@@ -279,12 +279,13 @@ The PLDM package only contains a single component which contains a full flash im
 
 To support full image updates, a SoC-defined staging memory must be provided to store the incoming payload. The designated staging area for the Component must be accessible by the Caliptra ROM to fetch and authorize the image. This staging area could be located in MCU SRAM or MCI mailbox SRAM, as defined in Caliptra 2.1. If the SoC-defined staging memory does not meet this requirement, the image must be copied to the compliant region, which may slightly impact performance. For other components, if the staging memory (e.g., a staging partition on flash) is not directly accessible by the Caliptra core's DMA engine for reading and hashing the image, the MCU must perform the cryptographic operations to compute the hash. The computed hash is then sent via a mailbox command for authorization.
 
-If Caliptra's DMA can read the staging memory, its `StagingMemory` implementation can return the staging base address, as Caliptra sees it, from `caliptra_axi_base()`. The MCU then hashes each staged image with one `CM_SHA_DMA` mailbox command, so the image data does not pass through the MCU. The Caliptra runtime running when the update is verified must implement `CM_SHA_DMA`; otherwise verification fails, since it does not fall back to `CM_SHA`. An image that is empty, does not start and end on a 4-byte boundary, or crosses a 4 GiB boundary is still hashed with `CM_SHA`. A staging window reported through `caliptra_axi_base()` has these constraints:
+If Caliptra's DMA can read the staging memory, its `StagingMemory` implementation can return the staging base address, as Caliptra sees it, from `caliptra_axi_base()`. The MCU then hashes each staged image with one `CM_SHA_DMA` mailbox command, so the image data does not pass through the MCU. `CM_SHA_DMA` is only used when the MCU firmware is built for a Core with the `cm-sha-dma` capability (the `latest` Core; the 2.1 Core has no `CM_SHA_DMA`), and builds without it ignore `caliptra_axi_base()`. With the capability, the Caliptra runtime running when the update is verified must implement `CM_SHA_DMA`; otherwise verification fails, since it does not fall back to `CM_SHA`. An image that is empty, does not start and end on a 4-byte boundary, or crosses a 4 GiB boundary is still hashed with `CM_SHA`. A staging window reported through `caliptra_axi_base()` has these constraints:
 
 - Caliptra's DMA must read at that address the same bytes that `read()` returns, with no buffering or translation in between.
 - Caliptra's DMA must be able to read the whole window with burst reads, since `CM_SHA_DMA` has no single-DWORD mode. A read the DMA cannot complete stops Caliptra until it is reset, and the kernel mailbox driver does not time out a command in progress.
 - On debug-locked devices each `CM_SHA_DMA` command must finish within the Caliptra [command watchdog](https://github.com/chipsalliance/caliptra-sw/blob/main/runtime/README.md#command-watchdog). Image sizes come from the package's table of contents, which is not authenticated, so `CPTRA_WDT_CFG` must allow hashing `size()` bytes in one command.
 - The window must not overlap the SRAM the kernel mailbox driver uses to stage large mailbox requests.
+- Caliptra must run in subsystem mode, and the window must not overlap Caliptra's own AXI aperture or the OCP LOCK key-release window: Caliptra rejects such commands.
 - Unlike the staging area described above, the window cannot be in MCU SRAM, which Caliptra's DMA cannot read while MCU firmware runs, or in MCI mailbox SRAM that has not been granted to Caliptra.
 
 `CM_SHA_DMA` is a PL0 command, and any MCU process that can use the Caliptra mailbox can send it.
@@ -424,8 +425,9 @@ pub trait StagingMemory {
     /// AXI address at which Caliptra's DMA reads the same bytes that `read()`
     /// returns from offset 0, or `None` to hash staged images with `CM_SHA`.
     /// Caliptra's DMA must be able to burst-read all of `size()` within its
-    /// command watchdog. Return `Some` only if the running Caliptra runtime
-    /// implements `CM_SHA_DMA`: verification does not fall back to `CM_SHA`.
+    /// command watchdog. Builds for a Core without the `cm-sha-dma` capability
+    /// ignore it and use `CM_SHA`; otherwise a `CM_SHA_DMA` error fails
+    /// verification, with no fallback to `CM_SHA`.
     fn caliptra_axi_base(&self) -> Option<u64> {
         None
     }

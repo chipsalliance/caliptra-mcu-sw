@@ -1088,6 +1088,7 @@ mod test {
 
     // Stages the update in SRAM that Caliptra's DMA can read, so verification
     // hashes each image with CM_SHA_DMA. The firmware stops after verification.
+    #[cfg(hw_capability = "cm-sha-dma")]
     fn run_axi_staging_update(soc_images: Option<Vec<PathBuf>>) -> (Option<i32>, String) {
         let feature = "test-firmware-update-axi-staging";
         env::set_var(
@@ -1125,6 +1126,7 @@ mod test {
     }
 
     // One test, so that only one process builds this feature's firmware.
+    #[cfg(hw_capability = "cm-sha-dma")]
     #[test]
     fn test_firmware_update_axi_staging_with_sha_dma() {
         let lock = TEST_LOCK.lock().unwrap();

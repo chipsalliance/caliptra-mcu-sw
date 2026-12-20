@@ -6,8 +6,7 @@
 //! accelerator and returns the digest, so the data never passes through the
 //! mailbox.
 
-use caliptra_api::mailbox::{CmShaDmaReq, CmShaDmaResp, CommandId, MailboxRespHeaderVarSize};
-use core::mem::{offset_of, size_of};
+use core::mem::size_of;
 use mcu_error::codes::{INTERNAL_BUG, INVARIANT};
 use mcu_error::McuResult;
 use zerocopy::{little_endian::U32, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -40,23 +39,31 @@ const REQ_LEN: usize = size_of::<ShaDmaWireReq>();
 const RESP_HEADER_LEN: usize = size_of::<ShaDmaWireRespHeader>();
 const RESP_MAX_LEN: usize = RESP_HEADER_LEN + HashAlgo::Sha512.hash_size();
 
-// Anchor the command ID and the slim wire structs to Caliptra's own types.
-const _: () = assert!(CMD_CM_SHA_DMA == CommandId::CM_SHA_DMA.0);
-const _: () = assert!(REQ_LEN == size_of::<CmShaDmaReq>());
-const _: () = assert!(offset_of!(CmShaDmaReq, flags) == offset_of!(ShaDmaWireReq, flags));
-const _: () =
+// Anchor the command ID and the slim wire structs to Caliptra's own types,
+// which only Cores with CM_SHA_DMA define.
+#[cfg(hw_capability = "cm-sha-dma")]
+const _: () = {
+    use caliptra_api::mailbox::{CmShaDmaReq, CmShaDmaResp, CommandId, MailboxRespHeaderVarSize};
+    use core::mem::offset_of;
+
+    assert!(CMD_CM_SHA_DMA == CommandId::CM_SHA_DMA.0);
+    assert!(REQ_LEN == size_of::<CmShaDmaReq>());
+    assert!(offset_of!(CmShaDmaReq, flags) == offset_of!(ShaDmaWireReq, flags));
+
     assert!(offset_of!(CmShaDmaReq, hash_algorithm) == offset_of!(ShaDmaWireReq, hash_algorithm));
-const _: () =
+
     assert!(offset_of!(CmShaDmaReq, axi_addr_lo) == offset_of!(ShaDmaWireReq, axi_addr_lo));
-const _: () =
+
     assert!(offset_of!(CmShaDmaReq, axi_addr_hi) == offset_of!(ShaDmaWireReq, axi_addr_hi));
-const _: () = assert!(offset_of!(CmShaDmaReq, length) == offset_of!(ShaDmaWireReq, length));
-const _: () = assert!(RESP_HEADER_LEN == size_of::<MailboxRespHeaderVarSize>());
-const _: () = assert!(
-    offset_of!(MailboxRespHeaderVarSize, data_len) == offset_of!(ShaDmaWireRespHeader, data_len)
-);
-const _: () = assert!(offset_of!(CmShaDmaResp, hash) == RESP_HEADER_LEN);
-const _: () = assert!(RESP_MAX_LEN == size_of::<CmShaDmaResp>());
+    assert!(offset_of!(CmShaDmaReq, length) == offset_of!(ShaDmaWireReq, length));
+    assert!(RESP_HEADER_LEN == size_of::<MailboxRespHeaderVarSize>());
+    assert!(
+        offset_of!(MailboxRespHeaderVarSize, data_len)
+            == offset_of!(ShaDmaWireRespHeader, data_len)
+    );
+    assert!(offset_of!(CmShaDmaResp, hash) == RESP_HEADER_LEN);
+    assert!(RESP_MAX_LEN == size_of::<CmShaDmaResp>());
+};
 
 /// Hash `len` bytes at `axi_addr` with Caliptra's `CM_SHA_DMA` and write the
 /// digest to `out`, which must be exactly `algo.hash_size()` bytes.
