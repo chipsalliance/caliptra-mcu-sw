@@ -30,6 +30,7 @@ use caliptra_mcu_core_util_host_command_types::fuse::{
 };
 use caliptra_mcu_debug_unlock_signer::{DebugUnlockSigner, ProdDebugUnlockChallenge};
 use caliptra_mcu_mbox_common::messages::HybridSignature;
+use caliptra_util_host_commands::api::crypto_aes::AesGcmDecryptResult;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -118,6 +119,10 @@ impl std::str::FromStr for CaliptraHwRevision {
 
 // Core accepts HKDF salts only as imported 48-byte HMAC keys.
 const ECDH_HKDF_SALT: [u8; 48] = [0x5A; 48];
+
+fn ecdh_decryption_result_is_valid(result: &AesGcmDecryptResult, expected: &[u8]) -> bool {
+    result.tag_verified && result.plaintext == expected
+}
 
 fn derive_ecdh_aes_keys(
     client: &mut MailboxClient,
@@ -2157,7 +2162,7 @@ impl Validator {
             &encrypt_result.tag,
         ) {
             Ok(result) => {
-                if result.plaintext == test_data {
+                if ecdh_decryption_result_is_valid(&result, test_data) {
                     if self.verbose {
                         println!("  Decrypted successfully with peer's derived key ✓");
                         println!("  Both sides derived the same shared secret!");
@@ -2166,7 +2171,11 @@ impl Validator {
                     for key in &keys_to_cleanup {
                         let _ = client.delete(key);
                     }
-                    let error_msg = "Decrypted data doesn't match original".to_string();
+                    let error_msg = if !result.tag_verified {
+                        "AES-GCM tag verification failed".to_string()
+                    } else {
+                        "Decrypted data doesn't match original".to_string()
+                    };
                     eprintln!("✗ ECDH validation FAILED: {}", error_msg);
                     return ValidationResult {
                         test_name,
@@ -3256,6 +3265,17 @@ mod tests {
                 .ecdh_requires_hkdf());
         }
         assert!(CaliptraHwRevision::parse("2.3").is_err());
+    }
+
+    #[test]
+    fn ecdh_decryption_rejects_matching_plaintext_with_invalid_tag() {
+        let expected = b"shared secret";
+        let result = AesGcmDecryptResult {
+            tag_verified: false,
+            plaintext: expected.to_vec(),
+        };
+
+        assert!(!ecdh_decryption_result_is_valid(&result, expected));
     }
 
     fn vendor_status(

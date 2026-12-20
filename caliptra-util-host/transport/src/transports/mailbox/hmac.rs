@@ -293,23 +293,18 @@ pub struct ExtCmdHkdfExpandRequest {
 impl FromInternalRequest<HkdfExpandRequest> for ExtCmdHkdfExpandRequest {
     fn from_internal(internal: &HkdfExpandRequest, command_code: u32) -> Self {
         let info_len = (internal.info_size as usize).min(MAX_HKDF_INFO_SIZE);
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&internal.prk.0);
-        payload.extend_from_slice(&internal.hash_algorithm.to_le_bytes());
-        payload.extend_from_slice(&internal.key_usage.to_le_bytes());
-        payload.extend_from_slice(&internal.key_size.to_le_bytes());
-        payload.extend_from_slice(&internal.info_size.to_le_bytes());
-        payload.extend_from_slice(&internal.info[..info_len]);
-
-        Self {
-            chksum: calc_checksum(command_code, &payload),
+        let mut request = Self {
+            chksum: 0,
             prk: internal.prk.0,
             hash_algorithm: internal.hash_algorithm,
             key_usage: internal.key_usage,
             key_size: internal.key_size,
             info_size: internal.info_size,
-            info: internal.info,
-        }
+            info: [0; MAX_HKDF_INFO_SIZE],
+        };
+        request.info[..info_len].copy_from_slice(&internal.info[..info_len]);
+        request.chksum = calc_checksum(command_code, &request.as_wire_bytes()[4..]);
+        request
     }
 
     fn as_wire_bytes(&self) -> &[u8] {
@@ -414,6 +409,28 @@ mod tests {
         let wire = external.as_wire_bytes();
 
         assert_eq!(wire.len(), 4 + CMK_SIZE + 4 + 4 + 4 + 4 + 8);
+        assert_eq!(external.chksum, calc_checksum(0x4D43_4B50, &wire[4..]));
+    }
+
+    #[test]
+    fn hkdf_expand_request_zeroes_padding_before_checksum() {
+        let prk = Cmk([3; CMK_SIZE]);
+        let mut internal = HkdfExpandRequest::new(
+            &prk,
+            HmacAlgorithm::Sha384,
+            CmKeyUsage::Aes,
+            32,
+            b"12345678",
+        )
+        .unwrap();
+        internal.info_size = 5;
+
+        let external = ExtCmdHkdfExpandRequest::from_internal(&internal, 0x4D43_4B50);
+        let wire = external.as_wire_bytes();
+        let prefix_size = 4 + CMK_SIZE + 4 + 4 + 4 + 4;
+
+        assert_eq!(wire.len(), prefix_size + 8);
+        assert_eq!(&wire[prefix_size + 5..], &[0; 3]);
         assert_eq!(external.chksum, calc_checksum(0x4D43_4B50, &wire[4..]));
     }
 }
