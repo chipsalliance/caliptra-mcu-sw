@@ -1,3 +1,54 @@
+# rom-sdk-2.2.0
+
+## Caliptra MCU ROM SDK 2.2.0 Release Notes
+
+This release covers MCU ROM and shared `romtime` changes since `rom-sdk-2.1.1`.
+Use `CALIPTRA_HW_REV=latest` for Caliptra 2.2; the 2.1 hardware and Core
+selections remain supported. This is not a Runtime SDK release.
+
+### Features
+
+- **Hardware and provisioning:** Select the matching hardware and Core sources
+  from one branch. On 2.2, use the named subsystem configuration and dedicated
+  iTRNG registers, including independent ES1 settings on dual-source platforms.
+  Lock the selected vendor public-key hash before handing off to Core.
+- **Boot measurements:** Follow the Core 2.2 stash-register and `END_STASH`
+  handoff contract. The emulator and reference FPGA integrations handle this
+  handoff; platforms remain responsible for their own measurement policy.
+- **Independent MCU Runtime SVN:** On 2.2, forward the independent MCU Runtime
+  minimum SVN from OTP so matching Core firmware can enforce the authenticated
+  MCU Runtime SVN separately from the SoC manifest SVN.
+- **USB recovery:** Support hardware-assisted USB OCP recovery on configured
+  2.2 platforms through the shared LPCIP Device 0 driver. Core still authenticates
+  the firmware. I3C remains the default recovery route. The legacy ROM I3C
+  Device Ownership Transfer (DOT) command service is 2.1-only; ordinary I3C
+  firmware recovery remains supported on 2.2.
+- **ROM patching:** Add lifecycle-gated ROM patching on 2.2, patch build tooling,
+  and a platform-selected patch source with a reference OTP example.
+
+### Fixes and diagnostics
+
+- Report a latched MCI boot FSM fault during warm boot through the active OCP
+  Recovery Interface, then halt until a cold power-good reset.
+- Harden boot and recovery error handling, including I3C mailbox notification
+  waits, USB recovery control transfers, and image size and chunk checks.
+
+### Compatibility and validation
+
+- The 2.2 build pins Core `ba31ac113` (`rom-2.2.0`) and Caliptra-SS `f2534cf1`.
+  See [Core version selections](./core/versions.toml) and the
+  [ROM specification](./docs/src/rom.md) for pairing and provisioning details.
+- The SDK tag is separate from the packed version in the ROM handoff. The
+  handoff continues to report `2.1.1` (`0x02010001`), which existing compatible
+  Runtime firmware recognizes for v3 flash images. The 2.2 build's MCU Runtime
+  version remains `2.2.0`.
+- USB recovery and ROM patching have emulator and FPGA regression coverage.
+  Reference ULPI configurations are not subsystem PHY requirements, and
+  recovery tests do not establish USB CV, full high-speed throughput, or L1
+  suspend/resume compliance.
+
+**Full Changelog**: https://github.com/chipsalliance/caliptra-mcu-sw/compare/rom-sdk-2.1.1...rom-sdk-2.2.0
+
 # rom-sdk-2.2.0rc1
 
 ## Caliptra MCU ROM SDK 2.2.0 RC1 Release Notes
