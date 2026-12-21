@@ -459,6 +459,28 @@ pub async fn read_exported_cdi(
     api.read_exported_cdi(target_fw_id, cdi_out)
 }
 
+/// The Subject Name and Subject Key Identifier of the certificate that DPE emitted when the
+/// exported CDI of `target_fw_id` was derived for `profile`. A certificate signed with that
+/// exported CDI names them as its issuer and authority key identifier.
+///
+/// Fails with [`MeasurementApiError::ExportedCdiNotDerived`] until [`export_cdi_and_stash`] has
+/// derived that exported CDI for `profile` in this MCU runtime, and again once it is revoked.
+///
+/// `target_fw_id`: pass `None` to use the default `EXPORT_CDI_TARGET` configured in `MCAM`,
+/// or `Some(fw_id)` to select an explicit `EXPORT_CDI_TARGET` DPE node. Only the identity of the
+/// default target is kept, so any other target fails.
+#[cfg(feature = "ocp-lock")]
+pub async fn exported_cdi_issuer(
+    target_fw_id: Option<u32>,
+    profile: DpeProfile,
+) -> MeasurementApiResult<mcu_caliptra_api::ocp_lock::EndorsementIssuer> {
+    let guard = MEASUREMENT_API.lock().await;
+    let api = guard
+        .as_ref()
+        .ok_or(MeasurementApiError::AttestationDisabled)?;
+    api.exported_cdi_issuer(target_fw_id, profile)
+}
+
 /// Revoke the stored exported CDI handle in Caliptra and clear its slot in
 /// DPE handle storage.
 ///

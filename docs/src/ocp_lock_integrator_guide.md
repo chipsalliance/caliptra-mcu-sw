@@ -350,18 +350,24 @@ let mpk_resp = ocp_lock.generate_mpk(&mut mpk_req).await?;
 To allow external entities to encrypt sensitive key material for the device, Caliptra MCU generates standard X.509 v3 certificates endorsing KMB HPKE public keys. The certificate is signed by the MCU Firmware DPE context (`CaliptraDpeSigner` with label `b"MCU FW HPKE Endorsement"`).
 
 ```rust
-let signer = CaliptraDpeSigner::new(scratch);
-let mut cert_buf = [0u8; OcpLock::MAX_ENDORSEMENT_CERT_SIZE];
+// The buffer also receives DPE's response when the signer has to derive the exported CDI again,
+// which is staged in place: 4-byte aligned, and at least 10,332 bytes.
+#[repr(C, align(4))]
+struct CertBuf([u8; OcpLock::MAX_ENDORSEMENT_CERT_SIZE]);
 
+let signer = CaliptraDpeSigner::new(scratch);
+let mut cert_buf = CertBuf([0u8; OcpLock::MAX_ENDORSEMENT_CERT_SIZE]);
+
+// Nothing has to be derived beforehand.
 let cert_len = ocp_lock
-    .get_hpke_public_key_x509(&hpke_handle, &mut cert_buf, &signer)
+    .get_hpke_public_key_x509(&hpke_handle, &mut cert_buf.0, &signer)
     .await?;
 ```
 
 #### Certificate Structure & Cryptographic Profile
 
 - **Subject DN**: `CN = Caliptra MCU OCP LOCK Endorsement`
-- **Issuer DN**: `CN = DPE Leaf` (verifiable via `MC_DPE_SIGNER_CONTEXT_CERT`)
+- **Issuer DN**: the Subject Name of the certificate of the signing key, byte for byte (RFC 5280 4.1.2.4). That is the certificate `MC_DPE_SIGNER_CONTEXT_CERT` returns, `serialNumber = <hash of the public key>, CN = DPE Exported CDI`, so a verifier can chain the endorsement certificate to it by name.
 - **Serial Number**: Supplied by `RuntimeConfig::endorsement_cert_serial_number()`
 - **Supported Asymmetric Key Algorithms (SPKI OIDs)**:
   - **ECDH P-384**: `1.2.840.10045.2.1` (`id-ecPublicKey`) `
@@ -372,7 +378,26 @@ let cert_len = ocp_lock
   - **TCG HPKE Identifiers** (`OID 2.23.133.21.1.1`, non-critical): Sequence containing `(KEM ID, KDF ID, AEAD ID)`.
   - **Basic Constraints** (`OID 2.5.29.19`, critical): `CA = false`.
   - **Key Usage** (`OID 2.5.29.15`, critical): `keyEncipherment` (bit 2).
+  - **Authority Key Identifier** (`OID 2.5.29.35`, non-critical): `keyIdentifier` only, the Subject Key Identifier of the signing key's certificate.
 - **Signature**: ECDSA with SHA-384 over the TBS certificate DER.
+
+#### Naming the signer
+
+The Issuer and the Authority Key Identifier come from `OcpLockSigner::issuer()`. `CaliptraDpeSigner` returns the Subject Name and Subject Key Identifier of the certificate that DPE emitted when the exported CDI was derived for the signer's algorithm (`export_cdi_and_stash`, which `MC_DPE_SIGNER_CONTEXT_CERT` calls). The MCU keeps them in RAM, and derives the exported CDI again when it has none.
+
+A worked example is the example application's `test_get_hpke_public_key_x509`
+(`platforms/emulator/runtime/userspace/apps/example/src/test_ocp_lock.rs`), which the `test_ocp_lock` integration test runs. It builds the certificate with nothing derived beforehand, derives the exported CDI again by hand and compares the identity, then revokes the exported CDI and builds the certificate again. The points to watch, which that example follows:
+
+- An endorsement certificate does not need a prior `MC_DPE_SIGNER_CONTEXT_CERT`. When the exported CDI was not derived in this MCU runtime, which includes the first request after an MCU hitless update (the exported CDI handle stays in DPE handle storage, the identity does not), `CaliptraDpeSigner::issuer()` revokes and derives it again, as `MC_DPE_SIGNER_CONTEXT_CERT` does, and takes the identity from the certificate DPE returns.
+- The certificate DPE emitted names the key of the algorithm the exported CDI was derived for. When the other algorithm is asked for, the signer derives the exported CDI again for it. The same CDI gives the same keys and names, so a certificate that `MC_DPE_SIGNER_CONTEXT_CERT` returned earlier remains the issuer of the endorsement certificates built after another derivation, as long as the measurements the CDI comes from do not change.
+- The derivation uses the `cert_buf` that `get_hpke_public_key_x509` was given as its response buffer (at least `DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN + DPE_MAX_LEAF_CERT_SIZE`, 10,332 bytes, 4-byte aligned) and a `DeriveContext` request from the signer's scratch allocator. The buffer holds nothing yet, and the certificate that is built afterwards overwrites it; the bytes after the certificate are zeroed.
+- There is one exported CDI per target. Deriving it again, for either algorithm, revokes the one that was stored, so anything that kept its handle has to read the new one from DPE handle storage.
+- The identity the Measurement API kept is only used while its exported CDI is stored. A revoked CDI (for example, because a component in its lineage was updated) makes the signer derive again, and the new certificate reflects the measurements as they are now.
+- The identity has to come from the response to the derivation that made the signing key, never from a constant.
+- Only the default `EXPORT_CDI_TARGET`'s identity is kept, the one `CaliptraDpeSigner` signs with. Deriving another target does not change it.
+- When the derivation fails, or the DPE certificate has no readable Subject Name or does not have exactly one 20-byte Subject Key Identifier, `get_hpke_public_key_x509` fails and builds nothing.
+- A custom `OcpLockSigner` has to implement `issuer()`, and may use the work buffer it is given.
+- `ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN` accounts for the longest issuer name (128 bytes).
 
 ### TCG EKP Attestation Report (`get_ocp_lock_epoch_key_report`)
 
