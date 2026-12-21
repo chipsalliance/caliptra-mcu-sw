@@ -89,7 +89,30 @@ impl HekSeedState {
 }
 
 pub trait RuntimeConfig: Send + Sync {
-    fn endorsement_cert_serial_number(&self) -> &[u8; 20];
+    /// Returns the serial number of the HPKE endorsement certificate.
+    ///
+    /// `hpke_pub_key_digest` is the SHA-384 digest of the raw HPKE public key that the
+    /// certificate endorses, and `algorithm` is the algorithm that signs it. RFC 5280 section
+    /// 4.1.2.2 requires the serial number to be unique for every certificate of an issuer, and
+    /// TCG MEK-MPA requires it to be device unique, so it must not be a constant. The default
+    /// takes 20 bytes of the digest, a different window for each algorithm so that the ECDSA-
+    /// and ML-DSA-signed certificates of one key differ, then clears the sign bit and forces
+    /// the first octet non-zero, the masking of caliptra-sw `x509::ecc_cert_sn`.
+    fn endorsement_cert_serial_number(
+        &self,
+        hpke_pub_key_digest: &[u8; SHA384_HASH_SIZE],
+        algorithm: EndorsementAlgorithm,
+    ) -> [u8; 20] {
+        let start = match algorithm {
+            EndorsementAlgorithm::EcdsaP384Sha384 => 0,
+            EndorsementAlgorithm::MlDsa87 => 20,
+        };
+        let mut serial_number = [0u8; 20];
+        serial_number.copy_from_slice(&hpke_pub_key_digest[start..start + 20]);
+        serial_number[0] &= 0x7F;
+        serial_number[0] |= 0x04;
+        serial_number
+    }
 
     fn ekp_mode_active(&self) -> bool {
         false
@@ -471,7 +494,9 @@ impl<'a> OcpLock<'a> {
     /// context using the signer's negotiated endorsement algorithm.
     /// `cert_buf` must hold the 1,684 B GET_HPKE_PUB_KEY response, the TBS plus 468 B (offset 4,
     /// CM_SHA staging and digest), and the signature plus the 48 B digest from the TBS end (18 B
-    /// later for ML-DSA-87); ML-DSA-87 signs in place when 7,294 B follow the TBS.
+    /// later for ML-DSA-87); ML-DSA-87 signs in place when 7,294 B follow the TBS. The serial
+    /// number's key hash needs 464 B (CM_SHA staging and digest) ahead of the response, so
+    /// `cert_buf` must be at least 2,148 B.
     pub async fn get_hpke_public_key_x509<S: OcpLockSigner>(
         &self,
         handle: &HpkeHandle,
@@ -496,14 +521,27 @@ impl<'a> OcpLock<'a> {
         )
         .await?;
 
+        // The serial number is derived from the endorsed key (see `RuntimeConfig`). The key is
+        // hashed in the free space ahead of the response; nothing there needs to survive, and
+        // `finish_cert` zeroes whatever the certificate does not use.
+        let (head, rsp) = cert_buf.split_at_mut(rsp_off);
+        let (work, digest) = head
+            .split_last_chunk_mut::<SHA384_HASH_SIZE>()
+            .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+        cm_sha384(x509::pub_key(rsp)?, work, digest).await?;
+
         let sig_alg = signer.algorithm();
-        let tbs_end = x509::write_tbs(
-            cert_buf,
-            rsp_off,
-            &handle.hpke_algorithm,
-            sig_alg,
-            self.config.endorsement_cert_serial_number(),
-        )?;
+        // Scoped so that the future does not hold the serial number across the later awaits.
+        let tbs_end = {
+            let serial_number = self.config.endorsement_cert_serial_number(digest, sig_alg);
+            x509::write_tbs(
+                cert_buf,
+                rsp_off,
+                &handle.hpke_algorithm,
+                sig_alg,
+                &serial_number,
+            )?
+        };
         let sig_len = signer.signature_size();
         // The signer gets the rest of `cert_buf` from `sig_off`, minus the digest.
         let sig_off = x509::sig_offset(tbs_end, sig_alg, sig_len);
@@ -785,5 +823,50 @@ impl EkpEvidence<'_> {
         encoder.encode_bytes(ekp_evidence)?;
         encoder.encode_bytes(signature)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DefaultConfig;
+    impl RuntimeConfig for DefaultConfig {}
+
+    #[test]
+    fn default_endorsement_cert_serial_number_masks_the_key_digest() {
+        let mut digest = [0u8; SHA384_HASH_SIZE];
+        for (i, b) in digest.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        // (first octet of the window, serial[0]): sign bit cleared, first octet never zero.
+        let cases = [
+            (0x00, 0x04),
+            (0x38, 0x3C),
+            (0x7F, 0x7F),
+            (0x80, 0x04),
+            (0xDB, 0x5F),
+        ];
+        // Each algorithm takes its own 20-byte window of the digest.
+        for (algorithm, start) in [
+            (EndorsementAlgorithm::EcdsaP384Sha384, 0),
+            (EndorsementAlgorithm::MlDsa87, 20),
+        ] {
+            for (first, want) in cases {
+                let mut window_digest = digest;
+                window_digest[start] = first;
+                let serial_number =
+                    DefaultConfig.endorsement_cert_serial_number(&window_digest, algorithm);
+                assert_eq!(serial_number[0], want);
+                assert_eq!(serial_number[1..], window_digest[start + 1..start + 20]);
+            }
+        }
+        // The ECDSA- and ML-DSA-signed certificates of one key get different serial numbers.
+        let ecdsa = EndorsementAlgorithm::EcdsaP384Sha384;
+        let mldsa = EndorsementAlgorithm::MlDsa87;
+        assert_ne!(
+            DefaultConfig.endorsement_cert_serial_number(&digest, ecdsa),
+            DefaultConfig.endorsement_cert_serial_number(&digest, mldsa)
+        );
     }
 }

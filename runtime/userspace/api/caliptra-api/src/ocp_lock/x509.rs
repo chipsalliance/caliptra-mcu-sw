@@ -263,6 +263,22 @@ pub(super) const fn sig_offset(tbs_end: usize, alg: EndorsementAlgorithm, sig_le
     }
 }
 
+/// The raw HPKE public key in the GET_HPKE_PUB_KEY response `rsp`.
+pub(super) fn pub_key(rsp: &[u8]) -> CaliptraApiResult<&[u8]> {
+    let pk_len = rsp
+        .get(PUB_KEY_LEN_OFF..)
+        .and_then(|b| b.first_chunk::<4>())
+        .map(|b| u32::from_le_bytes(*b) as usize)
+        .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
+    if pk_len > OCP_LOCK_MAX_HPKE_PUBKEY_LEN {
+        return Err(CaliptraApiError::OcpLock(
+            OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
+        ));
+    }
+    rsp.get(PUB_KEY_OFF..PUB_KEY_OFF + pk_len)
+        .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)
+}
+
 /// Moves the public key from the GET_HPKE_PUB_KEY response at `rsp_off` to its place in the
 /// TBS, then writes the rest of the TBS around it from `TBS_START`. Returns the TBS end.
 pub(super) fn write_tbs(
@@ -272,16 +288,10 @@ pub(super) fn write_tbs(
     sig_alg: EndorsementAlgorithm,
     serial: &[u8; 20],
 ) -> CaliptraApiResult<usize> {
-    let pk_len = buf
-        .get(rsp_off + PUB_KEY_LEN_OFF..)
-        .and_then(|b| b.first_chunk::<4>())
-        .map(|b| u32::from_le_bytes(*b) as usize)
+    let rsp = buf
+        .get(rsp_off..)
         .ok_or(CaliptraApiError::InvalidArgBufferTooSmall)?;
-    if pk_len > OCP_LOCK_MAX_HPKE_PUBKEY_LEN {
-        return Err(CaliptraApiError::OcpLock(
-            OcpLockError::RUNTIME_HPKE_PUB_KEY_EMPTY,
-        ));
-    }
+    let pk_len = pub_key(rsp)?.len();
     // The KEM ids are the `kem_id`s of `TryFrom<HpkeAlgorithms> for HpkeIdentifiers`.
     let (spki_alg, kem_id): (&[u8], u8) = match *hpke_alg {
         HpkeAlgorithms::ECDH_P384_HKDF_SHA384_AES_256_GCM => (&SPKI_EC_P384, 0x11),

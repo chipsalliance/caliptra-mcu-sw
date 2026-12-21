@@ -14,9 +14,24 @@ use caliptra_mcu_romtime::McuBootMilestones;
 use fips204::traits::{SerDes, Verifier as MldsaVerifier};
 use openssl::x509::X509;
 use sha2::{Digest, Sha384};
+use std::collections::HashSet;
 use x509_parser::der_parser::ber::parse_ber_sequence;
 use x509_parser::nom::Parser;
-use x509_parser::prelude::X509CertificateParser;
+use x509_parser::prelude::{X509Certificate, X509CertificateParser};
+
+/// The serial number that the default `RuntimeConfig::endorsement_cert_serial_number` gives
+/// `cert`: 20 bytes of SHA-384 over the endorsed HPKE public key from offset `start` (0 for an
+/// ECDSA-signed certificate, 20 for an ML-DSA-signed one), with the sign bit cleared and the
+/// first octet forced non-zero.
+fn expected_endorsement_serial(cert: &X509Certificate<'_>, start: usize) -> [u8; 20] {
+    let pub_key: &[u8] = &cert.tbs_certificate.public_key().subject_public_key.data;
+    let digest = Sha384::digest(pub_key);
+    let mut serial_number = [0u8; 20];
+    serial_number.copy_from_slice(&digest[start..start + 20]);
+    serial_number[0] &= 0x7F;
+    serial_number[0] |= 0x04;
+    serial_number
+}
 
 #[test]
 fn test_otp_perma_hek_mailbox() -> Result<()> {
@@ -401,6 +416,7 @@ fn test_get_ocp_lock_endorsement_cert_cmd() -> Result<()> {
     let handles = &enum_resp.hpke_handles[..enum_resp.hpke_handle_count as usize];
     assert_eq!(handles.len(), 3, "Expected 3 HPKE handles");
 
+    let mut serial_numbers = HashSet::new();
     for handle in handles {
         // 2. Get OCP LOCK Endorsement Certificate (ECDSA P-384) from MCU Mailbox
         let cmd = caliptra_mcu_mbox_common::messages::GetOcpLockEndorsementCertReq {
@@ -467,11 +483,17 @@ fn test_get_ocp_lock_endorsement_cert_cmd() -> Result<()> {
             Err(e) => panic!("x509 parsing failed: {:?}", e),
         };
 
-        // Verify Serial Number is the expected 20-byte constant [0x7F; 20]
+        // Verify the serial number is derived from the endorsed HPKE public key
+        let serial_number = expected_endorsement_serial(&parsed_cert, 0);
         assert_eq!(
-            parsed_cert.tbs_certificate.serial.to_bytes_be(),
-            &[0x7F; 20],
-            "Certificate serial number mismatch!"
+            parsed_cert.tbs_certificate.raw_serial(),
+            &serial_number[..],
+            "Certificate serial number should be derived from the HPKE public key"
+        );
+        // All certificates have the same issuer, so RFC 5280 requires distinct serial numbers
+        assert!(
+            serial_numbers.insert(serial_number),
+            "Certificates of the same issuer must have distinct serial numbers"
         );
 
         // Verify Basic Constraints (critical, not a CA)
@@ -656,6 +678,7 @@ fn test_get_ocp_lock_endorsement_cert_mldsa_cmd() -> Result<()> {
     let handles = &enum_resp.hpke_handles[..enum_resp.hpke_handle_count as usize];
     assert_eq!(handles.len(), 3, "Expected 3 HPKE handles");
 
+    let mut serial_numbers = HashSet::new();
     for handle in handles {
         // 2. Get OCP LOCK Endorsement Certificate (ML-DSA-87) from MCU Mailbox
         let mldsa_cmd = caliptra_mcu_mbox_common::messages::GetOcpLockEndorsementCertReq {
@@ -731,11 +754,17 @@ fn test_get_ocp_lock_endorsement_cert_mldsa_cmd() -> Result<()> {
             "ML-DSA DPE signer context certificate should be the valid signing issuer of the OCP LOCK endorsement certificate"
         );
 
-        // Verify Serial Number is the expected 20-byte constant [0x7F; 20]
+        // Verify the serial number is derived from the endorsed HPKE public key
+        let serial_number = expected_endorsement_serial(&parsed_mldsa_cert, 20);
         assert_eq!(
-            parsed_mldsa_cert.tbs_certificate.serial.to_bytes_be(),
-            &[0x7F; 20],
-            "ML-DSA Certificate serial number mismatch!"
+            parsed_mldsa_cert.tbs_certificate.raw_serial(),
+            &serial_number[..],
+            "ML-DSA Certificate serial number should be derived from the HPKE public key"
+        );
+        // All certificates have the same issuer, so RFC 5280 requires distinct serial numbers
+        assert!(
+            serial_numbers.insert(serial_number),
+            "ML-DSA Certificates of the same issuer must have distinct serial numbers"
         );
 
         // Verify Basic Constraints (critical, not a CA)
