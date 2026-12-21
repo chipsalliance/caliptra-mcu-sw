@@ -109,6 +109,7 @@ const FEATURES_REQUIRING_SOC_IMAGES: &[&str] = &[
     "test-mctp-spdm-attestation-pcr-quote",
     "test-firmware-v2",
     "test-mctp-capsule-loopback",
+    "test-mctp-capsule-loopback-rx-drain",
     "test-mctp-capsule-loopback-warm-reset",
 ];
 

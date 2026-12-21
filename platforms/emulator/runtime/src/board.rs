@@ -739,6 +739,15 @@ pub unsafe fn main() {
         VeeRDefaultPeripherals,
         VeeRDefaultPeripherals::new(emulator_peripherals, mux_alarm, &MCU_MEMORY_MAP, mci_regs)
     );
+    // Back-to-back 256-byte I3C writes need the RX data queue drained while they arrive.
+    #[cfg(feature = "test-mctp-capsule-loopback-rx-drain")]
+    peripherals
+        .i3c
+        .enable_rx_data_threshold_drain(
+            static_init!([u32; 256], [0; 256]),
+            caliptra_mcu_i3c_driver::core::RxDataThreshold::Dwords8,
+        )
+        .unwrap();
 
     #[cfg(any(
         feature = "spdm",

@@ -376,6 +376,27 @@ impl I3cTarget {
             .pop_front()
             .unwrap_or(0)
     }
+
+    /// Receives private writes as the i3c-core does: byte by byte at `model`'s rate into
+    /// the 64-DWORD TTI RX data queue, posting each RX descriptor when its write ends, and
+    /// starting a queued write right after the previous one. A write that no longer fits
+    /// in the queue is truncated. `None`, the default, hands each write over at once to an
+    /// unbounded queue.
+    pub fn set_rx_bus_model(&self, model: Option<I3cRxBusModel>) {
+        self.target.lock().unwrap().rx_bus_model = model;
+    }
+
+    pub(crate) fn rx_bus_model(&self) -> Option<I3cRxBusModel> {
+        self.target.lock().unwrap().rx_bus_model
+    }
+}
+
+/// Bus timing for the private writes an emulated target receives; see
+/// [`I3cTarget::set_rx_bus_model`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct I3cRxBusModel {
+    /// Core clock ticks per byte on the bus.
+    pub ticks_per_byte: u64,
 }
 
 #[derive(Clone, Default)]
@@ -388,6 +409,7 @@ pub struct I3cTargetDevice {
     ibi_outcomes: VecDeque<I3cIbiOutcome>,
     ibi_attempts: usize,
     rx_errors: VecDeque<u8>,
+    rx_bus_model: Option<I3cRxBusModel>,
 }
 
 #[cfg(test)]
