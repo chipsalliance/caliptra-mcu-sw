@@ -12,8 +12,8 @@ pub const PCR_QUOTE_ECC384_SIZE: usize = PCR_QUOTE_ECC384_LEN;
 pub const PCR_QUOTE_ECC384_BUF_SIZE: usize = PCR_QUOTE_ECC384_BUF_LEN;
 pub const PCR_QUOTE_MAX_SIZE: usize = PCR_QUOTE_MAX_LEN;
 /// Buffer capacity `encode_pcr_quote` requires in `out`, which exceeds
-/// [`PCR_QUOTE_MAX_SIZE`] by the mailbox response header. Callers allocating a
-/// quote buffer must size it with this, not with `PCR_QUOTE_MAX_SIZE`.
+/// [`PCR_QUOTE_MAX_SIZE`] by the mailbox response header and trailing public key.
+/// Callers allocating a quote buffer must size it with this, not with `PCR_QUOTE_MAX_SIZE`.
 pub const PCR_QUOTE_MAX_BUF_SIZE: usize = PCR_QUOTE_MAX_BUF_LEN;
 pub const NONCE_LEN: usize = 32;
 

@@ -253,6 +253,7 @@ test-mcu-mbox-cmds = [
   "mcu-mbox-test-handlers",
   "dot-mci-mailbox",
   "cert-provisioning",
+  "pcr-quote",
   "unsafe-allow-mcu-signing-oracle",
 ]
 test-mcu-mbox-cmds-ram = ["test-mcu-mbox-cmds", "test-log-ram-seed", "caliptra-mcu-config/test-ram-log"]
@@ -268,6 +269,7 @@ test-caliptra-util-host-spdm-vdm-validator = [
   "dot-spdm-vdm",
   "ocp-lock",
   "attested-csr",
+  "pcr-quote",
 ]
 test-mctp-spdm-attestation = ["spdm", "flash-boot"]
 test-mctp-spdm-attestation-tcb = ["spdm", "flash-boot"]

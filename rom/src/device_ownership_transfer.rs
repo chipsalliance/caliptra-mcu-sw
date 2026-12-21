@@ -18,6 +18,7 @@ use crate::RomEnv;
 use caliptra_api::mailbox::{
     CmDeriveStableKeyReq, CmDeriveStableKeyResp, CmHashAlgorithm, CmHmacResp, CmShaReqHdr,
     CmShaResp, CmStableKeyType, CommandId, EcdsaVerifyReq, MailboxReqHeader, MailboxRespHeader,
+    MailboxRespHeaderVarSize,
 };
 #[cfg(hw_capability = "owner-pk-hash-mailbox")]
 use caliptra_api::mailbox::{InstallOwnerPkHashReq, InstallOwnerPkHashResp};
@@ -882,12 +883,13 @@ pub(crate) fn cm_sha384(
     });
 
     let mut resp32: [u32; core::mem::size_of::<CmShaResp>() / 4] = transmute!(CmShaResp::default());
+    let resp_words = (core::mem::size_of::<MailboxRespHeaderVarSize>() + SHA384_DIGEST_SIZE) / 4;
 
     if let Err(err) = soc_manager.exec_mailbox_req_u32_parts(
         CommandId::CM_SHA.into(),
         &mut hdr,
         data_parts,
-        &mut resp32,
+        &mut resp32[..resp_words],
     ) {
         caliptra_mcu_romtime::println!(
             "[mcu-rom-dot] CM_SHA failed: {}",

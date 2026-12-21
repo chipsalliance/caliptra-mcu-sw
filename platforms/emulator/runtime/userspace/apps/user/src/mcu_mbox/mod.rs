@@ -33,7 +33,8 @@ const fn slot_bytes(len: usize) -> usize {
 /// * The `McuMailboxReq` allocation made before the request is shrunk.
 /// * `MC_GET_ATTESTATION` (OCP EAT, ML-DSA-87): the request, an evidence-sized
 ///   response, and the DPE ML-DSA-87 sign response. This is the largest
-///   path when `attested-csr` is off (12,416 B).
+///   path without PCR quotes when `attested-csr` is off (12,416 B). PCR quotes also
+///   retain the trailing mailbox public key in the response.
 /// * `ocp-lock`: `MC_GET_OCP_LOCK_ENDORSEMENT_CERT` /
 ///   `MC_GET_OCP_LOCK_EPOCH_KEY_REPORT`: the request, the in-place-sign
 ///   response buffer, and the ECDSA signer's mailbox buffer (12,224 B). The
@@ -129,10 +130,11 @@ const BASE_MCU_MBOX_SCRATCH_REQUIRED: usize = {
 
 /// `MC_EXPORT_ATTESTED_CSR` stages up to 12.8 KiB of CSR in one response, so
 /// the pool must hold the bitmap slot, the shrunk request, and that response.
+/// The full PCR quote response and nested signing peak require 13.5 KiB.
 #[cfg(all(feature = "mcu-mbox-service", feature = "attested-csr"))]
 const MCU_MBOX_SCRATCH_SIZE: usize = {
     use caliptra_mcu_mbox_common::messages::{ExportAttestedCsrReq, ExportAttestedCsrResp};
-    let declared = 13 * 1024;
+    let declared = 13 * 1024 + 512;
     let attested_csr = BITMAP_SLOT_SIZE
         + slot_bytes(core::mem::size_of::<ExportAttestedCsrReq>())
         + slot_bytes(core::mem::size_of::<ExportAttestedCsrResp>());
@@ -148,11 +150,10 @@ const MCU_MBOX_SCRATCH_SIZE: usize = {
 };
 
 /// Without `attested-csr`, `MC_GET_ATTESTATION` with ML-DSA-87 signing is the
-/// peak (12,416 B with the default evidence configuration). 12.5 KiB leaves
-/// six spare slots.
+/// peak (13,824 B with the full PCR quote response).
 #[cfg(all(feature = "mcu-mbox-service", not(feature = "attested-csr")))]
 const MCU_MBOX_SCRATCH_SIZE: usize = {
-    let declared = 12 * 1024 + 512;
+    let declared = 13 * 1024 + 512;
     assert!(
         declared >= BASE_MCU_MBOX_SCRATCH_REQUIRED,
         "MCU_MBOX_SCRATCH_SIZE cannot hold the MC_GET_ATTESTATION / request-receive peak"

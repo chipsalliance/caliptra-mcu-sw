@@ -57,7 +57,7 @@ const MAX_BUFFERED_SPDM_MSG_SIZE: usize = {
 
 #[cfg(not(feature = "attested-csr"))]
 const MAX_BUFFERED_SPDM_MSG_SIZE: usize = {
-    let declared = 8 * 1024;
+    let declared = 9 * 1024;
     assert!(
         declared
             >= caliptra_mcu_spdm_vdm_handler::iana::ocp::caliptra_vdm::large_response_capacity::<
@@ -209,17 +209,28 @@ const MAX_KEY_EXCHANGE_RSP_LEN: usize = caliptra_mcu_spdm_codec::SpdmMsgHdrPdu::
     + caliptra_mcu_spdm_codec::MLDSA87_SIGNATURE_SIZE
     + caliptra_mcu_spdm_codec::SHA384_HASH_SIZE;
 
+/// Largest measurement value buffer across enabled providers.
+const MAX_MEASUREMENT_VALUE_LEN: usize = {
+    let ocp_eat = caliptra_mcu_attestation_evidence::SIGNED_OCP_EAT_MAX_SIZE;
+    let pcr_quote = mcu_caliptra_api::PCR_QUOTE_MAX_BUF_LEN;
+    if cfg!(feature = "pcr-quote") && pcr_quote > ocp_eat {
+        pcr_quote
+    } else {
+        ocp_eat
+    }
+};
+
 /// Maximum temporary DMTF measurement block used to compute the KEY_EXCHANGE
 /// measurement summary hash.
-const MAX_MEASUREMENT_SUMMARY_BLOCK_LEN: usize = caliptra_mcu_spdm_codec::MEAS_BLOCK_METADATA_SIZE
-    + caliptra_mcu_attestation_evidence::SIGNED_OCP_EAT_MAX_SIZE;
+const MAX_MEASUREMENT_SUMMARY_BLOCK_LEN: usize =
+    caliptra_mcu_spdm_codec::MEAS_BLOCK_METADATA_SIZE + MAX_MEASUREMENT_VALUE_LEN;
 
-/// Logical size of the largest signed MEASUREMENTS response: one signed OCP EAT
-/// measurement block, the largest single provider block, signed with ML-DSA-87.
+/// Logical size of the largest signed MEASUREMENTS response: the largest
+/// enabled provider block, signed with ML-DSA-87.
 ///
 /// Fixed body (6) + MeasurementRecord + Nonce + OpaqueDataLength +
-/// RequesterContext + Signature. At about 12 KiB it always exceeds the MTU and
-/// is built in a rented large buffer, then served through `CHUNK_GET`.
+/// RequesterContext + Signature. It exceeds the MTU and is built in a rented
+/// large buffer, then served through `CHUNK_GET`.
 const MAX_MEASUREMENTS_RSP_LEN: usize = caliptra_mcu_spdm_codec::SpdmMsgHdrPdu::SIZE
     + 6
     + MAX_MEASUREMENT_SUMMARY_BLOCK_LEN
@@ -351,7 +362,7 @@ const MCTP_SPDM_SCRATCH_SIZE: usize = {
 
 #[cfg(not(feature = "attested-csr"))]
 const MCTP_SPDM_SCRATCH_SIZE: usize = {
-    let declared = 18 * 1024;
+    let declared = 19 * 1024;
     assert!(
         declared >= required_scratch(),
         "MCTP SPDM scratch pool is too small for required_scratch()"
