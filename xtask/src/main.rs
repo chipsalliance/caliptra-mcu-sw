@@ -21,6 +21,7 @@ mod format;
 mod fpga;
 mod fuses;
 mod header;
+mod openbmc;
 mod owner_manifest;
 mod pldm_fw_pkg;
 mod precheckin;
@@ -61,6 +62,25 @@ enum Commands {
         /// TCP port to listen on for communication I3C socket
         #[arg(long)]
         i3c_port: Option<u16>,
+
+        /// Wait for an external Recovery Agent to send the recovery images
+        /// over the I3C socket, instead of running the built-in BMC
+        #[arg(
+            long,
+            default_value_t = false,
+            requires = "i3c_port",
+            conflicts_with_all = ["streaming_boot", "flash_image"]
+        )]
+        external_recovery_agent: bool,
+
+        /// Boot with OpenBMC's recovery tool as the external Recovery Agent.
+        /// Builds the tool first; see `openbmc-build`
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with_all = ["external_recovery_agent", "streaming_boot", "flash_image"]
+        )]
+        openbmc: bool,
 
         /// Features to build runtime with
         #[arg(long)]
@@ -107,6 +127,10 @@ enum Commands {
         #[arg(long, value_parser=maybe_hex::<u32>)]
         dccm_size: Option<u32>,
     },
+    /// Fetch OpenBMC's OCP recovery tool and build it for the host, with
+    /// support for the emulator's I3C socket. Needs git and a C++23 compiler
+    /// (g++ 14, or the one in CXX)
+    OpenbmcBuild,
     /// Build Runtime image
     RuntimeBuild {
         /// Features to build runtime with
@@ -667,6 +691,7 @@ fn main() {
             })
         }
         Commands::Runtime { .. } => runtime::runtime_run(cli.xtask),
+        Commands::OpenbmcBuild => openbmc::build().map(|tool| println!("{}", tool.display())),
         Commands::RuntimeBuild {
             features,
             output,
