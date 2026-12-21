@@ -74,7 +74,7 @@ The subsystem bitstream is pulled from that directory's `bitstream_manifests/sub
 General and SPDM FPGA CI execute both `2.1` and `latest` using separate
 revision-specific firmware, test binaries, bitstreams, fuse inputs and results.
 The required `test_artifacts` and `test_spdm` checks aggregate both revisions.
-Latest selects the published Caliptra Infra `8232648` subsystem segmented image;
+Latest selects the published Caliptra Infra `2baa4a0` subsystem segmented image;
 USB remains outside the general CI test selection.
 FPGA, SPDM and emulator pipelines use a reusable workflow per revision, so
 2.1 builds/tests do not wait for latest builds/tests or vice versa. Only final
