@@ -676,6 +676,7 @@ impl CaliptraCmdHandler for CaliptraCmdBackend {
         alloc: &Alloc,
         nonce: &[u8; 32],
         sek_state: caliptra_mcu_mbox_common::messages::SekState,
+        ekp_allowed: bool,
         algorithm: MboxEndorsementAlgorithm,
         report_buf: &mut [u8],
     ) -> CaliptraCmdResult<usize> {
@@ -690,7 +691,7 @@ impl CaliptraCmdHandler for CaliptraCmdBackend {
         let signer = CaliptraDpeSigner::with_algorithm(algo, alloc);
 
         let len = ocp_lock
-            .get_ocp_lock_epoch_key_report(nonce, sek_state, &signer, report_buf)
+            .get_ocp_lock_epoch_key_report(nonce, sek_state, ekp_allowed, &signer, report_buf)
             .await
             .map_err(|e| match e {
                 CaliptraApiError::MailboxBusy => CaliptraCompletionCode::CaliptraMailboxBusy,
