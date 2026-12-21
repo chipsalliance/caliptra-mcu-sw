@@ -160,7 +160,8 @@ jobs:
           sccache --show-stats
 
           echo "Cross compiling FPGA release-profile runtime"
-          cargo xtask runtime-build --platform fpga --profile release
+          # Same features as the steps above, so that xtask is not rebuilt.
+          cargo xtask-fpga runtime-build --platform fpga --profile release
           sccache --show-stats
 
           mkdir -p /tmp/caliptra-binaries

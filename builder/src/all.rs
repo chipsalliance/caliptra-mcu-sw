@@ -1015,10 +1015,12 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
 
     let test_runtimes: Result<Vec<FeatureTestResource>> = maybe_par_iter(&separate_features)
         .map(|feature| {
-            let target_dir = if cfg!(feature = "parallel-build")
-                || FEATURES_REQUIRING_SOC_IMAGES.contains(feature)
-            {
+            let target_dir = if cfg!(feature = "parallel-build") {
                 Some(crate::target_dir().join(format!("target-runtime-{}", feature)))
+            } else if FEATURES_REQUIRING_SOC_IMAGES.contains(feature) {
+                // user-app's build script reads its config from the target directory, and the
+                // main one holds the base build's owner measurement policy.
+                Some(crate::target_dir().join("target-runtime-soc-images"))
             } else {
                 None
             };
