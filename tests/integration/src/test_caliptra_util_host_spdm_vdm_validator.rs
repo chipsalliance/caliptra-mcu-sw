@@ -252,6 +252,16 @@ mod test {
     #[ignore]
     #[test]
     fn test_caliptra_util_host_spdm_vdm_validator_commands() {
+        run_command_suite("1");
+    }
+
+    #[ignore]
+    #[test]
+    fn test_caliptra_util_host_spdm_vdm_validator_commands_mldsa87() {
+        run_command_suite("2");
+    }
+
+    fn run_command_suite(algorithm: &str) {
         let lock = TEST_LOCK.lock().unwrap();
         lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -274,7 +284,7 @@ mod test {
                 "--key-ids",
                 "1,2,3",
                 "--algorithm",
-                "1",
+                algorithm,
             ],
         );
 
