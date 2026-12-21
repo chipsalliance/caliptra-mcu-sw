@@ -6,6 +6,7 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
+vertex-ai = ["dep:google-cloud-aiplatform-v1", "dep:rustls"]
 parallel-build = ["caliptra-mcu-builder/parallel-build"]
 fpga_realtime = [
 	"caliptra-mcu-hw-model/fpga_realtime",
@@ -62,9 +63,9 @@ zerocopy.workspace = true
 zip.workspace = true
 caliptra-bitstream-downloader.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-google-cloud-aiplatform-v1.workspace = true
+google-cloud-aiplatform-v1 = { workspace = true, optional = true }
 google-cloud-auth.workspace = true
-rustls = { workspace = true, features = ["ring"] }
+rustls = { workspace = true, optional = true, features = ["ring"] }
 
  # infra dependencies for CI
  size-history.workspace = true

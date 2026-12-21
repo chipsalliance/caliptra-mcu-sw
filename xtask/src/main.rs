@@ -31,6 +31,7 @@ mod sizes;
 mod stack_guard;
 mod submodules;
 mod test;
+#[cfg(feature = "vertex-ai")]
 mod vertex_ai;
 
 #[cfg(feature = "fpga_realtime")]
@@ -425,6 +426,7 @@ enum Commands {
         command: CICommands,
     },
     /// Call Vertex AI Gemini API
+    #[cfg(feature = "vertex-ai")]
     VertexPrompt {
         /// The prompt to send to the model
         prompt: String,
@@ -878,6 +880,7 @@ fn main() {
         Commands::CI { command } => match command {
             CICommands::SizeHistory => ci::size_history(),
         },
+        #[cfg(feature = "vertex-ai")]
         Commands::VertexPrompt {
             prompt,
             model,
