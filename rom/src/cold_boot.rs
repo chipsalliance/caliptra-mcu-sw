@@ -661,12 +661,12 @@ impl ColdBoot {
         let rom_offset = unsafe { MCU_MEMORY_MAP.rom_offset } as usize;
         let hashable_len = rom_size - DIGEST_SIZE;
         // Do not form a slice: the platform may map ROM at address zero.
-        let rom = (0..hashable_len / 4).map(|i| {
+        let rom_word = |i: usize| {
             // Safety: the platform ROM range is readable and word-aligned.
             unsafe { core::ptr::read_volatile((rom_offset + i * 4) as *const u32) }
-        });
+        };
 
-        let digest = mailbox::cm_sha384(soc_manager, rom);
+        let digest = mailbox::cm_sha384(soc_manager, hashable_len / 4, rom_word);
         caliptra_mcu_romtime::println!("[mcu-rom] MCU ROM digest: {}", HexBytes(&digest));
 
         let expected_digest: &[u8; DIGEST_SIZE] =

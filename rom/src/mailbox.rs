@@ -49,26 +49,27 @@ fn ctx_as_u32(ctx: &[u8; CMB_SHA_CONTEXT_SIZE]) -> &[u32; CTX_DWORDS] {
     unsafe { &*(ctx.as_ptr() as *const [u32; CTX_DWORDS]) }
 }
 
-/// Compute SHA-384 of `data` using
-/// CM_SHA_INIT / UPDATE / FINAL streaming mailbox commands. Returns the
-/// 48-byte digest.
+/// Compute SHA-384 of the `len` words that `word(0)` to `word(len - 1)`
+/// return, using CM_SHA_INIT / UPDATE / FINAL streaming mailbox commands.
+/// Returns the 48-byte digest.
 ///
 /// Data words are passed directly to the mailbox via u32 iterators, avoiding
 /// the ~4 KiB stack allocations that the request structs would otherwise
-/// require. Cloned iterators must yield the same words for the checksum and
-/// mailbox payload.
+/// require. Each chunk is built from its own index range, so reaching a chunk
+/// reads none of the words before it. `word` is called twice for every index
+/// (once for the checksum, once for the mailbox payload) and must return the
+/// same word both times.
 pub fn cm_sha384(
     soc_manager: &mut CaliptraSoC,
-    data: impl ExactSizeIterator<Item = u32> + Clone,
+    len: usize,
+    word: impl Fn(usize) -> u32 + Copy,
 ) -> [u8; 48] {
-    let mut offset = data.len().min(CHUNK_DWORDS);
-    let first_chunk = data.clone().take(offset);
-    let mut sha_context = cm_sha_init(soc_manager, first_chunk);
+    let mut offset = len.min(CHUNK_DWORDS);
+    let mut sha_context = cm_sha_init(soc_manager, (0..offset).map(word));
 
-    while offset < data.len() {
-        let end = offset.saturating_add(CHUNK_DWORDS).min(data.len());
-        let chunk = data.clone().skip(offset).take(end - offset);
-        cm_sha_update(soc_manager, chunk, &mut sha_context);
+    while offset < len {
+        let end = offset.saturating_add(CHUNK_DWORDS).min(len);
+        cm_sha_update(soc_manager, (offset..end).map(word), &mut sha_context);
         offset = end;
     }
 
