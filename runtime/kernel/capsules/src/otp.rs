@@ -229,6 +229,24 @@ impl Otp {
                     }
                 };
 
+                // A HEK partition has mixed access granules: the seed (words 0 to 7) is read with
+                // 32-bit reads, but the digest and the ZER marker (words 8 to 11) sit in 64-bit
+                // granules. A 32-bit read of the upper half of a 64-bit granule returns the lower
+                // half again, so those words are read as a 64-bit granule and split.
+                const HEK_FIRST_64BIT_WORD: usize = 8;
+                let word_index = app.reg_index as usize;
+                if word_index >= HEK_FIRST_64BIT_WORD {
+                    let granule_byte_addr = offset + (word_index & !1usize) * 4;
+                    return match self.driver.read_dword(granule_byte_addr / 8) {
+                        Ok(granule) => CommandReturn::success_u32(if word_index & 1 == 0 {
+                            granule as u32
+                        } else {
+                            (granule >> 32) as u32
+                        }),
+                        Err(_) => CommandReturn::failure(ErrorCode::FAIL),
+                    };
+                }
+
                 let word_offset = offset / 4 + app.reg_index as usize;
                 match self.driver.read_word(word_offset) {
                     Ok(value) => CommandReturn::success_u32(value),
