@@ -216,6 +216,11 @@ impl NextestArchiveCommand {
     pub fn build(self) -> String {
         let mut cmd = format!("cd {} && ", self.work_dir);
         cmd.push_str("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc ");
+        // The release profile is tuned for firmware size. Host-side tests build in about half the
+        // time without LTO and with parallel codegen, and line tables are enough for backtraces.
+        cmd.push_str("CARGO_PROFILE_RELEASE_LTO=off ");
+        cmd.push_str("CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 ");
+        cmd.push_str("CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ");
         cmd.push_str("cargo nextest archive ");
 
         if !self.features.is_empty() {
