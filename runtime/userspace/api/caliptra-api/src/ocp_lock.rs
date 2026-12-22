@@ -39,6 +39,8 @@ pub const ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN: usize = x509::IN_PLACE_SIGN_LEN;
 const SHA384_HASH_SIZE: usize = 48;
 /// Number of HEK slots the OTP layout provides (`LOCK_HEK_PROD_0..7`).
 const HEK_SLOTS: usize = caliptra_mcu_libsyscall_caliptra::otp::reg::LOCK_HEK_PROD_ALL.len();
+/// Size in bytes of the seed within a HEK slot; the digest (8 bytes) and the ZER marker (8 bytes) follow it.
+const HEK_SEED_BYTES: usize = 32;
 
 // Mirrors the HEK state values returned by the Caliptra userspace driver.
 #[derive(Debug, Clone, PartialEq, Eq, TryFromBytes, IntoBytes, KnownLayout, Immutable, Default)]
@@ -74,14 +76,36 @@ impl TryFrom<u16> for HekSeedState {
 }
 
 impl HekSeedState {
-    /// State of one HEK slot from its 48-byte OTP content, as it is now.
-    fn from_seed_bytes(seed_bytes: &[u8; 48]) -> Self {
-        if seed_bytes.iter().all(|&b| b == 0x00) {
-            HekSeedState::Unused
-        } else if seed_bytes.iter().all(|&b| b == 0xFF) {
-            HekSeedState::Sanitized
-        } else {
+    /// State of one HEK slot from its 48-byte OTP content (seed, digest, ZER marker), as it is now.
+    ///
+    /// - all 0x00: `Unused`; all 0xFF: `Sanitized`;
+    /// - the stored digest matches the digest of the seed and the ZER marker is clear: `Programmed`;
+    /// - anything else is corrupted. A sanitize overwrites the slot with 0xFF word by word, so a slot
+    ///   with an all-ones word is a half-sanitized slot (`SanitizedCorrupted`); the rest is a damaged
+    ///   programmed slot (`ProgrammedCorrupted`).
+    fn from_seed_bytes(raw: &[u8; 48]) -> Self {
+        if raw.iter().all(|&b| b == 0x00) {
+            return HekSeedState::Unused;
+        }
+        if raw.iter().all(|&b| b == 0xFF) {
+            return HekSeedState::Sanitized;
+        }
+        let digest = caliptra_mcu_otp_digest::caliptra_mcu_otp_digest(
+            &raw[..HEK_SEED_BYTES],
+            caliptra_mcu_otp_digest::OTP_DIGEST_IV,
+            caliptra_mcu_otp_digest::OTP_DIGEST_CONST,
+        );
+        let mut stored = [0u8; 8];
+        stored.copy_from_slice(&raw[HEK_SEED_BYTES..HEK_SEED_BYTES + 8]);
+        // A program writes the ZER marker (the last 8 bytes) as zero and a sanitize as all ones: a
+        // valid digest with any other marker is a damaged slot.
+        let zer_clear = raw[HEK_SEED_BYTES + 8..].iter().all(|&b| b == 0x00);
+        if u64::from_le_bytes(stored) == digest && zer_clear {
             HekSeedState::Programmed
+        } else if raw.chunks_exact(4).any(|word| word == [0xFF; 4]) {
+            HekSeedState::SanitizedCorrupted
+        } else {
+            HekSeedState::ProgrammedCorrupted
         }
     }
 
@@ -124,16 +148,32 @@ fn summarize_hek_slots(
         .iter()
         .filter(|&state| *state == HekSeedState::Unused)
         .count() as u16;
+    let is_corrupted = |state: &HekSeedState| {
+        matches!(
+            state,
+            HekSeedState::ProgrammedCorrupted | HekSeedState::SanitizedCorrupted
+        )
+    };
     let programmed_slot = list.iter().position(|s| *s == HekSeedState::Programmed);
     let state = match (boot_state, programmed_slot) {
         // The HEK the device booted with is still the programmed one.
         (HekSeedState::Programmed, Some(slot)) if slot == boot_slot => HekSeedState::Programmed,
         // A HEK was programmed after boot, or in a slot other than the one in use.
         (_, Some(_)) => HekSeedState::ProgrammedPendingReset,
-        // The HEK the device booted with was sanitized.
-        (HekSeedState::Programmed, None) => HekSeedState::SanitizedPendingReset,
-        (_, None) if list.contains(&HekSeedState::Sanitized) => HekSeedState::Sanitized,
-        (_, None) => HekSeedState::Unused,
+        // The HEK the device booted with was sanitized, unless its slot is damaged: a corrupted
+        // slot is reported as it is.
+        (HekSeedState::Programmed, None) => match list.get(boot_slot) {
+            Some(slot) if is_corrupted(slot) => slot.clone(),
+            _ => HekSeedState::SanitizedPendingReset,
+        },
+        // No HEK in use: the last slot that holds the trace of a sanitize, or a damaged one, is
+        // the HEK that was in use. Without such a slot nothing was ever programmed.
+        (_, None) => list
+            .iter()
+            .rev()
+            .find(|slot| **slot == HekSeedState::Sanitized || is_corrupted(slot))
+            .cloned()
+            .unwrap_or(HekSeedState::Unused),
     };
     (state, remaining)
 }
@@ -833,16 +873,105 @@ mod hek_report_tests {
         core::array::from_fn(|_| state.clone())
     }
 
+    /// A programmed slot: a seed, the digest of the seed, a clear ZER marker.
+    fn programmed_slot(seed_byte: u8) -> [u8; 48] {
+        let mut raw = [0u8; 48];
+        raw[..HEK_SEED_BYTES].fill(seed_byte);
+        let digest = caliptra_mcu_otp_digest::caliptra_mcu_otp_digest(
+            &raw[..HEK_SEED_BYTES],
+            caliptra_mcu_otp_digest::OTP_DIGEST_IV,
+            caliptra_mcu_otp_digest::OTP_DIGEST_CONST,
+        );
+        raw[HEK_SEED_BYTES..HEK_SEED_BYTES + 8].copy_from_slice(&digest.to_le_bytes());
+        raw
+    }
+
     #[test]
     fn slot_state_follows_the_otp_content() {
         assert_eq!(HekSeedState::from_seed_bytes(&seed(0x00)), Unused);
         assert_eq!(HekSeedState::from_seed_bytes(&seed(0xFF)), Sanitized);
-        let mut programmed = seed(0x00);
-        programmed[0] = 1;
-        assert_eq!(HekSeedState::from_seed_bytes(&programmed), Programmed);
+        assert_eq!(
+            HekSeedState::from_seed_bytes(&programmed_slot(0x5A)),
+            Programmed
+        );
+    }
+
+    #[test]
+    fn a_slot_whose_digest_does_not_match_the_seed_is_programmed_corrupted() {
+        let mut bad_digest = programmed_slot(0x5A);
+        bad_digest[HEK_SEED_BYTES] ^= 0x01;
+        assert_eq!(
+            HekSeedState::from_seed_bytes(&bad_digest),
+            ProgrammedCorrupted
+        );
+        let mut bad_seed = programmed_slot(0x5A);
+        bad_seed[0] ^= 0x01;
+        assert_eq!(
+            HekSeedState::from_seed_bytes(&bad_seed),
+            ProgrammedCorrupted
+        );
+        // A valid digest does not make up for a ZER marker that is not clear.
+        let mut bad_zer = programmed_slot(0x5A);
+        bad_zer[HEK_SEED_BYTES + 8] = 0x01;
+        assert_eq!(HekSeedState::from_seed_bytes(&bad_zer), ProgrammedCorrupted);
+    }
+
+    #[test]
+    fn a_half_sanitized_slot_is_sanitized_corrupted() {
+        // Sanitizing writes 0xFF word by word: the first words are done, the digest word is not.
         let mut partly_sanitized = seed(0xFF);
-        partly_sanitized[47] = 0xFE;
-        assert_eq!(HekSeedState::from_seed_bytes(&partly_sanitized), Programmed);
+        partly_sanitized[HEK_SEED_BYTES] = 0xFE;
+        assert_eq!(
+            HekSeedState::from_seed_bytes(&partly_sanitized),
+            SanitizedCorrupted
+        );
+        let mut seed_not_done = programmed_slot(0x5A);
+        seed_not_done[HEK_SEED_BYTES + 8..].fill(0xFF);
+        seed_not_done[..4].fill(0xFF);
+        assert_eq!(
+            HekSeedState::from_seed_bytes(&seed_not_done),
+            SanitizedCorrupted
+        );
+    }
+
+    #[test]
+    fn a_corrupted_slot_in_use_is_reported_as_it_is() {
+        let mut list = all(Unused);
+        list[0] = ProgrammedCorrupted;
+        // The device booted with slot 0, which is damaged now.
+        assert_eq!(
+            summarize_hek_slots(&Programmed, 0, &list),
+            (ProgrammedCorrupted, 7)
+        );
+        list[0] = SanitizedCorrupted;
+        assert_eq!(
+            summarize_hek_slots(&Programmed, 0, &list),
+            (SanitizedCorrupted, 7)
+        );
+        // A HEK programmed in another slot is still a pending reset.
+        list[1] = Programmed;
+        assert_eq!(
+            summarize_hek_slots(&Programmed, 0, &list),
+            (ProgrammedPendingReset, 6)
+        );
+    }
+
+    #[test]
+    fn without_a_booted_hek_the_last_sanitized_or_damaged_slot_is_the_state() {
+        let mut list = all(Unused);
+        list[0] = Sanitized;
+        list[1] = SanitizedCorrupted;
+        assert_eq!(
+            summarize_hek_slots(&Unused, 0, &list),
+            (SanitizedCorrupted, 6)
+        );
+        list[1] = Sanitized;
+        assert_eq!(summarize_hek_slots(&Unused, 0, &list), (Sanitized, 6));
+        list[2] = ProgrammedCorrupted;
+        assert_eq!(
+            summarize_hek_slots(&Unused, 0, &list),
+            (ProgrammedCorrupted, 5)
+        );
     }
 
     #[test]
