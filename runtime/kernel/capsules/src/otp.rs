@@ -23,7 +23,9 @@ use kernel::{ErrorCode, ProcessId};
 
 #[cfg(feature = "ocp-lock")]
 use caliptra_mcu_romtime::ocp_lock::KernelConfig;
-use caliptra_mcu_romtime::{fuse_lock_partition_dai, fuse_write_dai, otp::PqcKeyType};
+use caliptra_mcu_romtime::{
+    fuse_lock_partition_dai, fuse_write_dai, otp::PqcKeyType, OTP_WORD_COUNT,
+};
 
 #[cfg(feature = "ocp-lock")]
 mod ro_allow {
@@ -565,8 +567,28 @@ impl Otp {
         CommandReturn::success()
     }
 
+    /// Validates the raw OTP word address `base_word_addr + offset`, which
+    /// comes from userspace.
+    ///
+    /// The DAI keeps only the low bits of an address, so a word past the OTP
+    /// (or a sum that overflows) would access another word instead of failing.
+    fn raw_word_addr(base_word_addr: usize, offset: usize) -> Result<usize, ErrorCode> {
+        base_word_addr
+            .checked_add(offset)
+            .filter(|word_addr| *word_addr < OTP_WORD_COUNT)
+            .ok_or(ErrorCode::INVAL)
+    }
+
+    /// Reads OTP word `base_word_addr + offset`.
+    ///
+    /// # Errors
+    /// - `INVAL` when the word is not inside the OTP
     fn read_otp_raw(&self, base_word_addr: usize, offset: usize) -> CommandReturn {
-        match self.driver.read_word(base_word_addr + offset) {
+        let word_addr = match Self::raw_word_addr(base_word_addr, offset) {
+            Ok(word_addr) => word_addr,
+            Err(e) => return CommandReturn::failure(e),
+        };
+        match self.driver.read_word(word_addr) {
             Ok(value) => CommandReturn::success_u32(value),
             Err(_) => CommandReturn::failure(ErrorCode::FAIL),
         }
@@ -585,9 +607,10 @@ impl Otp {
     /// - When any of the existing data is `1` but is set to `0` in the input data
     fn write_otp_raw(&self, data: u32, mask: u32, processid: ProcessId) -> CommandReturn {
         match self.apps.enter(processid, |app, _| {
-            let word_addr = app.reg_offset;
-
-            // TODO check that word_addr is valid to return `ErrorCode::INVAL` in that case
+            let word_addr = match Self::raw_word_addr(app.reg_offset as usize, 0) {
+                Ok(word_addr) => word_addr as u32,
+                Err(e) => return CommandReturn::failure(e),
+            };
 
             match fuse_write_dai(self.driver, word_addr, data, mask) {
                 Ok(_) => CommandReturn::success(),
@@ -883,5 +906,32 @@ mod tests {
         let buffer = [0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90];
         assert_eq!(Otp::read_u32(&buffer, 0), Ok(0x1234_5678));
         assert_eq!(Otp::read_u32(&buffer, 4), Ok(0x90ab_cdef));
+    }
+
+    #[test]
+    fn raw_word_addr_accepts_only_words_inside_the_otp() {
+        assert_eq!(Otp::raw_word_addr(0, 0), Ok(0));
+        assert_eq!(
+            Otp::raw_word_addr(OTP_WORD_COUNT - 2, 1),
+            Ok(OTP_WORD_COUNT - 1)
+        );
+        for (base, offset) in [
+            (OTP_WORD_COUNT, 0),
+            (OTP_WORD_COUNT - 1, 1),
+            (0, OTP_WORD_COUNT),
+            (OTP_WORD_COUNT + 1024, 0),
+            (u32::MAX as usize, 0),
+            (usize::MAX, 0),
+            // The sum wraps around, possibly to a word inside the OTP.
+            (usize::MAX, 1),
+            (usize::MAX, OTP_WORD_COUNT),
+            (1, usize::MAX),
+        ] {
+            assert_eq!(
+                Otp::raw_word_addr(base, offset),
+                Err(ErrorCode::INVAL),
+                "{base:#x} + {offset:#x}"
+            );
+        }
     }
 }
