@@ -81,6 +81,7 @@ use capsules_core::virtualizers::virtual_flash;
 use core::ptr::addr_of;
 #[cfg(not(any(
     feature = "test-mctp-capsule-loopback",
+    feature = "test-mctp-usb-loopback",
     feature = "test-usb-stress-dev0"
 )))]
 use core::ptr::addr_of_mut;
@@ -177,6 +178,7 @@ static mut MAIN_CAP: Option<&dyn kernel::capabilities::MainLoopCapability> = Non
 // How should the kernel respond when a process faults.
 #[cfg(not(any(
     feature = "test-mctp-capsule-loopback",
+    feature = "test-mctp-usb-loopback",
     feature = "test-usb-stress-dev0"
 )))]
 const FAULT_RESPONSE: capsules_system::process_policies::PanicFaultPolicy =
@@ -579,8 +581,8 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
     });
 
     // Create PMP configuration
-    #[cfg(feature = "test-usb-stress-dev0")]
-    for (address, size) in [(0xa420_0000u32, 0x2000), (0xa430_0000u32, 0x40000)] {
+    #[cfg(any(feature = "test-mctp-usb-loopback", feature = "test-usb-stress-dev0"))]
+    for (address, size) in crate::usb::MMIO_REGIONS {
         platform_regions.push(PlatformRegion {
             start_addr: address as *const u8,
             size,
@@ -610,6 +612,7 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
     // initialize capabilities
     #[cfg(not(any(
         feature = "test-mctp-capsule-loopback",
+        feature = "test-mctp-usb-loopback",
         feature = "test-usb-stress-dev0"
     )))]
     let process_mgmt_cap = create_capability!(capabilities::ProcessManagementCapability);
@@ -705,7 +708,8 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         feature = "firmware-update",
         feature = "mctp-vdm-service",
         feature = "test-mctp-capsule-loopback",
-        feature = "test-mctp-capsule-loopback-warm-reset"
+        feature = "test-mctp-capsule-loopback-warm-reset",
+        feature = "test-mctp-usb-loopback"
     ))]
     // Read directly from OTP so endpoint identity does not depend on the ROM ABI.
     let mctp_endpoint_uuid = match peripherals.otp.read_idevid_manufacturer_serial_number() {
@@ -829,6 +833,15 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
             .with_pending_read_ibi_len_bytes(pending_read_ibi_len_bytes)
             .finalize(mctp_mux_component_static!(InternalTimers, MCTPI3CBinding))
     };
+    #[cfg(feature = "test-mctp-usb-loopback")]
+    let mux_mctp_usb = caliptra_mcu_components::mux_mctp::MCTPUsbMuxComponent::new(
+        &fpga_peripherals.usb,
+        mux_alarm,
+    )
+    .with_uuid(mctp_endpoint_uuid)
+    .finalize(caliptra_mcu_components::mctp_usb_mux_component_static!(
+        InternalTimers
+    ));
     #[cfg(any(
         feature = "spdm",
         feature = "streaming-boot",
@@ -1158,6 +1171,13 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         mux_mctp.enable();
     }
 
+    #[cfg(feature = "test-mctp-usb-loopback")]
+    {
+        caliptra_mcu_platforms_common::tests::mctp_usb_test::test_mctp_usb_loopback(mux_mctp_usb);
+        mux_mctp_usb.enable();
+        caliptra_mcu_romtime::println!("MCTP over USB enabled");
+    }
+
     caliptra_mcu_romtime::println!("MCU initialization complete.");
     caliptra_mcu_romtime::println!("Entering main loop.");
 
@@ -1211,6 +1231,7 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
 
     #[cfg(not(any(
         feature = "test-mctp-capsule-loopback",
+        feature = "test-mctp-usb-loopback",
         feature = "test-usb-stress-dev0"
     )))]
     kernel::process::load_processes(

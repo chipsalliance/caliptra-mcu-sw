@@ -1,8 +1,8 @@
 // Licensed under the Apache-2.0 license
 
 //! VCK190 Architecture-B stress tests; load the manifest-matched runtime PDI
-//! before UIO access. The internal host has 64-byte packet buffers, so these
-//! tests do not qualify full HS512 packets, bandwidth or a periodic scheduler.
+//! before UIO access. These tests keep packets to 64 bytes, so they do not
+//! qualify full HS512 packets, bandwidth or a periodic scheduler.
 //! The stress runtime starts through the wrapper handshake, unlike HTG's
 //! autostart runtime. Tests serialize access to the shared physical board.
 

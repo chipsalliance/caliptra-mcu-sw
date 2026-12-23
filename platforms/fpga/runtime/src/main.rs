@@ -25,6 +25,12 @@ pub use board::*;
 #[cfg(target_arch = "riscv32")]
 mod tests;
 
+#[cfg(all(
+    target_arch = "riscv32",
+    any(feature = "test-mctp-usb-loopback", feature = "test-usb-stress-dev0")
+))]
+mod usb;
+
 use caliptra_mcu_config::{McuMemoryMap, McuStraps};
 
 // re-export this so the common runtime code can use it
