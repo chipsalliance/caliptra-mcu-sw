@@ -5,6 +5,7 @@ use caliptra_mcu_libtock_platform::{share, DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
 use core::cell::{Cell, RefCell};
 use core::marker::PhantomData;
+use core::pin::pin;
 use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex};
 use smallvec::SmallVec;
 
@@ -28,7 +29,7 @@ struct SlotState {
 
 type LoggingSlots = SmallVec<[SlotState; 4]>;
 
-// Inline slots leave small app heaps available for subscription futures.
+// Inline slots keep the slot table off the small app heap.
 static LOGGING_SLOTS: Mutex<CriticalSectionRawMutex, RefCell<LoggingSlots>> =
     Mutex::new(RefCell::new(LoggingSlots::new_const()));
 
@@ -191,23 +192,22 @@ impl<S: Syscalls> LoggingSyscall<S> {
     /// - `Err(ErrorCode)` - An error code if the operation fails.
     pub async fn append_entry(&self, entry: &[u8]) -> Result<(), ErrorCode> {
         let _slot = LoggingSlot::<S>::acquire(self.driver_num, subscribe::APPEND_DONE)?;
+        let sub = pin!(TockSubscribe::new());
         let result = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::APPEND_DONE,
-                ro_allow::APPEND,
-                entry,
-            );
+            unsafe {
+                sub.as_ref().subscribe_allow_ro::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::APPEND_DONE,
+                    ro_allow::APPEND,
+                    entry,
+                );
+            }
             sub.registration_result()?;
             sub.set_completion_hook(self.driver_num, append_completed);
-            if let Err(e) = S::command(self.driver_num, logging_cmd::APPEND, entry.len() as u32, 0)
-                .to_result::<(), ErrorCode>()
-            {
-                sub.cancel();
-                Err(e)?;
-            }
+            S::command(self.driver_num, logging_cmd::APPEND, entry.len() as u32, 0)
+                .to_result::<(), ErrorCode>()?;
             set_append_state(self.driver_num, AppendState::Pending);
-            Ok(TockSubscribe::subscribe_finish(sub))
+            Ok(sub)
         })?
         .await;
         result.and_then(|(_len, _lost, err)| upcall_err_to_result(err).map(|_| ()))
@@ -276,20 +276,19 @@ impl<S: Syscalls> LoggingSyscall<S> {
     /// * `Err(ErrorCode)` - An error code if the operation fails.
     pub async fn read_entry(&self, buffer: &mut [u8]) -> Result<usize, ErrorCode> {
         let _slot = LoggingSlot::<S>::acquire(self.driver_num, subscribe::READ_DONE)?;
+        let sub = pin!(TockSubscribe::new());
         let result = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_rw::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::READ_DONE,
-                rw_allow::READ,
-                buffer,
-            );
-            if let Err(e) = S::command(self.driver_num, logging_cmd::READ, buffer.len() as u32, 0)
-                .to_result::<(), ErrorCode>()
-            {
-                sub.cancel();
-                Err(e)?;
+            unsafe {
+                sub.as_ref().subscribe_allow_rw::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::READ_DONE,
+                    rw_allow::READ,
+                    buffer,
+                );
             }
-            Ok(TockSubscribe::subscribe_finish(sub))
+            S::command(self.driver_num, logging_cmd::READ, buffer.len() as u32, 0)
+                .to_result::<(), ErrorCode>()?;
+            Ok(sub)
         })?
         .await;
         result.and_then(|(len, err, _)| upcall_err_to_result(err).map(|_| len as usize))
@@ -328,13 +327,12 @@ impl<S: Syscalls> LoggingSyscall<S> {
 
     async fn command_with_completion(&self, command: u32, upcall: u32) -> Result<(), ErrorCode> {
         let _slot = LoggingSlot::<S>::acquire(self.driver_num, upcall)?;
-        let mut sub = TockSubscribe::subscribe::<S>(self.driver_num, upcall);
-        if let Err(error) = S::command(self.driver_num, command, 0, 0).to_result::<(), ErrorCode>()
-        {
-            sub.cancel();
-            return Err(error);
+        let sub = pin!(TockSubscribe::new());
+        unsafe {
+            sub.as_ref().subscribe::<S>(self.driver_num, upcall);
         }
-        let result = sub.as_mut().await;
+        S::command(self.driver_num, command, 0, 0).to_result::<(), ErrorCode>()?;
+        let result = sub.await;
         result.and_then(|(error, _, _)| upcall_err_to_result(error))
     }
 }

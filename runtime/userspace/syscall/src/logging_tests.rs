@@ -545,8 +545,12 @@ fn completion_hook_can_drop_its_future_before_waking() {
     let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
     let waker = core::task::Waker::from(flag.clone());
     let mut context = core::task::Context::from_waker(&waker);
-    let mut future =
-        TockSubscribe::subscribe::<fake::Syscalls>(TEST_DRIVER, subscribe::APPEND_DONE);
+    let mut future = std::boxed::Box::pin(TockSubscribe::new());
+    unsafe {
+        future
+            .as_ref()
+            .subscribe::<fake::Syscalls>(TEST_DRIVER, subscribe::APPEND_DONE);
+    }
     future.set_completion_hook(TEST_DRIVER, drop_owner);
     assert!(future.as_mut().poll(&mut context).is_pending());
     OWNER.with(|owner| owner.replace(Some(future)));

@@ -5,6 +5,7 @@ use caliptra_mcu_libtock_platform::share;
 use caliptra_mcu_libtock_platform::{DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
 use core::marker::PhantomData;
+use core::pin::pin;
 
 type EndpointId = u8;
 type Tag = u8;
@@ -66,23 +67,21 @@ impl<S: Syscalls> Mctp<S> {
             Err(ErrorCode::Invalid)?;
         }
 
+        let sub = pin!(TockSubscribe::new());
         let (recv_len, _, info) = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_rw::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::RECEIVED_REQUEST,
-                allow_rw::READ_REQUEST,
-                req,
-            );
-
-            if let Err(e) = S::command(self.driver_num, command::RECEIVE_REQUEST, 0, 0)
-                .to_result::<(), ErrorCode>()
-            {
-                // Cancel the future if the command fails
-                sub.cancel();
-                Err(e)?;
+            unsafe {
+                sub.as_ref().subscribe_allow_rw::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::RECEIVED_REQUEST,
+                    allow_rw::READ_REQUEST,
+                    req,
+                );
             }
 
-            Ok(TockSubscribe::subscribe_finish(sub))
+            S::command(self.driver_num, command::RECEIVE_REQUEST, 0, 0)
+                .to_result::<(), ErrorCode>()?;
+
+            Ok(sub)
         })?
         .await?;
 
@@ -105,28 +104,26 @@ impl<S: Syscalls> Mctp<S> {
             Err(ErrorCode::Invalid)?;
         }
 
+        let ro_sub = pin!(TockSubscribe::new());
         let ro_sub = share::scope::<(), _, _>(|_handle| {
-            let mut ro_sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::MESSAGE_TRANSMITTED,
-                allow_ro::MESSAGE_WRITE,
-                resp,
-            );
+            unsafe {
+                ro_sub.as_ref().subscribe_allow_ro::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::MESSAGE_TRANSMITTED,
+                    allow_ro::MESSAGE_WRITE,
+                    resp,
+                );
+            }
 
-            if let Err(e) = S::command(
+            S::command(
                 self.driver_num,
                 command::SEND_RESPONSE,
                 info.eid as u32,
                 (info.tag & 0x7) as u32,
             )
-            .to_result::<(), ErrorCode>()
-            {
-                // Cancel the future if the command fails
-                ro_sub.cancel();
-                Err(e)?;
-            }
+            .to_result::<(), ErrorCode>()?;
 
-            Ok(TockSubscribe::subscribe_finish(ro_sub))
+            Ok(ro_sub)
         })?;
 
         ro_sub.await.map(|(result, _, _)| match result {
@@ -153,23 +150,21 @@ impl<S: Syscalls> Mctp<S> {
             Err(ErrorCode::Invalid)?;
         }
 
+        let sub = pin!(TockSubscribe::new());
         let (result, _, info) = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::MESSAGE_TRANSMITTED,
-                allow_ro::MESSAGE_WRITE,
-                req,
-            );
-
-            if let Err(e) = S::command(self.driver_num, command::SEND_REQUEST, dest_eid as u32, 0)
-                .to_result::<(), ErrorCode>()
-            {
-                // Cancel the future if the command fails
-                sub.cancel();
-                Err(e)?;
+            unsafe {
+                sub.as_ref().subscribe_allow_ro::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::MESSAGE_TRANSMITTED,
+                    allow_ro::MESSAGE_WRITE,
+                    req,
+                );
             }
 
-            Ok(TockSubscribe::subscribe_finish(sub))
+            S::command(self.driver_num, command::SEND_REQUEST, dest_eid as u32, 0)
+                .to_result::<(), ErrorCode>()?;
+
+            Ok(sub)
         })?
         .await?;
 
@@ -201,28 +196,25 @@ impl<S: Syscalls> Mctp<S> {
             Err(ErrorCode::Invalid)?;
         }
 
+        let sub = pin!(TockSubscribe::new());
         let (recv_len, _, info) = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_rw::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::RECEIVED_RESPONSE,
-                allow_rw::READ_RESPONSE,
-                resp,
-            );
-            if let Err(e) = S::command(
+            unsafe {
+                sub.as_ref().subscribe_allow_rw::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::RECEIVED_RESPONSE,
+                    allow_rw::READ_RESPONSE,
+                    resp,
+                );
+            }
+            S::command(
                 self.driver_num,
                 command::RECEIVE_RESPONSE,
                 src_eid as u32,
                 tag as u32,
             )
-            .to_result::<(), ErrorCode>()
-            {
-                // Cancel the future if the command fails
-                sub.cancel();
-                Err(e)?;
-            }
+            .to_result::<(), ErrorCode>()?;
 
-            // The command was successful, so we can finish the subscription
-            Ok(TockSubscribe::subscribe_finish(sub))
+            Ok(sub)
         })?
         .await?;
 

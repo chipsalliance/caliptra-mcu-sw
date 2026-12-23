@@ -11,6 +11,7 @@ use caliptra_mcu_libtock_platform::{self as platform};
 use caliptra_mcu_libtock_platform::{DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
 use core::fmt::Write;
+use core::pin::pin;
 
 #[cfg(feature = "test-pldm-request-response")]
 mod test_pldm_request_response;
@@ -423,7 +424,10 @@ impl<S: Syscalls, C: platform::subscribe::Config> AsyncAlarm<S, C> {
         let freq = Self::get_frequency()?;
         let ticks = time.to_ticks(freq).0;
         writeln!(Console::<S>::writer(), "Sleeping for {} ticks", ticks).unwrap();
-        let sub = TockSubscribe::subscribe::<S>(DRIVER_NUM, 0);
+        let sub = pin!(TockSubscribe::new());
+        unsafe {
+            sub.as_ref().subscribe::<S>(DRIVER_NUM, 0);
+        }
         S::command(DRIVER_NUM, command::SET_RELATIVE, ticks, 0)
             .to_result()
             .map(|_when: u32| ())?;

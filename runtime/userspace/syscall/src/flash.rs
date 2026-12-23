@@ -6,6 +6,7 @@ use crate::DefaultSyscalls;
 use caliptra_mcu_libtock_platform::{share, DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
 use core::marker::PhantomData;
+use core::pin::pin;
 
 pub struct SpiFlash<S: Syscalls = DefaultSyscalls> {
     syscall: PhantomData<S>,
@@ -97,13 +98,16 @@ impl<S: Syscalls> SpiFlash<S> {
             return Err(ErrorCode::NoMem);
         }
 
+        let sub = pin!(TockSubscribe::new());
         let result = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_rw::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::READ_DONE,
-                rw_allow::READ,
-                buf,
-            );
+            unsafe {
+                sub.as_ref().subscribe_allow_rw::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::READ_DONE,
+                    rw_allow::READ,
+                    buf,
+                );
+            }
 
             if let Err(e) = S::command(
                 self.driver_num,
@@ -114,12 +118,10 @@ impl<S: Syscalls> SpiFlash<S> {
             .to_result::<(), ErrorCode>()
             {
                 S::unallow_rw(self.driver_num, rw_allow::READ);
-                // Cancel the future if the command fails
-                sub.cancel();
                 Err(e)?;
             }
 
-            Ok(TockSubscribe::subscribe_finish(sub))
+            Ok(sub)
         })?
         .await;
 
@@ -166,13 +168,16 @@ impl<S: Syscalls> SpiFlash<S> {
             return Err(ErrorCode::NoMem);
         }
 
+        let sub = pin!(TockSubscribe::new());
         let result = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::WRITE_DONE,
-                ro_allow::WRITE,
-                buf,
-            );
+            unsafe {
+                sub.as_ref().subscribe_allow_ro::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::WRITE_DONE,
+                    ro_allow::WRITE,
+                    buf,
+                );
+            }
 
             if let Err(e) = S::command(
                 self.driver_num,
@@ -183,12 +188,10 @@ impl<S: Syscalls> SpiFlash<S> {
             .to_result::<(), ErrorCode>()
             {
                 S::unallow_ro(self.driver_num, ro_allow::WRITE);
-                // Cancel the future if the command fails
-                sub.cancel();
                 Err(e)?;
             }
 
-            Ok(TockSubscribe::subscribe_finish(sub))
+            Ok(sub)
         })?
         .await;
 
@@ -243,19 +246,19 @@ impl<S: Syscalls> SpiFlash<S> {
     /// * `Ok(())` if the erase operation is successful.
     /// * `Err(ErrorCode)` if there is an error.
     pub async fn erase(&self, address: usize, len: usize) -> Result<(), ErrorCode> {
-        let mut async_erase_sub =
-            TockSubscribe::subscribe::<S>(self.driver_num, subscribe::ERASE_DONE);
-        if let Err(e) = S::command(
+        let async_erase_sub = pin!(TockSubscribe::new());
+        unsafe {
+            async_erase_sub
+                .as_ref()
+                .subscribe::<S>(self.driver_num, subscribe::ERASE_DONE);
+        }
+        S::command(
             self.driver_num,
             flash_storage_cmd::ERASE,
             address as u32,
             len as u32,
         )
-        .to_result::<(), ErrorCode>()
-        {
-            async_erase_sub.cancel();
-            return Err(e);
-        }
+        .to_result::<(), ErrorCode>()?;
         async_erase_sub.await.map(|_| Ok(()))?
     }
 }

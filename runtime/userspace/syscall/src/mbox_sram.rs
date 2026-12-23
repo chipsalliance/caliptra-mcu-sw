@@ -4,6 +4,7 @@ use crate::DefaultSyscalls;
 use caliptra_mcu_libtock_platform::{share, DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
 use core::marker::PhantomData;
+use core::pin::pin;
 
 pub struct MboxSram<S: Syscalls = DefaultSyscalls> {
     syscall: PhantomData<S>,
@@ -19,22 +20,24 @@ impl<S: Syscalls> MboxSram<S> {
     }
 
     pub async fn write(&self, offset: usize, buffer: &[u8]) -> Result<(), ErrorCode> {
+        let sub = pin!(TockSubscribe::new());
         let res = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
-                self.driver_num,
-                upcall::DONE,
-                ro_allow::WRITE_BUFFER,
-                buffer,
-            );
+            unsafe {
+                sub.as_ref().subscribe_allow_ro::<S, DefaultConfig>(
+                    self.driver_num,
+                    upcall::DONE,
+                    ro_allow::WRITE_BUFFER,
+                    buffer,
+                );
+            }
 
             // Issue the command to the kernel
             match S::command(self.driver_num, cmd::MEMORY_WRITE, offset as u32, 0)
                 .to_result::<(), ErrorCode>()
             {
-                Ok(()) => Ok(TockSubscribe::subscribe_finish(sub)),
+                Ok(()) => Ok(sub),
                 Err(err) => {
                     S::unallow_ro(self.driver_num, ro_allow::WRITE_BUFFER);
-                    sub.cancel();
                     Err(err)
                 }
             }
@@ -47,22 +50,24 @@ impl<S: Syscalls> MboxSram<S> {
     }
 
     pub async fn read(&self, offset: usize, buffer: &mut [u8]) -> Result<(), ErrorCode> {
+        let sub = pin!(TockSubscribe::new());
         let res = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_rw::<S, DefaultConfig>(
-                self.driver_num,
-                upcall::DONE,
-                rw_allow::READ_BUFFER,
-                buffer,
-            );
+            unsafe {
+                sub.as_ref().subscribe_allow_rw::<S, DefaultConfig>(
+                    self.driver_num,
+                    upcall::DONE,
+                    rw_allow::READ_BUFFER,
+                    buffer,
+                );
+            }
 
             // Issue the command to the kernel
             match S::command(self.driver_num, cmd::MEMORY_READ, offset as u32, 0)
                 .to_result::<(), ErrorCode>()
             {
-                Ok(()) => Ok(TockSubscribe::subscribe_finish(sub)),
+                Ok(()) => Ok(sub),
                 Err(err) => {
                     S::unallow_rw(self.driver_num, rw_allow::READ_BUFFER);
-                    sub.cancel();
                     Err(err)
                 }
             }

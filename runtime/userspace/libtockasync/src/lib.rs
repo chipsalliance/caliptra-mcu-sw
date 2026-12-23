@@ -2,8 +2,6 @@
 
 #![cfg_attr(target_arch = "riscv32", no_std)]
 
-extern crate alloc;
-
 mod future;
 pub use future::TockSubscribe;
 mod tock_executor;
