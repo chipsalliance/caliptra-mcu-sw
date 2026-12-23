@@ -3,6 +3,7 @@
 use crate::control_context::Tid;
 use caliptra_mcu_pldm_common::message::firmware_update::apply_complete::ApplyOutcome;
 use caliptra_mcu_pldm_common::message::firmware_update::get_status::GetStatusReasonCode;
+use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult;
 use caliptra_mcu_pldm_common::protocol::firmware_update::{
     FirmwareDeviceState, PldmFdTime, UpdateOptionFlags, PLDM_FWUP_MAX_PADDING_SIZE,
 };
@@ -317,6 +318,22 @@ impl FdInternal {
         }
     }
 
+    pub fn set_fd_verify_result(&self, result: VerifyResult) {
+        let mut inner = self.inner.borrow_mut();
+        if let InitiatorModeState::Verify(verify) = &mut inner.initiator_mode_state {
+            verify.result = Some(result);
+        }
+    }
+
+    pub fn get_fd_verify_result(&self) -> Option<VerifyResult> {
+        let inner = self.inner.borrow();
+        if let InitiatorModeState::Verify(verify) = &inner.initiator_mode_state {
+            verify.result
+        } else {
+            None
+        }
+    }
+
     pub fn set_fd_apply_progress(&self, progress: u8) {
         let mut inner = self.inner.borrow_mut();
         if let InitiatorModeState::Apply(apply) = &mut inner.initiator_mode_state {
@@ -606,6 +623,7 @@ pub struct DownloadState {
 #[derive(Debug, Default)]
 pub struct VerifyState {
     pub progress_percent: u8,
+    pub result: Option<VerifyResult>,
 }
 
 #[derive(Debug, Default)]

@@ -991,10 +991,9 @@ impl<'a> FirmwareDeviceContext<'a> {
             return Err(errors::FD_INITIATOR_MODE_ERROR);
         }
 
-        let mut res = VerifyResult::default();
-        if !self.internal.is_fd_req_complete() {
+        let res = if !self.internal.is_fd_req_complete() {
             let mut progress_percent = ProgressPercent::default();
-            res = self
+            let res = self
                 .ops
                 .verify(&self.internal.get_component(), &mut progress_percent)
                 .await
@@ -1008,7 +1007,13 @@ impl<'a> FirmwareDeviceContext<'a> {
                 // doing nothing and wait for the next call
                 return Ok(0);
             }
-        }
+            self.internal.set_fd_verify_result(res);
+            res
+        } else {
+            self.internal
+                .get_fd_verify_result()
+                .ok_or(errors::FD_INITIATOR_MODE_ERROR)?
+        };
 
         let instance_id = self.internal.alloc_next_instance_id().unwrap();
         let verify_complete_req =
@@ -1181,6 +1186,8 @@ mod test {
         progress: u8,
         download_result: TransferResult,
         component_response: ComponentResponseCode,
+        verify_result: VerifyResult,
+        verify_calls: core::cell::Cell<usize>,
         apply_calls: core::cell::Cell<usize>,
         apply_reported: core::cell::Cell<Option<McuResult<()>>>,
         transfer_reported: core::cell::Cell<Option<McuResult<()>>>,
@@ -1194,6 +1201,8 @@ mod test {
                 progress: 100,
                 download_result: TransferResult::TransferSuccess,
                 component_response: ComponentResponseCode::CompCanBeUpdated,
+                verify_result: VerifyResult::VerifySuccess,
+                verify_calls: core::cell::Cell::new(0),
                 apply_calls: core::cell::Cell::new(0),
                 apply_reported: core::cell::Cell::new(None),
                 transfer_reported: core::cell::Cell::new(None),
@@ -1260,11 +1269,13 @@ mod test {
         async fn verify(
             &self,
             _component: &caliptra_mcu_pldm_common::util::fw_component::FirmwareComponent,
-            _progress_percent: &mut caliptra_mcu_pldm_common::message::firmware_update::get_status::ProgressPercent,
+            progress_percent: &mut caliptra_mcu_pldm_common::message::firmware_update::get_status::ProgressPercent,
         ) -> McuResult<
             caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult,
         > {
-            Ok(caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult::VerifySuccess)
+            self.verify_calls.set(self.verify_calls.get() + 1);
+            *progress_percent = ProgressPercent::new(self.progress).unwrap();
+            Ok(self.verify_result)
         }
         async fn apply(
             &self,
@@ -1627,6 +1638,48 @@ mod test {
             fake::Syscalls::yield_no_wait();
             assert_eq!(transaction.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
             assert_eq!(ops.apply_reported.get(), Some(Ok(())));
+        }
+    }
+
+    #[test]
+    fn test_verify_retry_resends_result() {
+        for result in [
+            VerifyResult::VerifySuccess,
+            VerifyResult::VerifyErrorVerificationFailure,
+            VerifyResult::VerifyErrorVersionMismatch,
+        ] {
+            let mock_ops = MockFdOps {
+                verify_result: result,
+                ..MockFdOps::default()
+            };
+            let fd_ctx = FirmwareDeviceContext::new(&mock_ops);
+            fd_ctx.internal.set_fd_state(FirmwareDeviceState::Verify);
+            fd_ctx
+                .internal
+                .set_initiator_mode(InitiatorModeState::Verify(VerifyState::default()));
+            fd_ctx
+                .internal
+                .set_fd_req(FdReqState::Ready, false, None, None, None, None);
+
+            let mut payload = [0u8; 256];
+            let len = block_on(fd_ctx.pldm_fd_progress_verify(&mut payload)).unwrap();
+            assert_eq!(len, PLDM_MSG_HEADER_LEN + 1);
+            assert_eq!(payload[PLDM_MSG_HEADER_LEN], result as u8);
+
+            // Make the sent request old enough to retry without invoking verify again.
+            fd_ctx.internal.set_fd_t2_retry_time(0);
+            let retry_len = block_on(fd_ctx.pldm_fd_progress_verify(&mut payload)).unwrap();
+            assert_eq!(retry_len, len);
+            assert_eq!(mock_ops.verify_calls.get(), 1);
+            assert_eq!(payload[PLDM_MSG_HEADER_LEN], result as u8);
+
+            block_on(fd_ctx.process_verify_complete_rsp(&mut payload)).unwrap();
+            if result == VerifyResult::VerifySuccess {
+                assert_eq!(fd_ctx.internal.get_fd_state(), FirmwareDeviceState::Apply);
+            } else {
+                assert_eq!(fd_ctx.internal.get_fd_state(), FirmwareDeviceState::Verify);
+                assert_eq!(fd_ctx.internal.get_fd_req_state(), FdReqState::Failed);
+            }
         }
     }
 
