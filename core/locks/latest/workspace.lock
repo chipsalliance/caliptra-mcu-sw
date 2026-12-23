@@ -2441,6 +2441,7 @@ dependencies = [
 name = "caliptra-mcu-spdm-pal"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "caliptra-mcu-attestation-evidence",
  "caliptra-mcu-cert-store",
  "caliptra-mcu-libsyscall-caliptra",

@@ -24,6 +24,16 @@ pub const AES_256_GCM_TAG_SIZE: usize = 16;
 /// Secured message header size (session_id + length).
 pub const SECURED_MSG_HDR_SIZE: usize = 6;
 
+/// Size of the `app_data_length` field at the start of the plaintext.
+pub const SECURED_APP_DATA_LEN_SIZE: usize = 2;
+
+/// Bytes a secured message adds around the SPDM message it carries.
+///
+/// `DataTransferSize` excludes encryption headers and MAC (DSP0274), so a
+/// receiver must reserve this on top of its MTU for secured requests.
+pub const SECURED_MSG_OVERHEAD: usize =
+    SECURED_MSG_HDR_SIZE + SECURED_APP_DATA_LEN_SIZE + AES_256_GCM_TAG_SIZE;
+
 /// Secured message header (session_id + length), parsed from
 /// incoming secured messages.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Copy, Clone, Debug)]

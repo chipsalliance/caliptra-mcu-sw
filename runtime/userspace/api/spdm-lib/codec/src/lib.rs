@@ -88,5 +88,6 @@ pub use opaque::{
     SupportedVersions, MAX_SUPPORTED_VERSION_LIST_OPAQUE_SIZE, OPAQUE_VERSION_SELECTION_SIZE,
 };
 pub use secured_message::{
-    encode_aad, SecuredMessageHeader, AES_256_GCM_TAG_SIZE, SECURED_MSG_HDR_SIZE,
+    encode_aad, SecuredMessageHeader, AES_256_GCM_TAG_SIZE, SECURED_APP_DATA_LEN_SIZE,
+    SECURED_MSG_HDR_SIZE, SECURED_MSG_OVERHEAD,
 };
