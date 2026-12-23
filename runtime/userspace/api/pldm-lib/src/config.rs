@@ -1,8 +1,15 @@
 // Licensed under the Apache-2.0 license
 
 use crate::control_context::ProtocolCapability;
-use caliptra_mcu_pldm_common::protocol::base::{PldmControlCmd, PldmSupportedType};
-use caliptra_mcu_pldm_common::protocol::firmware_update::{FwUpdateCmd, PldmFdTime};
+use caliptra_mcu_pldm_common::message::firmware_update::update_component::UpdateComponentRequestFixed;
+use caliptra_mcu_pldm_common::protocol::base::{
+    PldmControlCmd, PldmFailureResponse, PldmSupportedType,
+};
+use caliptra_mcu_pldm_common::protocol::firmware_update::{
+    FwUpdateCmd, PldmFdTime, DESCRIPTOR_DATA_MAX_LEN, MAX_DESCRIPTORS_COUNT,
+};
+use caliptra_mcu_pldm_common::util::mctp_transport::MCTP_PLDM_MSG_HDR_LEN;
+use core::mem::size_of;
 use embassy_sync::lazy_lock::LazyLock;
 
 pub const PLDM_PROTOCOL_CAP_COUNT: usize = 2;
@@ -11,6 +18,23 @@ pub const DEFAULT_FD_T1_TIMEOUT: PldmFdTime = 120000; // FD_T1 update mode idle 
 pub const DEFAULT_FD_T2_RETRY_TIME: PldmFdTime = 5000; // FD_T2 retry request for firmware data, range is [1s, 5s].
 pub const INSTANCE_ID_COUNT: u8 = 32;
 pub const UA_EID: u8 = 8; // Update Agent Endpoint ID for testing.
+
+/// Responder buffer, MCTP type byte included. GetFirmwareParameters bodies over 315 bytes get
+/// InvalidLength: up to 4 components fit with 10-byte version strings, 2 with 32-byte ones.
+pub const PLDM_RESPONDER_MSG_SIZE: usize = 320;
+// UpdateComponent with a 255-byte version string is the largest request an FD receives.
+const _: () = assert!(
+    PLDM_RESPONDER_MSG_SIZE
+        >= MCTP_PLDM_MSG_HDR_LEN + size_of::<UpdateComponentRequestFixed>() + u8::MAX as usize
+);
+// QueryDeviceIdentifiers: length (4) and count (1), then descriptors of type (2), length (2), data.
+const _: () = assert!(
+    PLDM_RESPONDER_MSG_SIZE
+        >= MCTP_PLDM_MSG_HDR_LEN
+            + size_of::<PldmFailureResponse>()
+            + 5
+            + MAX_DESCRIPTORS_COUNT * (4 + DESCRIPTOR_DATA_MAX_LEN)
+);
 
 pub static PLDM_PROTOCOL_CAPABILITIES: LazyLock<
     [ProtocolCapability<'static>; PLDM_PROTOCOL_CAP_COUNT],

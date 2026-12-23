@@ -245,7 +245,7 @@ pub async fn pldm_responder(
 ) {
     let mut transport = MctpTransport::new(driver_num::MCTP_PLDM);
 
-    let mut msg_buffer = [0; MAX_MCTP_PLDM_MSG_SIZE];
+    let mut msg_buffer = [0; config::PLDM_RESPONDER_MSG_SIZE];
     let mut console_writer = Console::<DefaultSyscalls>::writer();
 
     // Tell the host that the PLDM responder is up. The MCTP capsule buffers a
