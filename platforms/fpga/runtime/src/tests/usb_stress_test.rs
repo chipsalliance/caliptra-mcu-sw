@@ -1,12 +1,9 @@
 // Licensed under the Apache-2.0 license
 
-#[cfg(not(hw_rev = "latest"))]
-compile_error!("USB kernel stress tests require latest hardware");
-
 use caliptra_mcu_registers_generated::{mci, usb_combo};
 use caliptra_mcu_romtime::StaticRef;
 use caliptra_mcu_tock_veer::timers::InternalTimers;
-use caliptra_mcu_usb_common::{UsbParams, UsbPoll, UsbStressBuffers, UsbStressDriver};
+use caliptra_mcu_usb_common::{UsbPoll, UsbStressBuffers, UsbStressDriver};
 use capsules_core::virtualizers::virtual_alarm::{MuxAlarm, VirtualMuxAlarm};
 use core::cell::{Cell, RefCell};
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
@@ -142,21 +139,7 @@ pub(crate) unsafe fn start(
     static mut BUFFERS: UsbStressBuffers = UsbStressBuffers::new();
     let alarm = kernel::static_init!(TestAlarm, TestAlarm::new(mux));
     alarm.setup();
-    let params = UsbParams {
-        shared_phy_owner: true,
-        registers: unsafe { StaticRef::new(0xa420_0000 as *const _) },
-        packet_memory: unsafe { StaticRef::new(0xa430_0000 as *const _) },
-        vendor_id: 0x0424,
-        product_id: 0x0007,
-        device_revision: 0x0102,
-        self_powered: true,
-        max_power_2ma: 0,
-        remote_wakeup: false,
-        force_full_speed: false,
-        enable_hub: true,
-        enable_logs: true,
-        poll_limit: 1_000_000,
-    };
+    let params = crate::usb::device0_params(0x0102);
     let registers = params.registers;
     // start() is called once; the buffers are zero-initialized in BSS, not on this stack.
     let buffers = unsafe { &mut *core::ptr::addr_of_mut!(BUFFERS) };

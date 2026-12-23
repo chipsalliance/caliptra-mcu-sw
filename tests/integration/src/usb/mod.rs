@@ -4,6 +4,8 @@ mod mctp_loopback;
 #[cfg(feature = "fpga_realtime")]
 mod test_fpga_usb_arch_b;
 #[cfg(feature = "fpga_realtime")]
+mod test_fpga_usb_mctp;
+#[cfg(feature = "fpga_realtime")]
 mod test_fpga_usb_stress;
 #[cfg(not(feature = "fpga_realtime"))]
 mod usb_driver_tests;
