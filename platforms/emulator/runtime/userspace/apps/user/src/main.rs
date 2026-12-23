@@ -60,6 +60,10 @@ mod spdm;
 #[cfg(feature = "mctp-vdm-service")]
 mod vdm;
 
+// One copy of the small memcpy and memmove serves the kernel and this app.
+#[cfg(target_arch = "riscv32")]
+#[path = "../../../../../../common/src/mem.rs"]
+mod mem;
 #[cfg(target_arch = "riscv32")]
 mod riscv;
 
