@@ -233,45 +233,27 @@ impl MCTPCtrlCmd {
         req: &[u8],
         rsp_buf: &mut [u8],
     ) -> Result<Option<u8>, ErrorCode> {
-        let req = req.get(..self.req_data_len()).ok_or(ErrorCode::NOMEM)?;
-        let rsp_buf = rsp_buf
-            .get_mut(..self.resp_data_len())
-            .ok_or(ErrorCode::NOMEM)?;
-        let req: SetEIDReq<[u8; 2]> =
-            SetEIDReq::read_from_bytes(req).map_err(|_| ErrorCode::FAIL)?;
-        let op = req.op().into();
-        let eid = req.eid();
-        let mut resp = SetEIDResp::new();
-        let mut completion_code = CmdCompletionCode::Success;
-        let mut set_status = SetEIDStatus::Rejected;
-
-        match op {
-            SetEIDOp::SetEID | SetEIDOp::ForceEID => {
-                if eid == 0 || !valid_eid(eid) {
-                    completion_code = CmdCompletionCode::ErrorInvalidData;
-                } else {
-                    // TODO: Check if rejected case needs to be handled
-                    set_status = SetEIDStatus::Accepted;
-                    resp.set_eid_alloc_status(SetEIDAllocStatus::NoEIDPool as u8);
-                    resp.set_assigned_eid(eid);
-                    resp.set_eid_pool_size(0);
-                }
-            }
-            SetEIDOp::ResetEID | SetEIDOp::SetDiscoveredFlag => {
-                set_status = SetEIDStatus::Rejected;
-                completion_code = CmdCompletionCode::ErrorInvalidData;
-            }
-        }
-        resp.set_eid_assign_status(set_status as u8);
-        resp.set_completion_code(completion_code as u8);
-
-        resp.write_to(rsp_buf).map_err(|_| ErrorCode::FAIL)?;
-
-        if resp.eid_assign_status() == SetEIDStatus::Accepted as u8 {
-            Ok(Some(eid))
+        // Same bits as SetEIDReq and SetEIDResp: the op is byte 0 [1:0], the assign status
+        // byte 1 [3:2] and the alloc status byte 1 [7:6].
+        let [op, eid] = *req.first_chunk::<2>().ok_or(ErrorCode::NOMEM)?;
+        let rsp_buf = rsp_buf.first_chunk_mut::<4>().ok_or(ErrorCode::NOMEM)?;
+        let accepted = (op & 0x03) <= SetEIDOp::ForceEID as u8 && eid != 0 && valid_eid(eid);
+        *rsp_buf = if accepted {
+            [
+                CmdCompletionCode::Success as u8,
+                ((SetEIDStatus::Accepted as u8) << 2) | ((SetEIDAllocStatus::NoEIDPool as u8) << 6),
+                eid,
+                0,
+            ]
         } else {
-            Ok(None)
-        }
+            [
+                CmdCompletionCode::ErrorInvalidData as u8,
+                (SetEIDStatus::Rejected as u8) << 2,
+                0,
+                0,
+            ]
+        };
+        Ok(accepted.then_some(eid))
     }
 
     pub fn process_get_endpoint_id(
@@ -279,16 +261,14 @@ impl MCTPCtrlCmd {
         local_eid: u8,
         rsp_buf: &mut [u8],
     ) -> Result<(), ErrorCode> {
-        let rsp_buf = rsp_buf
-            .get_mut(..self.resp_data_len())
-            .ok_or(ErrorCode::NOMEM)?;
-        let mut resp = GetEIDResp::new();
-
-        resp.set_completion_code(CmdCompletionCode::Success as u8);
-        resp.set_eid(local_eid);
-        resp.set_eid_type(EIDType::DynamicOnly as u8);
-
-        resp.write_to(rsp_buf).map_err(|_| ErrorCode::FAIL)
+        // Same bits as GetEIDResp: the EID type is byte 2 [7:6].
+        *rsp_buf.first_chunk_mut::<4>().ok_or(ErrorCode::NOMEM)? = [
+            CmdCompletionCode::Success as u8,
+            local_eid,
+            (EIDType::DynamicOnly as u8) << 6,
+            0,
+        ];
+        Ok(())
     }
 
     pub fn process_get_endpoint_uuid(
@@ -678,6 +658,48 @@ mod tests {
         assert_eq!(rsp.eid_alloc_status(), SetEIDAllocStatus::NoEIDPool as u8);
         assert_eq!(rsp.assigned_eid(), 0x0A);
         assert_eq!(rsp.eid_pool_size(), 0);
+    }
+
+    #[test]
+    fn test_set_and_get_eid_bytes_match_bitfields() {
+        for op_byte in 0..=u8::MAX {
+            for eid in [0x00, 0x01, 0x07, 0x08, 0x0A, 0x7F, 0xFE, 0xFF] {
+                let req = [op_byte, eid];
+                let fields: SetEIDReq<[u8; 2]> = SetEIDReq::read_from_bytes(&req).unwrap();
+                let mut want = SetEIDResp::new();
+                let mut want_eid = None;
+                want.set_completion_code(CmdCompletionCode::ErrorInvalidData as u8);
+                want.set_eid_assign_status(SetEIDStatus::Rejected as u8);
+                if matches!(
+                    SetEIDOp::from(fields.op()),
+                    SetEIDOp::SetEID | SetEIDOp::ForceEID
+                ) && fields.eid() != 0
+                    && valid_eid(fields.eid())
+                {
+                    want.set_completion_code(CmdCompletionCode::Success as u8);
+                    want.set_eid_assign_status(SetEIDStatus::Accepted as u8);
+                    want.set_eid_alloc_status(SetEIDAllocStatus::NoEIDPool as u8);
+                    want.set_assigned_eid(fields.eid());
+                    want_eid = Some(fields.eid());
+                }
+                let mut rsp = [0xA5; 4];
+                let got = MCTPCtrlCmd::SetEID
+                    .process_set_endpoint_id(&req, &mut rsp)
+                    .unwrap();
+                assert_eq!((rsp, got), (want.0, want_eid), "req {:02x?}", req);
+            }
+        }
+        for local_eid in [0x00, 0x08, 0x0A, 0xFE] {
+            let mut want = GetEIDResp::new();
+            want.set_completion_code(CmdCompletionCode::Success as u8);
+            want.set_eid(local_eid);
+            want.set_eid_type(EIDType::DynamicOnly as u8);
+            let mut rsp = [0xA5; 4];
+            MCTPCtrlCmd::GetEID
+                .process_get_endpoint_id(local_eid, &mut rsp)
+                .unwrap();
+            assert_eq!(rsp, want.0);
+        }
     }
 
     #[test]
