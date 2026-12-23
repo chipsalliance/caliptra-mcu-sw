@@ -1,6 +1,7 @@
 // Licensed under the Apache-2.0 license
 
 use crate::mctp::base_protocol::{MCTPHeader, MessageType, MCTP_TAG_MASK, MCTP_TAG_OWNER};
+use core::cell::Cell;
 use kernel::collections::list::{ListLink, ListNode};
 use kernel::utilities::cells::{MapCell, OptionalCell, TakeCell};
 
@@ -22,8 +23,10 @@ pub trait MCTPRxClient {
 pub struct MCTPRxState<'a> {
     /// Message assembly context
     msg_terminus: MapCell<MsgTerminus>,
-    /// Expected message types
+    /// Message type of the client driver
     msg_type: MessageType,
+    /// Second message type reassembled in the same buffer, for the client's secondary driver
+    secondary_msg_type: Cell<Option<MessageType>>,
     /// Client (implements the MCTPRxClient trait)
     client: OptionalCell<&'a dyn MCTPRxClient>,
     /// Message buffer
@@ -53,6 +56,7 @@ impl<'a> MCTPRxState<'a> {
         MCTPRxState {
             msg_terminus: MapCell::empty(),
             msg_type,
+            secondary_msg_type: Cell::new(None),
             client: OptionalCell::empty(),
             msg_payload: TakeCell::new(rx_msg_buf),
             next: ListLink::empty(),
@@ -394,8 +398,9 @@ impl<'a> MCTPRxState<'a> {
         self.client.set(client);
     }
 
-    pub fn msg_type(&self) -> MessageType {
-        self.msg_type
+    /// Also reassembles `msg_type`, which the client hands to its secondary driver.
+    pub fn set_secondary_msg_type(&self, msg_type: MessageType) {
+        self.secondary_msg_type.set(Some(msg_type));
     }
 
     /// Checks if a message of the given type is expected to be received.
@@ -406,7 +411,7 @@ impl<'a> MCTPRxState<'a> {
     /// # Returns
     /// True if the message type is expected, false otherwise.
     pub fn is_receive_expected(&self, msg_type: MessageType) -> bool {
-        self.msg_type == msg_type
+        self.msg_type == msg_type || self.secondary_msg_type.get() == Some(msg_type)
     }
 
     /// Checks from the received MCTP header if the next packet belongs to
@@ -456,19 +461,12 @@ impl<'a> MCTPRxState<'a> {
                 return;
             }
 
-            self.msg_payload
-                .map(|msg_payload| {
-                    msg_payload[offset..end_offset].copy_from_slice(pkt_payload);
-                    msg_terminus.msg_size = end_offset;
-                    msg_terminus.pkt_seq = mctp_hdr.next_pkt_seq();
-                    self.msg_terminus.replace(msg_terminus);
-                })
-                .unwrap_or_else(|| {
-                    // This should never happen
-                    panic!(
-                        "MuxMCTPDriver - No msg buffer in receive next. This should never happen."
-                    );
-                });
+            self.msg_payload.map(|msg_payload| {
+                msg_payload[offset..end_offset].copy_from_slice(pkt_payload);
+                msg_terminus.msg_size = end_offset;
+                msg_terminus.pkt_seq = mctp_hdr.next_pkt_seq();
+                self.msg_terminus.replace(msg_terminus);
+            });
 
             if mctp_hdr.eom() == 1 {
                 self.end_receive(recv_time);
@@ -485,25 +483,18 @@ impl<'a> MCTPRxState<'a> {
             } else {
                 msg_terminus.msg_tag & MCTP_TAG_MASK
             };
-            self.client
-                .map(|client| {
-                    self.msg_payload.map(|msg_payload| {
-                        client.receive(
-                            msg_terminus.source_eid,
-                            msg_terminus.msg_type,
-                            msg_tag,
-                            msg_payload,
-                            msg_terminus.msg_size,
-                            recv_time,
-                        );
-                    });
-                })
-                .unwrap_or_else(|| {
-                    // This should never happen
-                    panic!(
-                        "MuxMCTPDriver - No msg buffer in end receive. This should never happen."
+            self.client.map(|client| {
+                self.msg_payload.map(|msg_payload| {
+                    client.receive(
+                        msg_terminus.source_eid,
+                        msg_terminus.msg_type,
+                        msg_tag,
+                        msg_payload,
+                        msg_terminus.msg_size,
+                        recv_time,
                     );
                 });
+            });
         }
     }
 
@@ -540,25 +531,20 @@ impl<'a> MCTPRxState<'a> {
             return;
         }
 
-        self.msg_payload
-            .map(|msg_payload| {
-                msg_payload[..pkt_payload.len()].copy_from_slice(pkt_payload);
+        self.msg_payload.map(|msg_payload| {
+            msg_payload[..pkt_payload.len()].copy_from_slice(pkt_payload);
 
-                let msg_terminus = MsgTerminus {
-                    msg_type: msg_type as u8,
-                    msg_tag: mctp_hdr.msg_tag(),
-                    source_eid: mctp_hdr.src_eid(),
-                    tag_owner: mctp_hdr.tag_owner(),
-                    start_payload_len: pkt_payload_len,
-                    pkt_seq: mctp_hdr.next_pkt_seq(),
-                    msg_size: pkt_payload_len,
-                };
-                self.msg_terminus.replace(msg_terminus);
-            })
-            .unwrap_or_else(|| {
-                // This should never happen
-                panic!("MuxMCTPDriver - Received first packet without buffer. This should never happen.");
-            });
+            let msg_terminus = MsgTerminus {
+                msg_type: msg_type as u8,
+                msg_tag: mctp_hdr.msg_tag(),
+                source_eid: mctp_hdr.src_eid(),
+                tag_owner: mctp_hdr.tag_owner(),
+                start_payload_len: pkt_payload_len,
+                pkt_seq: mctp_hdr.next_pkt_seq(),
+                msg_size: pkt_payload_len,
+            };
+            self.msg_terminus.replace(msg_terminus);
+        });
 
         // Single packet message
         if mctp_hdr.eom() == 1 {

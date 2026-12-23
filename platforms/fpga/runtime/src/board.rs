@@ -44,6 +44,8 @@ use caliptra_mcu_components::mctp_driver_component_static;
     feature = "test-mctp-capsule-loopback-warm-reset"
 ))]
 use caliptra_mcu_components::mctp_mux_component_static;
+#[cfg(feature = "spdm")]
+use caliptra_mcu_components::mctp_secondary_driver_component_static;
 #[cfg(feature = "mcu-mbox-service")]
 use caliptra_mcu_components::mcu_mbox_component_static;
 use caliptra_mcu_components::persistent_sram_store_component_static;
@@ -837,18 +839,21 @@ pub unsafe fn main() {
         mux_mctp,
         MessageType::Spdm,
     )
+    .with_secondary_msg_type(MessageType::SecureSpdm)
     .finalize(mctp_driver_component_static!(InternalTimers));
     #[cfg(feature = "spdm")]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP SPDM driver component initialized");
 
+    // Secured messages are reassembled in the SPDM driver's buffer and handed to this driver.
     #[cfg(feature = "spdm")]
-    let mctp_secure_spdm = caliptra_mcu_components::mctp_driver::MCTPDriverComponent::new(
+    let mctp_secure_spdm = caliptra_mcu_components::mctp_driver::MCTPSecondaryDriverComponent::new(
         board_kernel,
         caliptra_mcu_capsules_runtime::mctp::driver::MCTP_SECURE_SPDM_DRIVER_NUM,
         mux_mctp,
         MessageType::SecureSpdm,
+        mctp_spdm,
     )
-    .finalize(mctp_driver_component_static!(InternalTimers));
+    .finalize(mctp_secondary_driver_component_static!(InternalTimers));
     #[cfg(feature = "spdm")]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP Secure SPDM driver component initialized");
 
