@@ -17,7 +17,6 @@ pub struct DownloadRequestInfo {
     pub is_complete: bool,
     pub result: Option<u8>,
     pub component: FirmwareComponent,
-    pub chunk_info: Option<(u32, u32)>, // (offset, length)
 }
 
 pub struct FdInternal {
@@ -288,23 +287,6 @@ impl FdInternal {
         Some((requested_offset, chunk_size))
     }
 
-    pub fn get_fd_download_state(&self) -> Option<(u32, u32)> {
-        let inner = self.inner.borrow();
-        if let InitiatorModeState::Download(download) = &inner.initiator_mode_state {
-            Some((download.offset, download.length))
-        } else {
-            None
-        }
-    }
-
-    pub fn set_fd_download_state(&self, offset: u32, length: u32) {
-        let mut inner = self.inner.borrow_mut();
-        if let InitiatorModeState::Download(download) = &mut inner.initiator_mode_state {
-            download.offset = offset;
-            download.length = length;
-        }
-    }
-
     pub fn set_initiator_mode(&self, mode: InitiatorModeState) {
         let mut inner = self.inner.borrow_mut();
         inner.initiator_mode_state = mode;
@@ -380,13 +362,7 @@ impl FdInternal {
 
     /// Batch operation for preparing a download request.
     /// Combines multiple mutex acquisitions into one for better performance.
-    /// Returns: (instance_id, is_complete, result, component, chunk_info)
-    /// where chunk_info is Some((offset, length)) if in download state
-    pub fn prepare_download_request(
-        &self,
-        requested_offset: u32,
-        requested_length: u32,
-    ) -> Option<DownloadRequestInfo> {
+    pub fn prepare_download_request(&self) -> Option<DownloadRequestInfo> {
         let mut inner = self.inner.borrow_mut();
 
         // Check if we should send (equivalent to should_send_fd_request check for req state)
@@ -410,35 +386,18 @@ impl FdInternal {
         // Get component (clone to return)
         let component = inner.update_comp.clone();
 
-        // Get download chunk info if in download state
-        let chunk_info = if inner.state == FirmwareDeviceState::Download && !is_complete {
-            let comp_image_size = inner.update_comp.comp_image_size.unwrap_or(0);
-            if requested_offset <= comp_image_size {
-                let chunk_size = requested_length.min(inner.max_xfer_size);
-                Some((requested_offset, chunk_size))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         Some(DownloadRequestInfo {
             instance_id,
             is_complete,
             result,
             component,
-            chunk_info,
         })
     }
 
     /// Batch operation to finalize a download request after encoding.
-    /// Sets the download state and request state in a single lock.
-    #[allow(clippy::too_many_arguments)]
+    /// Sets the request state in a single lock.
     pub fn finalize_download_request(
         &self,
-        chunk_offset: u32,
-        chunk_length: u32,
         instance_id: u8,
         command: u8,
         sent_time: PldmFdTime,
@@ -446,12 +405,6 @@ impl FdInternal {
         result: Option<u8>,
     ) {
         let mut inner = self.inner.borrow_mut();
-
-        // Set download state
-        if let InitiatorModeState::Download(download) = &mut inner.initiator_mode_state {
-            download.offset = chunk_offset;
-            download.length = chunk_length;
-        }
 
         // Set request state
         inner.req = FdReq {

@@ -3,21 +3,20 @@
 extern crate alloc;
 use super::pldm_context::State;
 use super::pldm_fdops::StreamingFdOps;
+use super::PldmFirmwareDeviceParams;
 use caliptra_mcu_flash_image::{FlashHeader, ImageHeader, MAX_FLASH_HEADER_SIZE};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
 use caliptra_mcu_libsyscall_caliptra::dma::{AXIAddr, DMAMapping};
 use embassy_executor::Spawner;
+use embassy_sync::once_lock::OnceLock;
 use embassy_sync::signal::Signal;
 
 use caliptra_mcu_libtock_platform::ErrorCode;
 
-use caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::FirmwareParameters;
 use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult;
-use caliptra_mcu_pldm_common::protocol::firmware_update::Descriptor;
 use caliptra_mcu_pldm_lib::daemon::PldmService;
-use caliptra_mcu_pldm_lib::firmware_device::fd_ops::FdOps;
 
 use super::pldm_context::{DOWNLOAD_CTX, PLDM_STATE};
 
@@ -26,15 +25,10 @@ const MAX_IMAGE_COUNT: u32 = 127;
 pub static PLDM_TASK_YIELD: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub static IMAGE_LOADING_TASK_YIELD: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-#[embassy_executor::task]
-async fn pldm_service_task(pldm_ops: &'static dyn FdOps, spawner: Spawner) {
-    pldm_service(pldm_ops, spawner).await;
-}
-
-pub async fn pldm_service(pldm_ops: &'static dyn FdOps, spawner: Spawner) {
-    let mut pldm_service_init: PldmService = PldmService::init(pldm_ops, spawner);
-    pldm_service_init.start().await.unwrap();
-}
+// The PLDM tasks keep using these after initialize_pldm returns. PldmService is not Sync,
+// which is fine because the app runs all its tasks on one thread.
+static FD_OPS: OnceLock<StreamingFdOps<'static>> = OnceLock::new();
+static PLDM_SERVICE: OnceLock<PldmService<'static>> = OnceLock::new();
 
 async fn pldm_download_header() -> Result<(), ErrorCode> {
     PLDM_STATE.lock(|state| {
@@ -171,7 +165,10 @@ pub async fn pldm_download_payload_chunk(
         ctx.initial_offset = offset;
         ctx.current_offset = offset;
         ctx.total_downloaded = 0;
+        ctx.payload_dst = buffer.as_mut_ptr() as usize;
     });
+    // The PLDM task writes the chunk straight into `buffer`, until this returns or is dropped.
+    let _clear_dst = ClearPayloadDst;
 
     PLDM_TASK_YIELD.signal(());
     IMAGE_LOADING_TASK_YIELD.wait().await;
@@ -179,19 +176,21 @@ pub async fn pldm_download_payload_chunk(
     if state != State::PayloadDownloadComplete {
         return Err(ErrorCode::Fail);
     }
-    DOWNLOAD_CTX.lock(|ctx| {
-        for (out, byte) in buffer.iter_mut().zip(ctx.borrow().payload.iter()) {
-            *out = *byte;
-        }
-    });
     Ok(())
 }
 
-pub async fn initialize_pldm<'a, D: DMAMapping + 'static>(
+struct ClearPayloadDst;
+
+impl Drop for ClearPayloadDst {
+    fn drop(&mut self) {
+        DOWNLOAD_CTX.lock(|ctx| ctx.borrow_mut().payload_dst = 0);
+    }
+}
+
+pub async fn initialize_pldm(
     spawner: Spawner,
-    descriptors: &'a [Descriptor],
-    fw_params: &'a FirmwareParameters,
-    dma_mapping: &'a D,
+    params: PldmFirmwareDeviceParams<'static>,
+    dma_mapping: &'static dyn DMAMapping,
 ) -> Result<(), ErrorCode> {
     let is_initialiazed = PLDM_STATE.lock(|state| {
         let mut state = state.borrow_mut();
@@ -203,16 +202,18 @@ pub async fn initialize_pldm<'a, D: DMAMapping + 'static>(
         }
     });
     if !is_initialiazed {
-        if descriptors.is_empty() {
-            panic!("PLDM descriptors cannot be empty");
+        if params.device_identifiers.is_empty() {
+            panic!("PLDM device identifiers cannot be empty");
         }
-        let mut stud_fd_ops = StreamingFdOps::new(descriptors, fw_params, dma_mapping);
-        let stud_fd_ops: &'static mut StreamingFdOps<D> =
-            unsafe { core::mem::transmute(&mut stud_fd_ops) };
-
-        spawner
-            .spawn(pldm_service_task(stud_fd_ops, spawner))
-            .unwrap();
+        let fd_ops = FD_OPS.get_or_init(|| StreamingFdOps::new(params, dma_mapping));
+        PLDM_SERVICE
+            .get_or_init(|| PldmService::init(fd_ops, spawner))
+            .start()
+            .map_err(|_| {
+                // Let a later call try again instead of waiting on a service that never ran.
+                PLDM_STATE.lock(|state| *state.borrow_mut() = State::NotRunning);
+                ErrorCode::Fail
+            })?;
 
         IMAGE_LOADING_TASK_YIELD.wait().await;
         let state = PLDM_STATE.lock(|state| *state.borrow());

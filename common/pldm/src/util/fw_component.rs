@@ -50,25 +50,54 @@ impl FirmwareComponent {
                 && entry.comp_param_entry_fixed.comp_classification_index
                     == self.comp_classification_index
         }) {
-            if self.comp_comparison_stamp
-                == entry.comp_param_entry_fixed.active_comp_comparison_stamp
-            {
-                ComponentResponseCode::CompComparisonStampIdentical
-            } else if self.comp_comparison_stamp
-                < entry.comp_param_entry_fixed.active_comp_comparison_stamp
-            {
-                ComponentResponseCode::CompComparisonStampLower
-            } else if self.comp_version == entry.get_active_fw_ver() {
-                ComponentResponseCode::CompVerStrIdentical
-            } else if self.comp_version < entry.get_active_fw_ver() {
-                ComponentResponseCode::CompVerStrLower
-            } else {
-                ComponentResponseCode::CompCanBeUpdated
-            }
+            self.compare_with_active(
+                entry.comp_param_entry_fixed.active_comp_comparison_stamp,
+                &entry.get_active_fw_ver(),
+            )
         } else {
             ComponentResponseCode::CompNotSupported
         }
     }
+
+    /// The same check against one active component instead of a FirmwareParameters table.
+    pub fn evaluate_against(&self, active: &ActiveComponent) -> ComponentResponseCode {
+        if active.classification == self.comp_classification
+            && active.identifier == self.comp_identifier
+            && active.classification_index == self.comp_classification_index
+        {
+            self.compare_with_active(active.comparison_stamp, &active.version)
+        } else {
+            ComponentResponseCode::CompNotSupported
+        }
+    }
+
+    fn compare_with_active(
+        &self,
+        stamp: u32,
+        version: &PldmFirmwareString,
+    ) -> ComponentResponseCode {
+        if self.comp_comparison_stamp == stamp {
+            ComponentResponseCode::CompComparisonStampIdentical
+        } else if self.comp_comparison_stamp < stamp {
+            ComponentResponseCode::CompComparisonStampLower
+        } else if self.comp_version == *version {
+            ComponentResponseCode::CompVerStrIdentical
+        } else if self.comp_version < *version {
+            ComponentResponseCode::CompVerStrLower
+        } else {
+            ComponentResponseCode::CompCanBeUpdated
+        }
+    }
+}
+
+/// The active version of a component, for FDs that keep their parameters as encoded bytes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActiveComponent {
+    pub classification: u16,
+    pub identifier: u16,
+    pub classification_index: u8,
+    pub comparison_stamp: u32,
+    pub version: PldmFirmwareString,
 }
 
 #[cfg(test)]

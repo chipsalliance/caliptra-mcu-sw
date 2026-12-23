@@ -4,6 +4,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use async_trait::async_trait;
 use caliptra_mcu_libsyscall_caliptra::DefaultSyscalls;
+use caliptra_mcu_pldm_common::codec::PldmCodec;
 use caliptra_mcu_pldm_common::message::firmware_update::apply_complete::{
     ApplyOutcome, ApplyResult,
 };
@@ -13,14 +14,42 @@ use caliptra_mcu_pldm_common::message::firmware_update::request_cancel::{
 };
 use caliptra_mcu_pldm_common::message::firmware_update::transfer_complete::TransferResult;
 use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult;
-use caliptra_mcu_pldm_common::util::fw_component::FirmwareComponent;
-use caliptra_mcu_pldm_common::{
-    message::firmware_update::get_fw_params::FirmwareParameters,
-    protocol::firmware_update::{ComponentResponseCode, Descriptor, PldmFdTime},
+use caliptra_mcu_pldm_common::protocol::firmware_update::{
+    ComponentResponseCode, Descriptor, PldmFdTime, MAX_DESCRIPTORS_COUNT,
 };
+use caliptra_mcu_pldm_common::util::fw_component::FirmwareComponent;
 use mcu_error::{McuErrorCode, McuResult};
 
+use crate::errors;
 use crate::timer::AsyncAlarm;
+
+/// DeviceIdentifiersLength (u32) and DescriptorCount (u8), before the descriptors.
+pub const DEVICE_IDENTIFIERS_FIXED_LEN: usize = 5;
+
+/// `FdOps::device_identifiers_bytes` for an FD that keeps its descriptors as structs.
+pub fn encode_device_identifiers(descriptors: &[Descriptor], buf: &mut [u8]) -> McuResult<usize> {
+    // The responder buffer is sized for at most this many descriptors.
+    if descriptors.len() > MAX_DESCRIPTORS_COUNT {
+        return Err(errors::DEVICE_IDENTIFIERS_ERROR);
+    }
+    let ids_len: usize = descriptors
+        .iter()
+        .map(Descriptor::codec_size_in_bytes)
+        .sum();
+    let head = buf
+        .get_mut(..DEVICE_IDENTIFIERS_FIXED_LEN)
+        .ok_or(errors::BUFFER_TOO_SMALL)?;
+    head[..4].copy_from_slice(&(ids_len as u32).to_le_bytes());
+    head[4] = descriptors.len() as u8;
+    let mut offset = DEVICE_IDENTIFIERS_FIXED_LEN;
+    for descriptor in descriptors {
+        let rest = buf.get_mut(offset..).ok_or(errors::BUFFER_TOO_SMALL)?;
+        offset += descriptor
+            .encode(rest)
+            .map_err(|_| errors::BUFFER_TOO_SMALL)?;
+    }
+    Ok(offset)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ComponentOperation {
@@ -36,28 +65,13 @@ pub enum ComponentOperation {
 /// and applying firmware, activating new firmware, and obtaining the current timestamp.
 #[async_trait(?Send)]
 pub trait FdOps {
-    /// Asynchronously retrieves device identifiers.
-    ///
-    /// # Arguments
-    ///
-    /// * `device_identifiers` - A mutable slice of `Descriptor` to store the retrieved device identifiers.
-    ///
-    /// # Returns
-    ///
-    /// * `McuResult<usize>` - On success, returns the number of device identifiers retrieved.
-    ///   On failure, returns an `McuErrorCode`.
-    fn get_device_identifiers(&self, device_identifiers: &mut [Descriptor]) -> McuResult<usize>;
+    /// Writes the QueryDeviceIdentifiers response body (after the completion code) into `buf`
+    /// and returns its length, or `errors::BUFFER_TOO_SMALL` when it does not fit.
+    fn device_identifiers_bytes(&self, buf: &mut [u8]) -> McuResult<usize>;
 
-    /// Asynchronously retrieves firmware parameters.
-    ///
-    /// # Arguments
-    ///
-    /// * `firmware_params` - A mutable reference to `FirmwareParameters` to store the retrieved firmware parameters.
-    ///
-    /// # Returns
-    ///
-    /// * `McuResult<()>` - On success, returns `Ok(())`. On failure, returns an `McuErrorCode`.
-    fn get_firmware_parms(&self, firmware_params: &mut FirmwareParameters) -> McuResult<()>;
+    /// Writes the GetFirmwareParameters response body (after the completion code) into `buf`
+    /// and returns its length, or `errors::BUFFER_TOO_SMALL` when it does not fit.
+    fn firmware_parameters_bytes(&self, buf: &mut [u8]) -> McuResult<usize>;
 
     /// Retrieves the transfer size for the firmware update operation.
     ///
@@ -76,7 +90,6 @@ pub trait FdOps {
     /// # Arguments
     ///
     /// * `component` - A reference to the `FirmwareComponent` to be processed.
-    /// * `fw_params` - A reference to the `FirmwareParameters` associated with the operation.
     /// * `op` - The `ComponentOperation` to be performed (e.g., pass or update).
     ///
     /// # Returns
@@ -86,7 +99,6 @@ pub trait FdOps {
     fn handle_component(
         &self,
         component: &FirmwareComponent,
-        fw_params: &FirmwareParameters,
         op: ComponentOperation,
     ) -> McuResult<ComponentResponseCode>;
 
@@ -273,5 +285,31 @@ pub trait FdOps {
     /// * `PldmFdTime` - The current timestamp in milliseconds.
     fn now(&self) -> PldmFdTime {
         AsyncAlarm::<DefaultSyscalls>::get_milliseconds().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use caliptra_mcu_pldm_common::message::firmware_update::query_devid::QueryDeviceIdentifiersResponse;
+    use caliptra_mcu_pldm_common::protocol::base::PldmFailureResponse;
+    use caliptra_mcu_pldm_common::protocol::firmware_update::DescriptorType;
+
+    #[test]
+    fn encode_device_identifiers_matches_the_response_encoder() {
+        let uuid = Descriptor::new(DescriptorType::Uuid, &[0x5a; 16]).unwrap();
+        let vendor = Descriptor::new(DescriptorType::PciVendorId, &[0x86, 0x80]).unwrap();
+        let rsp = QueryDeviceIdentifiersResponse::new(1, 0, &uuid, Some(&[vendor])).unwrap();
+        let mut expected = [0u8; 64];
+        let expected_len = rsp.encode(&mut expected).unwrap();
+
+        let mut body = [0u8; 64];
+        let len = encode_device_identifiers(&[uuid, vendor], &mut body).unwrap();
+        let body_offset = core::mem::size_of::<PldmFailureResponse>();
+        assert_eq!(body[..len], expected[body_offset..expected_len]);
+        assert_eq!(
+            encode_device_identifiers(&[uuid, vendor], &mut body[..len - 1]),
+            Err(errors::BUFFER_TOO_SMALL)
+        );
     }
 }

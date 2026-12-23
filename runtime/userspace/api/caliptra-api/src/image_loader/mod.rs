@@ -23,9 +23,8 @@ use caliptra_mcu_libsyscall_caliptra::mailbox::{MailboxError, PayloadStream};
 use caliptra_mcu_libsyscall_caliptra::{dma::AXIAddr, mailbox::Mailbox};
 use caliptra_mcu_libtock_platform::ErrorCode;
 
-use caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::FirmwareParameters;
 use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult;
-use caliptra_mcu_pldm_common::protocol::firmware_update::Descriptor;
+use caliptra_mcu_pldm_common::util::fw_component::ActiveComponent;
 use dma_transfer::DmaTransfer;
 use embassy_executor::Spawner;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -80,14 +79,19 @@ pub struct FlashImageLoader<'a, T: DmaTransfer> {
 pub struct PldmImageLoader<'a, D: DMAMapping + 'static> {
     mailbox: Mailbox,
     spawner: Spawner,
-    params: &'a PldmFirmwareDeviceParams<'a>,
+    params: &'a PldmFirmwareDeviceParams<'static>,
     dma_mapping: &'static D,
 }
 
+/// The streaming FD's identity as encoded response bodies, not structs as in firmware_update.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PldmFirmwareDeviceParams<'a> {
-    pub descriptors: &'a [Descriptor],
-    pub fw_params: &'a FirmwareParameters,
+    /// QueryDeviceIdentifiers response body, after the completion code.
+    pub device_identifiers: &'a [u8],
+    /// GetFirmwareParameters response body, after the completion code.
+    pub firmware_parameters: &'a [u8],
+    /// The component that PassComponentTable and UpdateComponent are checked against.
+    pub component: &'a ActiveComponent,
 }
 
 impl<'a, T: DmaTransfer> FlashImageLoader<'a, T> {
@@ -200,7 +204,7 @@ impl<T: DmaTransfer> FlashImageLoader<'_, T> {
 
 impl<'a, D: DMAMapping + 'static> PldmImageLoader<'a, D> {
     pub fn new(
-        params: &'a PldmFirmwareDeviceParams,
+        params: &'a PldmFirmwareDeviceParams<'static>,
         spawner: Spawner,
         dma_mapping: &'static D,
     ) -> Self {
@@ -236,13 +240,7 @@ impl<D: DMAMapping + 'static> ImageLoader for PldmImageLoader<'_, D> {
         };
 
         let result: Result<LoadedImage, ErrorCode> = {
-            pldm_client::initialize_pldm(
-                self.spawner,
-                self.params.descriptors,
-                self.params.fw_params,
-                self.dma_mapping,
-            )
-            .await?;
+            pldm_client::initialize_pldm(self.spawner, *self.params, self.dma_mapping).await?;
             let (offset, size) = pldm_client::pldm_download_toc(component_id).await?;
             let load_address =
                 convert_dma_cptra_addr_to_mcu_addr(self.dma_mapping, caliptra_load_address, size)?;
@@ -262,13 +260,7 @@ impl<D: DMAMapping + 'static> ImageLoader for PldmImageLoader<'_, D> {
         &self,
         retained_preamble: &mut [u8],
     ) -> Result<usize, ErrorCode> {
-        pldm_client::initialize_pldm(
-            self.spawner,
-            self.params.descriptors,
-            self.params.fw_params,
-            self.dma_mapping,
-        )
-        .await?;
+        pldm_client::initialize_pldm(self.spawner, *self.params, self.dma_mapping).await?;
         let (offset, size) = pldm_client::pldm_download_toc(OWNER_AUTH_MANIFEST_IDENTIFIER).await?;
         if size == 0 || size as usize > OWNER_AUTH_MANIFEST_MAX_SIZE {
             return Err(ErrorCode::Fail);
@@ -287,13 +279,7 @@ impl<D: DMAMapping + 'static> ImageLoader for PldmImageLoader<'_, D> {
     }
 
     async fn read_owner_measurement_policy(&self, dst: &mut [u8]) -> Result<usize, ErrorCode> {
-        pldm_client::initialize_pldm(
-            self.spawner,
-            self.params.descriptors,
-            self.params.fw_params,
-            self.dma_mapping,
-        )
-        .await?;
+        pldm_client::initialize_pldm(self.spawner, *self.params, self.dma_mapping).await?;
         let (offset, size) =
             pldm_client::pldm_download_toc(OWNER_MEASUREMENT_POLICY_IDENTIFIER).await?;
         let size = size as usize;

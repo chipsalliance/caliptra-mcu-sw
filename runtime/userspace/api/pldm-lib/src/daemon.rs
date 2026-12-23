@@ -90,7 +90,14 @@ impl<'a> PldmService<'a> {
         }
     }
 
-    pub async fn start(&mut self) -> Result<(), PldmServiceError> {
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+// The spawned tasks keep using the command interface, so the service must be 'static.
+impl PldmService<'static> {
+    pub fn start(&'static self) -> Result<(), PldmServiceError> {
         if self.running.load(Ordering::SeqCst) {
             return Err(PldmServiceError::StartError);
         }
@@ -100,8 +107,7 @@ impl<'a> PldmService<'a> {
         self.stopped_signal.reset();
         self.running.store(true, Ordering::SeqCst);
 
-        let cmd_interface: &'static CmdInterface<'static> =
-            unsafe { core::mem::transmute(&self.cmd_interface) };
+        let cmd_interface = &self.cmd_interface;
 
         self.spawner
             .spawn(pldm_responder_task(
@@ -120,10 +126,6 @@ impl<'a> PldmService<'a> {
             ))
             .unwrap();
         Ok(())
-    }
-
-    pub fn stop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
     }
 }
 
@@ -164,7 +166,7 @@ pub async fn pldm_initiator(
         let mut msg_buffer = [0; MAX_MCTP_PLDM_MSG_SIZE];
         let mut transport = MctpTransport::new(driver_num::MCTP_PLDM);
 
-        // Transfer session for optimized download - created lazily when entering download phase
+        // Transfer session for the download phase, created when it starts.
         let mut session: Option<TransferSession> = None;
         let mut counter: u32 = 0;
 
@@ -173,28 +175,33 @@ pub async fn pldm_initiator(
                 break;
             }
 
-            // Use optimized download path when we have an active session
+            // Every RequestFirmwareData, the first one included, goes through the session.
+            if session.is_none() && cmd_interface.should_start_initiator_mode().await {
+                session = Some(cmd_interface.create_transfer_session().await);
+                counter = 0;
+            }
+
             if let Some(ref mut sess) = session {
-                match run_optimized_download(cmd_interface, &mut transport, &mut msg_buffer, sess)
-                    .await
-                {
+                match run_download(cmd_interface, &mut transport, &mut msg_buffer, sess).await {
                     Ok(download_complete) => {
                         if download_complete {
                             // Sync session state back to internal state
                             cmd_interface.sync_transfer_session(sess).await;
                             session = None;
-                            // Fall through to regular handling for TransferComplete/Verify/Apply
+                            // TransferComplete, Verify and Apply are handled below.
                         }
                     }
                     Err(e) => {
                         log_error!(
                             console_writer,
-                            "PLDM_APP: optimized download error={}",
+                            "PLDM_APP: download error={}",
                             Hex32(u32::from(e))
                         );
-                        // Sync and fall back to regular path
+                        // Sync; the next iteration opens a new session.
                         cmd_interface.sync_transfer_session(sess).await;
                         session = None;
+                        let _ = AsyncAlarm::<DefaultSyscalls>::sleep_ticks(1).await;
+                        continue;
                     }
                 }
             }
@@ -206,30 +213,19 @@ pub async fn pldm_initiator(
                     let _ = AsyncAlarm::<DefaultSyscalls>::sleep_ticks(1).await;
                 }
             } else {
-                // Handle phases via regular path, which will properly wait for Download state
-                match cmd_interface
+                // handle_initiator_msg sends TransferComplete, VerifyComplete and ApplyComplete.
+                if let Err(e) = cmd_interface
                     .handle_initiator_msg(&mut transport, &mut msg_buffer)
                     .await
                 {
-                    Ok(_) => {
-                        // After successful handling, check if we should switch to optimized download
-                        // The regular handler will have processed the first chunk; now create session
-                        // for subsequent chunks if we're still in download phase
-                        if cmd_interface.should_start_initiator_mode().await {
-                            session = Some(cmd_interface.create_transfer_session().await);
-                            counter = 0;
-                        }
-                    }
-                    Err(e) => {
-                        log_error!(
-                            console_writer,
-                            "PLDM_APP: initiator msg error={}",
-                            Hex32(u32::from(e))
-                        );
-                    }
+                    log_error!(
+                        console_writer,
+                        "PLDM_APP: initiator msg error={}",
+                        Hex32(u32::from(e))
+                    );
                 }
 
-                // Sleep to yield control to other tasks (only in non-optimized path)
+                // Sleep to yield control to other tasks
                 let _ = AsyncAlarm::<DefaultSyscalls>::sleep_ticks(1).await;
             }
         }
@@ -243,7 +239,7 @@ pub async fn pldm_responder(
 ) {
     let mut transport = MctpTransport::new(driver_num::MCTP_PLDM);
 
-    let mut msg_buffer = [0; MAX_MCTP_PLDM_MSG_SIZE];
+    let mut msg_buffer = [0; config::PLDM_RESPONDER_MSG_SIZE];
     let mut console_writer = Console::<DefaultSyscalls>::writer();
 
     // Tell the host that the PLDM responder is up. The MCTP capsule buffers a
@@ -279,11 +275,11 @@ pub async fn pldm_responder(
     initiator_signal.signal(());
 }
 
-/// Optimized download loop that uses a local TransferSession to minimize mutex acquisitions.
+/// One download step on a local TransferSession, which minimizes mutex acquisitions.
 ///
 /// This function runs the download phase with the session state kept outside the async mutex,
 /// only syncing back periodically or when the transfer completes/is cancelled.
-async fn run_optimized_download(
+async fn run_download(
     cmd_interface: &'static CmdInterface<'static>,
     transport: &mut MctpTransport,
     msg_buffer: &mut [u8],
@@ -311,7 +307,7 @@ async fn run_optimized_download(
         return Ok(false);
     }
 
-    // If transfer is complete, signal done (TransferComplete will be handled by fallback path)
+    // If transfer is complete, signal done (handle_initiator_msg sends TransferComplete)
     if session.complete {
         return Ok(true);
     }
