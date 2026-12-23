@@ -2399,6 +2399,7 @@ dependencies = [
  "caliptra-mcu-romtime",
  "caliptra-mcu-tock-veer",
  "caliptra-mcu-usb-common",
+ "caliptra-mcu-usb-driver",
  "capsules-core",
  "capsules-extra",
  "capsules-system",

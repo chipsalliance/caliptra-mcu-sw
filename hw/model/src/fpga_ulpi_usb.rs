@@ -16,8 +16,11 @@ const REG_STATUS: usize = 0x08 / 4;
 const REG_CMD: usize = 0x0C / 4;
 const REG_TIMEOUT: usize = 0x10 / 4;
 const REG_DIAG: usize = 0x14 / 4;
-const REG_TX_BUF_BASE: usize = 0x40 / 4;
-const REG_RX_BUF_BASE: usize = 0x80 / 4;
+const REG_XFER_INFO: usize = 0x18 / 4;
+const REG_TX_BUF_64_BASE: usize = 0x40 / 4;
+const REG_RX_BUF_64_BASE: usize = 0x80 / 4;
+const REG_TX_BUF_512_BASE: usize = 0x400 / 4;
+const REG_RX_BUF_512_BASE: usize = 0x600 / 4;
 
 const CTRL_VBUS_VALID: u32 = 1 << 0;
 const CTRL_AUTO_SOF_EN: u32 = 1 << 1;
@@ -35,6 +38,48 @@ const PID_NIB_NAK: u8 = 0xA;
 const PID_NIB_DATA0: u8 = 0x3;
 const PID_NIB_DATA1: u8 = 0xB;
 const PID_NIB_STALL: u8 = 0xE;
+
+/// EP0 and interrupt packet limit, and the Bulk limit of 64-byte host bitstreams.
+const PACKET_SIZE_64: usize = 64;
+
+/// Packet buffers of the internal ULPI host, selected by the loaded bitstream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PacketBuffers {
+    Bytes64,
+    Bytes512,
+}
+
+impl PacketBuffers {
+    /// `XFER_INFO[25:16]` holds the maximum packet size; 64-byte bitstreams read 0.
+    fn from_xfer_info(xfer_info: u32) -> Result<Self> {
+        match (xfer_info >> 16) & 0x3ff {
+            0 => Ok(Self::Bytes64),
+            512 => Ok(Self::Bytes512),
+            other => bail!("unsupported ULPI host maximum packet size {other}"),
+        }
+    }
+
+    fn max_packet_size(self) -> usize {
+        match self {
+            Self::Bytes64 => PACKET_SIZE_64,
+            Self::Bytes512 => 512,
+        }
+    }
+
+    fn tx_base(self) -> usize {
+        match self {
+            Self::Bytes64 => REG_TX_BUF_64_BASE,
+            Self::Bytes512 => REG_TX_BUF_512_BASE,
+        }
+    }
+
+    fn rx_base(self) -> usize {
+        match self {
+            Self::Bytes64 => REG_RX_BUF_64_BASE,
+            Self::Bytes512 => REG_RX_BUF_512_BASE,
+        }
+    }
+}
 
 /// A device STALL, distinct from a timeout or transport failure.
 #[derive(Debug)]
@@ -75,6 +120,7 @@ pub struct UlpiHostStatus {
     pub recovery_payload_available: bool,
     pub recovery_image_activated: bool,
     pub rx_pid: u8,
+    /// Saturates at 255; `XFER_INFO` holds the full length on 512-byte bitstreams.
     pub rx_len: usize,
     pub ulpi_func_ctrl: u8,
     pub hl_state: u8,
@@ -135,6 +181,7 @@ pub struct FpgaUlpiUsbHost {
     base: *mut u32,
     device_addr: u8,
     ocp_interface: u8,
+    buffers: PacketBuffers,
 }
 
 impl FpgaUlpiUsbHost {
@@ -146,16 +193,18 @@ impl FpgaUlpiUsbHost {
     /// serialize all access to the host engine, including other host handles.
     pub unsafe fn from_wrapper_ptr(wrapper_ptr: *mut u32) -> Result<Self> {
         let base = unsafe { wrapper_ptr.add(ULPI_HOST_WRAPPER_WORD_OFFSET) };
-        let host = Self {
+        let mut host = Self {
             base,
             device_addr: 0,
             ocp_interface: 0,
+            buffers: PacketBuffers::Bytes64,
         };
         let magic = host.magic();
         ensure!(
             magic == ULPI_HOST_MAGIC,
             "caliptra_fpga_ulpi_host magic mismatch at S_AXI_WRAPPER+0x4000: got 0x{magic:08x}, expected 0x{ULPI_HOST_MAGIC:08x}"
         );
+        host.buffers = PacketBuffers::from_xfer_info(host.read_reg(REG_XFER_INFO))?;
         Ok(host)
     }
 
@@ -179,6 +228,18 @@ impl FpgaUlpiUsbHost {
 
     pub fn diag(&self) -> UlpiHostDiag {
         UlpiHostDiag::from(self.read_reg(REG_DIAG))
+    }
+
+    /// Largest Bulk packet the loaded bitstream can transfer.
+    pub fn max_bulk_packet_size(&self) -> usize {
+        self.buffers.max_packet_size()
+    }
+
+    fn received_len(&self, status: &UlpiHostStatus) -> usize {
+        match self.buffers {
+            PacketBuffers::Bytes64 => status.rx_len,
+            PacketBuffers::Bytes512 => (self.read_reg(REG_XFER_INFO) & 0x3ff) as usize,
+        }
     }
 
     pub fn device_address(&self) -> u8 {
@@ -219,18 +280,18 @@ impl FpgaUlpiUsbHost {
     }
 
     fn write_tx_buf(&self, data: &[u8]) {
-        assert!(data.len() <= 64);
+        assert!(data.len() <= self.buffers.max_packet_size());
         for (idx, chunk) in data.chunks(4).enumerate() {
             let mut word = [0u8; 4];
             word[..chunk.len()].copy_from_slice(chunk);
-            self.write_reg(REG_TX_BUF_BASE + idx, u32::from_le_bytes(word));
+            self.write_reg(self.buffers.tx_base() + idx, u32::from_le_bytes(word));
         }
     }
 
     fn read_rx_buf(&self, out: &mut [u8], len: usize) {
-        let n = len.min(out.len()).min(64);
+        let n = len.min(out.len()).min(self.buffers.max_packet_size());
         for idx in 0..n.div_ceil(4) {
-            let bytes = self.read_reg(REG_RX_BUF_BASE + idx).to_le_bytes();
+            let bytes = self.read_reg(self.buffers.rx_base() + idx).to_le_bytes();
             let dst_start = idx * 4;
             let copy_len = (n - dst_start).min(4);
             out[dst_start..dst_start + copy_len].copy_from_slice(&bytes[..copy_len]);
@@ -242,7 +303,7 @@ impl FpgaUlpiUsbHost {
             | (u32::from(toggle) << 3)
             | (u32::from(addr & 0x7F) << 8)
             | (u32::from(endp & 0x0F) << 16)
-            | (((tx_len.min(64)) as u32) << 20)
+            | (((tx_len.min(512)) as u32) << 20)
     }
 
     fn exec_cmd(&self, cmd: u32, timeout: Duration) -> Result<UlpiHostStatus> {
@@ -441,6 +502,14 @@ impl FpgaUlpiUsbHost {
         self.write_packet(addr, 0, data, data1, step, timeout, false)
     }
 
+    fn packet_limit(&self, endpoint: u8, interrupt: bool) -> usize {
+        if endpoint == 0 || interrupt {
+            PACKET_SIZE_64
+        } else {
+            self.max_bulk_packet_size()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_packet<F: FnMut()>(
         &self,
@@ -452,9 +521,10 @@ impl FpgaUlpiUsbHost {
         timeout: Duration,
         interrupt: bool,
     ) -> Result<()> {
+        let limit = self.packet_limit(endpoint, interrupt);
         ensure!(
-            data.len() <= 64,
-            "Architecture-B packets are limited to 64 bytes"
+            data.len() <= limit,
+            "packets to endpoint {endpoint} are limited to {limit} bytes"
         );
         let transfer = if interrupt { "interrupt" } else { "bulk" };
         let retry_delay = if interrupt {
@@ -546,9 +616,10 @@ impl FpgaUlpiUsbHost {
         timeout: Duration,
         interrupt: bool,
     ) -> Result<usize> {
+        let limit = self.packet_limit(endpoint, interrupt);
         ensure!(
-            out.len() <= 64,
-            "Architecture-B packets are limited to 64 bytes"
+            out.len() <= limit,
+            "packets from endpoint {endpoint} are limited to {limit} bytes"
         );
         let transfer = if interrupt { "interrupt" } else { "bulk" };
         let retry_delay = if interrupt {
@@ -583,12 +654,13 @@ impl FpgaUlpiUsbHost {
                 status.rx_pid == if data1 { PID_NIB_DATA1 } else { PID_NIB_DATA0 },
                 "unexpected {transfer} IN PID/toggle: {status:?}"
             );
+            let length = self.received_len(&status);
             ensure!(
-                status.rx_len <= out.len(),
-                "{transfer} IN packet exceeds output buffer: {status:?}"
+                length <= out.len(),
+                "{transfer} IN packet of {length} bytes exceeds output buffer: {status:?}"
             );
-            self.read_rx_buf(out, status.rx_len);
-            return Ok(status.rx_len);
+            self.read_rx_buf(out, length);
+            return Ok(length);
         }
     }
 
