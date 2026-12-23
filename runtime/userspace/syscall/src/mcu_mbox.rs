@@ -3,10 +3,8 @@
 use crate::DefaultSyscalls;
 use caliptra_mcu_libtock_platform::{share, DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
-use core::{hint::black_box, marker::PhantomData, pin::pin};
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
+use core::{marker::PhantomData, pin::pin};
 
-static MCU_MBOX_MUTEX: Mutex<CriticalSectionRawMutex, u32> = Mutex::new(0);
 pub type CmdCode = u32;
 
 /// Represents the current status of the MCU mailbox.
@@ -33,6 +31,8 @@ impl From<MbxCmdStatus> for u32 {
     }
 }
 
+/// Not locked: each driver instance has one owner (the MCU mailbox service's transport).
+/// A second concurrent caller would replace the first one's upcall and buffer.
 pub struct McuMbox<S: Syscalls = DefaultSyscalls> {
     _syscall: PhantomData<S>,
     driver_num: u32,
@@ -87,7 +87,6 @@ impl<S: Syscalls> McuMbox<S> {
             return Err(ErrorCode::Invalid);
         }
 
-        let mutex = MCU_MBOX_MUTEX.lock().await;
         let sub = pin!(TockSubscribe::new());
         let rx_fut = share::scope::<(), _, _>(|_handle| {
             unsafe {
@@ -111,8 +110,6 @@ impl<S: Syscalls> McuMbox<S> {
 
         let (command, recv_len, axi_user) = rx_fut.await?;
 
-        black_box(*mutex); // Ensure the mutex is not optimized away
-
         Ok((command, recv_len as usize, axi_user))
     }
 
@@ -130,7 +127,6 @@ impl<S: Syscalls> McuMbox<S> {
             return Err(ErrorCode::Invalid);
         }
 
-        let mutex = MCU_MBOX_MUTEX.lock().await;
         let sub = pin!(TockSubscribe::new());
         let (_, _, _) = share::scope::<(), _, _>(|_handle| {
             unsafe {
@@ -152,8 +148,6 @@ impl<S: Syscalls> McuMbox<S> {
             Ok(sub)
         })?
         .await?;
-
-        black_box(*mutex);
 
         Ok(())
     }
