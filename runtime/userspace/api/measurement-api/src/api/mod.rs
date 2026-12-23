@@ -1072,7 +1072,7 @@ pub(super) async fn software_pcr_extend_digest<A: ScratchAlloc>(
 mod tests {
     extern crate std;
 
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use std::rc::Rc;
@@ -1096,6 +1096,10 @@ mod tests {
     use caliptra_mcu_libtock_unittest::{
         command_return, fake, DriverInfo, RoAllowBuffer, RwAllowBuffer,
     };
+    use mcu_caliptra_api::{
+        DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN, DPE_MAX_LEAF_CERT_SIZE, DPE_P384_DIGEST_SIZE,
+        DPE_P384_SIGNATURE_SIZE,
+    };
 
     static EVIDENCE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1109,10 +1113,17 @@ mod tests {
         }
     }
 
+    #[repr(align(4))]
+    struct AlignedExportCert(
+        [u8; DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN + DPE_MAX_LEAF_CERT_SIZE],
+    );
+
     struct TestMeasurementStore {
         driver_num: u32,
         target_fw_id: u32,
         records: RefCell<Vec<(u32, Vec<u8>)>>,
+        exported_cdis: RefCell<Vec<(u32, Vec<u8>)>>,
+        fail_next_exported_cdi_write: Cell<bool>,
         input: RefCell<RoAllowBuffer>,
         output: RefCell<RwAllowBuffer>,
     }
@@ -1123,6 +1134,44 @@ mod tests {
         }
 
         fn command(&self, command: u32, fw_id: u32, _: u32) -> CommandReturn {
+            if self.driver_num == DPE_HANDLE_STORE_DRIVER_NUM {
+                match command {
+                    8 => {
+                        let exported_cdis = self.exported_cdis.borrow();
+                        let Some((_, cdi)) = exported_cdis
+                            .iter()
+                            .find(|(stored_fw_id, _)| *stored_fw_id == fw_id)
+                        else {
+                            return command_return::failure(ErrorCode::Fail);
+                        };
+                        self.output.borrow_mut().copy_from_slice(cdi);
+                        return command_return::success();
+                    }
+                    9 => {
+                        if self.fail_next_exported_cdi_write.replace(false) {
+                            return command_return::failure(ErrorCode::Fail);
+                        }
+                        let cdi = self.input.borrow().to_vec();
+                        let mut exported_cdis = self.exported_cdis.borrow_mut();
+                        if let Some((_, existing)) = exported_cdis
+                            .iter_mut()
+                            .find(|(stored_fw_id, _)| *stored_fw_id == fw_id)
+                        {
+                            *existing = cdi;
+                        } else {
+                            exported_cdis.push((fw_id, cdi));
+                        }
+                        return command_return::success();
+                    }
+                    10 => {
+                        self.exported_cdis
+                            .borrow_mut()
+                            .retain(|(stored_fw_id, _)| *stored_fw_id != fw_id);
+                        return command_return::success();
+                    }
+                    _ => {}
+                }
+            }
             if command == 2 && self.driver_num == DPE_HANDLE_STORE_DRIVER_NUM {
                 let data = self.input.borrow().to_vec();
                 let mut records = self.records.borrow_mut();
@@ -1256,7 +1305,11 @@ mod tests {
         kernel: &fake::Kernel,
         target_fw_id: u32,
         measurements: &[read::MeasurementValue],
-    ) -> (Rc<TestMeasurementStore>, Rc<TestMeasurementStore>) {
+    ) -> (
+        Rc<TestMeasurementStore>,
+        Rc<TestMeasurementStore>,
+        Rc<fake::FakeMailboxDriver>,
+    ) {
         let topology = [
             (MCU_RT_FW_ID, None),
             (V_AUTH_KEY_ID, Some(MCU_RT_FW_ID)),
@@ -1285,6 +1338,8 @@ mod tests {
                     })
                     .collect(),
             ),
+            exported_cdis: RefCell::default(),
+            fail_next_exported_cdi_write: Cell::new(false),
             input: RefCell::default(),
             output: RefCell::default(),
         });
@@ -1307,6 +1362,8 @@ mod tests {
                     })
                     .collect(),
             ),
+            exported_cdis: RefCell::default(),
+            fail_next_exported_cdi_write: Cell::new(false),
             input: RefCell::default(),
             output: RefCell::default(),
         });
@@ -1342,7 +1399,41 @@ mod tests {
         kernel.add_driver(&dpe_store);
         kernel.add_driver(&pcr_store);
         kernel.add_driver(&mailbox);
-        (dpe_store, pcr_store)
+        (dpe_store, pcr_store, mailbox)
+    }
+
+    fn add_mailbox_success_response(
+        mailbox: &fake::FakeMailboxDriver,
+        command: [u8; 4],
+        payload: &[u8],
+    ) {
+        let mut response = std::vec![0u8; 8];
+        response.extend_from_slice(payload);
+        let checksum = mcu_caliptra_api::raw::mailbox_checksum(0, &response);
+        response[..4].copy_from_slice(&checksum.to_le_bytes());
+        mailbox.add_ready_response(u32::from_be_bytes(command), &response);
+    }
+
+    fn add_exported_cdi_derive_response(
+        mailbox: &fake::FakeMailboxDriver,
+        exported_cdi: &[u8; EXPORTED_CDI_SIZE],
+    ) {
+        const DPE_RESPONSE_HEADER_SIZE: usize = 12;
+        const DERIVE_RESPONSE_HEADER_SIZE: usize = 80;
+        let certificate = [0x55; 64];
+        let dpe_response_size =
+            DPE_RESPONSE_HEADER_SIZE + DERIVE_RESPONSE_HEADER_SIZE + certificate.len();
+        let mut payload = std::vec![0u8; 4];
+        payload[..4].copy_from_slice(&(dpe_response_size as u32).to_le_bytes());
+        payload.extend_from_slice(&0x4450_4552u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&mcu_caliptra_api::DPE_PROFILE_P384_SHA384.to_le_bytes());
+        payload.extend_from_slice(&[0x11; DPE_CONTEXT_HANDLE_SIZE]);
+        payload.extend_from_slice(&[0x22; DPE_CONTEXT_HANDLE_SIZE]);
+        payload.extend_from_slice(exported_cdi);
+        payload.extend_from_slice(&(certificate.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&certificate);
+        add_mailbox_success_response(mailbox, *b"DPEC", &payload);
     }
 
     /// Build a minimal valid manifest: no component entries, empty
@@ -1591,6 +1682,132 @@ mod tests {
             api.resolve_export_cdi_target_fw_id(Some(0x9999)),
             Err(MeasurementApiError::UnknownFwId)
         );
+    }
+
+    #[test]
+    fn export_cdi_and_stash_revoke_failure_enters_error_without_clearing_handle() {
+        use crate::attestation_manifest::ATTESTATION_FLAG_EXPORT_CDI_TARGET;
+
+        let _guard = EVIDENCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let kernel = fake::Kernel::new();
+        let bytes = valid_manifest_with_entries(&[(
+            0x1000,
+            ATTESTATION_FLAG_SOC_TCB_DPE | ATTESTATION_FLAG_EXPORT_CDI_TARGET,
+        )]);
+        let load_ids = [0x1000];
+        let mut api = MeasurementApi::<DefaultSyscalls>::new(&bytes, &load_ids).unwrap();
+        api.state = AttestationState::Active;
+        let (dpe_store, _, mailbox) = evidence_stores(&kernel, MCU_RT_FW_ID, &[]);
+        let existing_cdi = [0xA5; EXPORTED_CDI_SIZE];
+        dpe_store
+            .exported_cdis
+            .borrow_mut()
+            .push((0x1000, existing_cdi.to_vec()));
+        let existing_records = dpe_store.records.borrow().clone();
+        let existing_exported_cdis = dpe_store.exported_cdis.borrow().clone();
+        mailbox.add_failed_response(u32::from_be_bytes(*b"RVCH"));
+
+        let mut cert_out = AlignedExportCert(
+            [0; DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN + DPE_MAX_LEAF_CERT_SIZE],
+        );
+        assert_eq!(
+            run(api.export_cdi_and_stash(
+                &TestAlloc,
+                None,
+                DpeProfile::P384Sha384,
+                &mut cert_out.0
+            )),
+            Err(MeasurementApiError::DpeCommandFailed)
+        );
+        assert_eq!(api.attestation_state(), AttestationState::Error);
+        assert_eq!(*dpe_store.records.borrow(), existing_records);
+        assert_eq!(*dpe_store.exported_cdis.borrow(), existing_exported_cdis);
+    }
+
+    #[test]
+    fn export_cdi_and_stash_derive_failure_clears_old_handle_and_keeps_api_active() {
+        use crate::attestation_manifest::ATTESTATION_FLAG_EXPORT_CDI_TARGET;
+
+        let _guard = EVIDENCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let kernel = fake::Kernel::new();
+        let bytes = valid_manifest_with_entries(&[(
+            0x1000,
+            ATTESTATION_FLAG_SOC_TCB_DPE | ATTESTATION_FLAG_EXPORT_CDI_TARGET,
+        )]);
+        let load_ids = [0x1000];
+        let mut api = MeasurementApi::<DefaultSyscalls>::new(&bytes, &load_ids).unwrap();
+        api.state = AttestationState::Active;
+        let (dpe_store, _, mailbox) = evidence_stores(&kernel, MCU_RT_FW_ID, &[]);
+        dpe_store
+            .exported_cdis
+            .borrow_mut()
+            .push((0x1000, [0xA5; EXPORTED_CDI_SIZE].to_vec()));
+        add_mailbox_success_response(&mailbox, *b"RVCH", &[]);
+        mailbox.add_failed_response(u32::from_be_bytes(*b"DPEC"));
+
+        let mut cert_out = AlignedExportCert(
+            [0; DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN + DPE_MAX_LEAF_CERT_SIZE],
+        );
+        assert_eq!(
+            run(api.export_cdi_and_stash(
+                &TestAlloc,
+                None,
+                DpeProfile::P384Sha384,
+                &mut cert_out.0
+            )),
+            Err(MeasurementApiError::DpeCommandFailed)
+        );
+        assert_eq!(api.attestation_state(), AttestationState::Active);
+        assert!(dpe_store.exported_cdis.borrow().is_empty());
+
+        let mut cdi_out = [0; EXPORTED_CDI_SIZE];
+        assert_eq!(
+            api.read_exported_cdi(None, &mut cdi_out),
+            Err(MeasurementApiError::ExportedCdiNotDerived)
+        );
+        let mut signature = [0; DPE_P384_SIGNATURE_SIZE];
+        assert_eq!(
+            run(api.sign_with_exported_cdi(
+                &TestAlloc,
+                None,
+                ExportedCdiSigningInput::EccP384Digest(&[0; DPE_P384_DIGEST_SIZE]),
+                &mut signature
+            )),
+            Err(MeasurementApiError::ExportedCdiNotDerived)
+        );
+    }
+
+    #[test]
+    fn export_cdi_and_stash_store_write_failure_enters_error() {
+        use crate::attestation_manifest::ATTESTATION_FLAG_EXPORT_CDI_TARGET;
+
+        let _guard = EVIDENCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let kernel = fake::Kernel::new();
+        let bytes = valid_manifest_with_entries(&[(
+            0x1000,
+            ATTESTATION_FLAG_SOC_TCB_DPE | ATTESTATION_FLAG_EXPORT_CDI_TARGET,
+        )]);
+        let load_ids = [0x1000];
+        let mut api = MeasurementApi::<DefaultSyscalls>::new(&bytes, &load_ids).unwrap();
+        api.state = AttestationState::Active;
+        let (dpe_store, _, mailbox) = evidence_stores(&kernel, MCU_RT_FW_ID, &[]);
+        dpe_store.fail_next_exported_cdi_write.set(true);
+        add_exported_cdi_derive_response(&mailbox, &[0xA5; EXPORTED_CDI_SIZE]);
+
+        let mut cert_out = AlignedExportCert(
+            [0; DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN + DPE_MAX_LEAF_CERT_SIZE],
+        );
+        assert_eq!(
+            run(api.export_cdi_and_stash(
+                &TestAlloc,
+                None,
+                DpeProfile::P384Sha384,
+                &mut cert_out.0
+            )),
+            Err(MeasurementApiError::StoreFailed)
+        );
+        assert_eq!(api.attestation_state(), AttestationState::Error);
+        assert!(dpe_store.exported_cdis.borrow().is_empty());
     }
 
     #[test]
@@ -1880,7 +2097,7 @@ mod tests {
                 api.validate_and_set_owner_policy(&policy).unwrap();
                 api.state = AttestationState::Active;
                 let expected: Vec<_> = evidence_measurements().into_iter().skip(3).collect();
-                let (dpe_store, pcr_store) = evidence_stores(&kernel, MCU_RT_FW_ID, &expected);
+                let (dpe_store, pcr_store, _) = evidence_stores(&kernel, MCU_RT_FW_ID, &expected);
                 let store = if fw_id == 0x10001 {
                     &pcr_store
                 } else {
@@ -1954,6 +2171,8 @@ mod tests {
             driver_num: DPE_HANDLE_STORE_DRIVER_NUM,
             target_fw_id: MCU_RT_FW_ID,
             records: RefCell::new(std::vec![(MCU_RT_FW_ID, root.to_bytes().to_vec())]),
+            exported_cdis: RefCell::default(),
+            fail_next_exported_cdi_write: Cell::new(false),
             input: RefCell::default(),
             output: RefCell::default(),
         });

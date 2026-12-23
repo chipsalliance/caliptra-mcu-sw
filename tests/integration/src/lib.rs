@@ -673,6 +673,24 @@ mod test {
     }
 
     pub fn build_test_binaries(params: &TestParams) -> TestBinaries {
+        let rom_feature = params
+            .rom_feature
+            .or(params.feature.filter(|_| params.rom_only));
+        // Lazy ROM initialization can acquire the build lock itself.
+        let manifest_rom =
+            (params.firmware_prefix.is_some() && params.rom_feature.is_none()).then(|| {
+                if params.fw_manifest_dot_hitless {
+                    LazyLock::force(&ROM_FW_MANIFEST_DOT_HITLESS)
+                } else {
+                    LazyLock::force(&ROM_FW_MANIFEST_DOT)
+                }
+            });
+        if manifest_rom.is_none() && rom_feature.is_none() {
+            LazyLock::force(&ROM);
+        }
+        let lock = build_lock();
+        let profile_env = std::env::var("MCU_TEST_PROFILE").ok();
+
         // Get MCU runtime: prefer an explicit override, then prebuilt for the
         // requested feature, and fall back to compilation.
         let mcu_runtime_path = if let Some(runtime_bytes) = params.custom_mcu_runtime.as_ref() {
@@ -699,14 +717,14 @@ mod test {
                 std::fs::write(&path, &bytes).expect("Failed to write prebuilt runtime to file");
                 path
             } else if params.rom_only {
-                compile_runtime(None, false)
+                build_runtime(&lock, None, false, profile_env.as_deref())
             } else {
-                compile_runtime(params.feature, false)
+                build_runtime(&lock, params.feature, false, profile_env.as_deref())
             }
         } else if params.rom_only {
-            compile_runtime(None, false)
+            build_runtime(&lock, None, false, profile_env.as_deref())
         } else {
-            compile_runtime_with_profile(params.feature, params.example_app, params.profile)
+            build_runtime(&lock, params.feature, params.example_app, params.profile)
         };
 
         // When a firmware prefix is provided, create a modified binary that
@@ -798,16 +816,10 @@ mod test {
         )
         .unwrap();
 
-        let mcu_rom = if params.firmware_prefix.is_some() && params.rom_feature.is_none() {
-            if params.fw_manifest_dot_hitless {
-                ROM_FW_MANIFEST_DOT_HITLESS.clone()
-            } else {
-                ROM_FW_MANIFEST_DOT.clone()
-            }
-        } else if let Some(f) = params.rom_feature {
-            std::fs::read(compile_rom(f)).unwrap()
-        } else if params.rom_only && params.feature.is_some() {
-            std::fs::read(compile_rom(params.feature.unwrap())).unwrap()
+        let mcu_rom = if let Some(rom) = manifest_rom {
+            rom.clone()
+        } else if let Some(feature) = rom_feature {
+            std::fs::read(build_rom(&lock, feature, &[], false)).unwrap()
         } else {
             std::fs::read(ROM.to_path_buf()).unwrap()
         };
