@@ -1259,11 +1259,9 @@ pub trait StagingMemory: core::fmt::Debug + Send + Sync {
     async fn image_valid(&self, img_sz: usize) -> Result<(), ErrorCode>;
     fn size(&self) -> usize;
 
-    /// AXI address at which Caliptra's DMA reads the same bytes that `read()`
-    /// returns from offset 0, or `None` to hash staged images with `CM_SHA`.
-    /// Caliptra's DMA must be able to burst-read all of `size()` within its
-    /// command watchdog. Return `Some` only if the running Caliptra runtime
-    /// implements `CM_SHA_DMA`: verification does not fall back to `CM_SHA`.
+    /// Caliptra's AXI address of staging offset 0, used to hash staged images with
+    /// `CM_SHA_DMA`; `None` (the default) keeps `CM_SHA`. Return `Some` only if the
+    /// running Caliptra runtime supports `CM_SHA_DMA`: failures are not retried with `CM_SHA`.
     fn caliptra_axi_base(&self) -> Option<u64> {
         None
     }

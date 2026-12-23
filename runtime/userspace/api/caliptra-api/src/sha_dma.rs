@@ -39,8 +39,8 @@ const REQ_LEN: usize = size_of::<ShaDmaWireReq>();
 const RESP_HEADER_LEN: usize = size_of::<ShaDmaWireRespHeader>();
 const RESP_MAX_LEN: usize = RESP_HEADER_LEN + HashAlgo::Sha512.hash_size();
 
-// Sizes of caliptra-sw CmShaDmaReq and its var-size response header. The 2.1 Core pin
-// has no CM_SHA_DMA, so these are checked here rather than against its types.
+// Sizes of caliptra-sw CmShaDmaReq and its var-size response header, checked here
+// because not every supported Core defines those types.
 const _: () = assert!(REQ_LEN == 24);
 const _: () = assert!(RESP_HEADER_LEN == 12);
 
