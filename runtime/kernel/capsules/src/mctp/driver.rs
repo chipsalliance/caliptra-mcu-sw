@@ -365,80 +365,88 @@ impl<'a> MCTPDriver<'a> {
         }
     }
 
+    /// Copies a received message to the first app waiting for it and schedules its upcall.
+    /// Returns false if no app took the message.
+    #[inline(never)]
+    fn deliver(
+        &self,
+        src_eid: u8,
+        msg_type: u8,
+        msg_tag: u8,
+        msg_payload: &[u8],
+        msg_len: usize,
+        recv_time: u32,
+    ) -> bool {
+        let mut delivered = false;
+
+        self.apps.each(|_, app, kernel_data| {
+            if delivered {
+                return;
+            }
+
+            // Determine which operation matches the received message
+            let is_request = if self.pending_rx_request(app, msg_tag, src_eid) {
+                true
+            } else if self.pending_rx_response(app, msg_tag, src_eid) {
+                false
+            } else {
+                return; // No matching pending operation for this app
+            };
+
+            let rw_buffer = if is_request {
+                rw_allow::READ_REQUEST
+            } else {
+                rw_allow::READ_RESPONSE
+            };
+
+            // Copy the message payload to the process buffer
+            let res = kernel_data
+                .get_readwrite_processbuffer(rw_buffer)
+                .and_then(|read| {
+                    read.mut_enter(|rmsg_payload| {
+                        let destination = rmsg_payload.get(..msg_len).ok_or(ErrorCode::SIZE)?;
+                        let payload = msg_payload.get(..msg_len).ok_or(ErrorCode::SIZE)?;
+                        destination.copy_from_slice_or_err(payload)
+                    })
+                })
+                .unwrap_or(Err(ErrorCode::NOMEM));
+
+            // Schedule the upcall if the message payload is copied successfully
+            if res.is_ok() {
+                let subscribe_num = if is_request {
+                    app.pending_rx_request = None;
+                    upcall::RECEIVED_REQUEST
+                } else {
+                    app.pending_rx_response = None;
+                    upcall::RECEIVED_RESPONSE
+                };
+
+                let msg_info =
+                    ((src_eid as usize) << 16) | ((msg_type as usize) << 8) | (msg_tag as usize);
+                if let Err(e) = kernel_data
+                    .schedule_upcall(subscribe_num, (msg_len, recv_time as usize, msg_info))
+                {
+                    capsule_error!("MCTP", "receive upcall schedule failed: 0x{:x}", e as u32);
+                } else {
+                    delivered = true;
+                }
+            }
+        });
+        delivered
+    }
+
     /// Deliver buffered rx message to waiting application
     fn deliver_buffered_message(&self) {
         if let Some(buffered_msg) = self.buffered_message.take() {
             if let Some(rx_buf) = self.kernel_rx_buf.take() {
-                // Find the app that matches this buffered message
-                self.apps.each(|_, app, kernel_data| {
-                    // Check if this buffered message matches a pending request or response
-                    let rw_buffer: usize;
-                    let rx_request: bool;
-
-                    let request_match = app
-                        .pending_rx_request
-                        .as_ref()
-                        .is_some_and(|req_ctx| buffered_msg.matches_pending_operation(req_ctx));
-                    let response_match = app
-                        .pending_rx_response
-                        .as_ref()
-                        .is_some_and(|rsp_ctx| buffered_msg.matches_pending_operation(rsp_ctx));
-
-                    if request_match {
-                        rw_buffer = rw_allow::READ_REQUEST;
-                        rx_request = true;
-                    } else if response_match {
-                        rw_buffer = rw_allow::READ_RESPONSE;
-                        rx_request = false;
-                    } else {
-                        return; // No match, continue to next app
-                    }
-
-                    // Copy the buffered message to the process buffer
-                    let res = kernel_data
-                        .get_readwrite_processbuffer(rw_buffer)
-                        .and_then(|read| {
-                            read.mut_enter(|rmsg_payload| {
-                                let destination = rmsg_payload
-                                    .get(..buffered_msg.msg_len)
-                                    .ok_or(ErrorCode::SIZE)?;
-                                let payload =
-                                    rx_buf.get(..buffered_msg.msg_len).ok_or(ErrorCode::SIZE)?;
-                                destination.copy_from_slice_or_err(payload)
-                            })
-                        })
-                        .unwrap_or(Err(ErrorCode::NOMEM));
-
-                    // Schedule the upcall if the message payload is copied successfully
-                    if res.is_ok() {
-                        let subscribe_num = if rx_request {
-                            app.pending_rx_request = None;
-                            upcall::RECEIVED_REQUEST
-                        } else {
-                            app.pending_rx_response = None;
-                            upcall::RECEIVED_RESPONSE
-                        };
-
-                        let msg_info = ((buffered_msg.op_context.peer_eid as usize) << 16)
-                            | ((buffered_msg.msg_type as usize) << 8)
-                            | (buffered_msg.op_context.msg_tag as usize);
-
-                        if let Err(e) = kernel_data.schedule_upcall(
-                            subscribe_num,
-                            (
-                                buffered_msg.msg_len,
-                                buffered_msg.recv_time as usize,
-                                msg_info,
-                            ),
-                        ) {
-                            capsule_error!(
-                                "MCTP",
-                                "deliver_buffered_message upcall schedule failed: 0x{:08x}",
-                                e as u32
-                            );
-                        }
-                    }
-                });
+                self.deliver(
+                    buffered_msg.op_context.peer_eid,
+                    buffered_msg.msg_type,
+                    buffered_msg.op_context.msg_tag,
+                    rx_buf,
+                    buffered_msg.msg_len,
+                    buffered_msg.recv_time,
+                );
 
                 // Restore the rx buffer
                 self.kernel_rx_buf.replace(rx_buf);
@@ -638,61 +646,8 @@ impl MCTPRxClient for MCTPDriver<'_> {
             return;
         }
 
-        let mut rx_upcall_scheduled = false;
-
-        self.apps.each(|_, app, kernel_data| {
-            if rx_upcall_scheduled {
-                return;
-            }
-
-            // Determine which operation matches the received message
-            let is_request = if self.pending_rx_request(app, msg_tag, src_eid) {
-                true
-            } else if self.pending_rx_response(app, msg_tag, src_eid) {
-                false
-            } else {
-                return; // No matching pending operation for this app
-            };
-
-            let rw_buffer = if is_request {
-                rw_allow::READ_REQUEST
-            } else {
-                rw_allow::READ_RESPONSE
-            };
-
-            // Copy the message payload to the process buffer
-            let res = kernel_data
-                .get_readwrite_processbuffer(rw_buffer)
-                .and_then(|read| {
-                    read.mut_enter(|rmsg_payload| {
-                        let destination = rmsg_payload.get(..msg_len).ok_or(ErrorCode::SIZE)?;
-                        let payload = msg_payload.get(..msg_len).ok_or(ErrorCode::SIZE)?;
-                        destination.copy_from_slice_or_err(payload)
-                    })
-                })
-                .unwrap_or(Err(ErrorCode::NOMEM));
-
-            // Schedule the upcall if the message payload is copied successfully
-            if res.is_ok() {
-                let subscribe_num = if is_request {
-                    app.pending_rx_request = None;
-                    upcall::RECEIVED_REQUEST
-                } else {
-                    app.pending_rx_response = None;
-                    upcall::RECEIVED_RESPONSE
-                };
-
-                let msg_info =
-                    ((src_eid as usize) << 16) | ((msg_type as usize) << 8) | (msg_tag as usize);
-                if let Err(e) = kernel_data
-                    .schedule_upcall(subscribe_num, (msg_len, recv_time as usize, msg_info))
-                {
-                    capsule_error!("MCTP", "receive upcall schedule failed: 0x{:x}", e as u32);
-                } else {
-                    rx_upcall_scheduled = true;
-                }
-            }
-        });
+        let rx_upcall_scheduled =
+            self.deliver(src_eid, msg_type, msg_tag, msg_payload, msg_len, recv_time);
 
         // If no application was waiting for this message at the moment, buffer it
         if !rx_upcall_scheduled {
