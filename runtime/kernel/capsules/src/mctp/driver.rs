@@ -572,13 +572,6 @@ impl MCTPTxClient for MCTPDriver<'_> {
         result: Result<(), ErrorCode>,
         _msg_payload: SubSliceMut<'static, u8>,
     ) {
-        if self.msg_type as u8 != msg_type {
-            panic!(
-                "[MCTP-CAPSULE]::send_done received for msg_type {} that does not match driver msg type {}",
-                msg_type, self.msg_type as u8
-            );
-        }
-
         let process_id = match self.current_app.get() {
             Some(process_id) => process_id,
             None => {
@@ -640,11 +633,9 @@ impl MCTPRxClient for MCTPDriver<'_> {
         msg_len: usize,
         recv_time: u32,
     ) {
+        // The rx state only reassembles this driver's message type.
         if self.msg_type as u8 != msg_type {
-            panic!(
-                "[MCTP-CAPSULE]::receive received for msg_type {} that does not match driver msg type {}",
-                msg_type, self.msg_type as u8
-            );
+            return;
         }
 
         let mut rx_upcall_scheduled = false;

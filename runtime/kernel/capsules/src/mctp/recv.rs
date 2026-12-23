@@ -456,19 +456,12 @@ impl<'a> MCTPRxState<'a> {
                 return;
             }
 
-            self.msg_payload
-                .map(|msg_payload| {
-                    msg_payload[offset..end_offset].copy_from_slice(pkt_payload);
-                    msg_terminus.msg_size = end_offset;
-                    msg_terminus.pkt_seq = mctp_hdr.next_pkt_seq();
-                    self.msg_terminus.replace(msg_terminus);
-                })
-                .unwrap_or_else(|| {
-                    // This should never happen
-                    panic!(
-                        "MuxMCTPDriver - No msg buffer in receive next. This should never happen."
-                    );
-                });
+            self.msg_payload.map(|msg_payload| {
+                msg_payload[offset..end_offset].copy_from_slice(pkt_payload);
+                msg_terminus.msg_size = end_offset;
+                msg_terminus.pkt_seq = mctp_hdr.next_pkt_seq();
+                self.msg_terminus.replace(msg_terminus);
+            });
 
             if mctp_hdr.eom() == 1 {
                 self.end_receive(recv_time);
@@ -485,25 +478,18 @@ impl<'a> MCTPRxState<'a> {
             } else {
                 msg_terminus.msg_tag & MCTP_TAG_MASK
             };
-            self.client
-                .map(|client| {
-                    self.msg_payload.map(|msg_payload| {
-                        client.receive(
-                            msg_terminus.source_eid,
-                            msg_terminus.msg_type,
-                            msg_tag,
-                            msg_payload,
-                            msg_terminus.msg_size,
-                            recv_time,
-                        );
-                    });
-                })
-                .unwrap_or_else(|| {
-                    // This should never happen
-                    panic!(
-                        "MuxMCTPDriver - No msg buffer in end receive. This should never happen."
+            self.client.map(|client| {
+                self.msg_payload.map(|msg_payload| {
+                    client.receive(
+                        msg_terminus.source_eid,
+                        msg_terminus.msg_type,
+                        msg_tag,
+                        msg_payload,
+                        msg_terminus.msg_size,
+                        recv_time,
                     );
                 });
+            });
         }
     }
 
@@ -540,25 +526,20 @@ impl<'a> MCTPRxState<'a> {
             return;
         }
 
-        self.msg_payload
-            .map(|msg_payload| {
-                msg_payload[..pkt_payload.len()].copy_from_slice(pkt_payload);
+        self.msg_payload.map(|msg_payload| {
+            msg_payload[..pkt_payload.len()].copy_from_slice(pkt_payload);
 
-                let msg_terminus = MsgTerminus {
-                    msg_type: msg_type as u8,
-                    msg_tag: mctp_hdr.msg_tag(),
-                    source_eid: mctp_hdr.src_eid(),
-                    tag_owner: mctp_hdr.tag_owner(),
-                    start_payload_len: pkt_payload_len,
-                    pkt_seq: mctp_hdr.next_pkt_seq(),
-                    msg_size: pkt_payload_len,
-                };
-                self.msg_terminus.replace(msg_terminus);
-            })
-            .unwrap_or_else(|| {
-                // This should never happen
-                panic!("MuxMCTPDriver - Received first packet without buffer. This should never happen.");
-            });
+            let msg_terminus = MsgTerminus {
+                msg_type: msg_type as u8,
+                msg_tag: mctp_hdr.msg_tag(),
+                source_eid: mctp_hdr.src_eid(),
+                tag_owner: mctp_hdr.tag_owner(),
+                start_payload_len: pkt_payload_len,
+                pkt_seq: mctp_hdr.next_pkt_seq(),
+                msg_size: pkt_payload_len,
+            };
+            self.msg_terminus.replace(msg_terminus);
+        });
 
         // Single packet message
         if mctp_hdr.eom() == 1 {
