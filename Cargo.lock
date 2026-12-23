@@ -5440,6 +5440,7 @@ dependencies = [
  "caliptra-mcu-libtock_platform",
  "caliptra-mcu-libtock_unittest",
  "caliptra-mcu-libtockasync",
+ "caliptra-mcu-otp-digest",
  "caliptra-mcu-pldm-common",
  "caliptra-mcu-pldm-lib",
  "caliptra-mcu-registers-generated",
