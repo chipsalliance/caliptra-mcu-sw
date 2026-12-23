@@ -80,7 +80,7 @@ pub struct FlashImageLoader<'a, T: DmaTransfer> {
 pub struct PldmImageLoader<'a, D: DMAMapping + 'static> {
     mailbox: Mailbox,
     spawner: Spawner,
-    params: &'a PldmFirmwareDeviceParams<'a>,
+    params: &'a PldmFirmwareDeviceParams<'static>,
     dma_mapping: &'static D,
 }
 
@@ -200,7 +200,7 @@ impl<T: DmaTransfer> FlashImageLoader<'_, T> {
 
 impl<'a, D: DMAMapping + 'static> PldmImageLoader<'a, D> {
     pub fn new(
-        params: &'a PldmFirmwareDeviceParams,
+        params: &'a PldmFirmwareDeviceParams<'static>,
         spawner: Spawner,
         dma_mapping: &'static D,
     ) -> Self {

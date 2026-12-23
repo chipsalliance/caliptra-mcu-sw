@@ -90,7 +90,14 @@ impl<'a> PldmService<'a> {
         }
     }
 
-    pub async fn start(&mut self) -> Result<(), PldmServiceError> {
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+// The spawned tasks keep using the command interface, so the service must be 'static.
+impl PldmService<'static> {
+    pub fn start(&'static self) -> Result<(), PldmServiceError> {
         if self.running.load(Ordering::SeqCst) {
             return Err(PldmServiceError::StartError);
         }
@@ -100,8 +107,7 @@ impl<'a> PldmService<'a> {
         self.stopped_signal.reset();
         self.running.store(true, Ordering::SeqCst);
 
-        let cmd_interface: &'static CmdInterface<'static> =
-            unsafe { core::mem::transmute(&self.cmd_interface) };
+        let cmd_interface = &self.cmd_interface;
 
         self.spawner
             .spawn(pldm_responder_task(
@@ -120,10 +126,6 @@ impl<'a> PldmService<'a> {
             ))
             .unwrap();
         Ok(())
-    }
-
-    pub fn stop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
     }
 }
 

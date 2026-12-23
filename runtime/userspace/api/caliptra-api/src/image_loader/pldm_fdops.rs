@@ -24,18 +24,19 @@ use caliptra_mcu_pldm_lib::errors as pldm_errors;
 use caliptra_mcu_pldm_lib::firmware_device::fd_ops::{ComponentOperation, FdOps};
 use mcu_error::McuResult;
 
-pub struct StreamingFdOps<'a, D: DMAMapping> {
+// Not generic over the DMA mapping, so the PLDM tasks can use it from a static.
+pub struct StreamingFdOps<'a> {
     descriptors: &'a [Descriptor],
     fw_params: &'a FirmwareParameters,
-    dma_mapping: &'a D,
+    dma_mapping: &'a dyn DMAMapping,
 }
 
-impl<'a, D: DMAMapping> StreamingFdOps<'a, D> {
+impl<'a> StreamingFdOps<'a> {
     /// Creates a new instance of the StreamingFdOps.
     pub const fn new(
         descriptors: &'a [Descriptor],
         fw_params: &'a FirmwareParameters,
-        dma_mapping: &'a D,
+        dma_mapping: &'a dyn DMAMapping,
     ) -> Self {
         Self {
             descriptors,
@@ -49,7 +50,7 @@ impl<'a, D: DMAMapping> StreamingFdOps<'a, D> {
         load_address: AXIAddr,
         offset: usize,
         data: &[u8],
-        dma_mapping: &impl DMAMapping,
+        dma_mapping: &dyn DMAMapping,
     ) -> McuResult<()> {
         let dma_syscall: DMASyscall = DMASyscall::new();
         let source_address = dma_mapping
@@ -136,7 +137,7 @@ impl<'a, D: DMAMapping> StreamingFdOps<'a, D> {
 }
 
 #[async_trait(?Send)]
-impl<D: DMAMapping> FdOps for StreamingFdOps<'_, D> {
+impl FdOps for StreamingFdOps<'_> {
     fn get_device_identifiers(&self, device_identifiers: &mut [Descriptor]) -> McuResult<usize> {
         self.descriptors
             .iter()

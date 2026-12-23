@@ -15,10 +15,10 @@ use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyR
 use caliptra_mcu_pldm_common::protocol::firmware_update::Descriptor;
 use caliptra_mcu_pldm_lib::config::DEFAULT_FD_T1_TIMEOUT;
 use caliptra_mcu_pldm_lib::daemon::PldmService;
-use caliptra_mcu_pldm_lib::firmware_device::fd_ops::FdOps;
 use caliptra_mcu_pldm_lib::timer::AsyncAlarm;
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::once_lock::OnceLock;
 use embassy_sync::signal::Signal;
 
 pub static FW_UPDATE_TASK_YIELD: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -26,11 +26,10 @@ pub static PLDM_DAEMON_TASK_YIELD: Signal<CriticalSectionRawMutex, ()> = Signal:
 pub(super) static APPLY_COMPLETE_REPORTED: Signal<CriticalSectionRawMutex, Result<(), ErrorCode>> =
     Signal::new();
 
-#[embassy_executor::task]
-async fn pldm_service_task(pldm_ops: &'static dyn FdOps, spawner: Spawner) {
-    let mut pldm_service_init: PldmService = PldmService::init(pldm_ops, spawner);
-    pldm_service_init.start().await.unwrap();
-}
+// The PLDM tasks keep using these after initialize_pldm returns. PldmService is not Sync,
+// which is fine because the app runs all its tasks on one thread.
+static UPDATE_FD_OPS: UpdateFdOps = UpdateFdOps::new();
+static PLDM_SERVICE: OnceLock<PldmService<'static>> = OnceLock::new();
 
 pub async fn initialize_pldm(
     spawner: Spawner,
@@ -51,10 +50,6 @@ pub async fn initialize_pldm(
         if descriptors.is_empty() {
             panic!("PLDM descriptors cannot be empty");
         }
-        let mut update_fd_ops: UpdateFdOps = UpdateFdOps::new();
-        let static_update_fd_ops: &'static mut UpdateFdOps =
-            unsafe { core::mem::transmute(&mut update_fd_ops) };
-
         PLDM_STATE.lock(|state| {
             let mut state = state.borrow_mut();
             *state = State::DownloadingImage;
@@ -71,9 +66,14 @@ pub async fn initialize_pldm(
             ctx.staging_memory = Some(staging_memory);
         });
 
-        spawner
-            .spawn(pldm_service_task(static_update_fd_ops, spawner))
-            .unwrap();
+        PLDM_SERVICE
+            .get_or_init(|| PldmService::init(&UPDATE_FD_OPS, spawner))
+            .start()
+            .map_err(|_| {
+                // Let a later call try again instead of waiting on a service that never ran.
+                PLDM_STATE.lock(|state| *state.borrow_mut() = State::NotRunning);
+                ErrorCode::Fail
+            })?;
     }
     Ok(())
 }

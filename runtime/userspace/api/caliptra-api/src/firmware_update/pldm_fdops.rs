@@ -29,7 +29,7 @@ pub struct UpdateFdOps {}
 
 impl UpdateFdOps {
     /// Creates a new instance of the UpdateFdOps.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {}
     }
 
