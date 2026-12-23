@@ -8,16 +8,12 @@ use caliptra_mcu_pldm_common::codec::PldmCodec;
 use caliptra_mcu_pldm_common::message::firmware_update::activate_fw::{
     ActivateFirmwareRequest, ActivateFirmwareResponse,
 };
-use caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::{
-    FirmwareParameters, GetFirmwareParametersRequest, GetFirmwareParametersResponse,
-};
+use caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::GetFirmwareParametersRequest;
 use caliptra_mcu_pldm_common::message::firmware_update::get_status::ProgressPercent;
 use caliptra_mcu_pldm_common::message::firmware_update::pass_component::{
     PassComponentTableRequest, PassComponentTableResponse,
 };
-use caliptra_mcu_pldm_common::message::firmware_update::query_devid::{
-    QueryDeviceIdentifiersRequest, QueryDeviceIdentifiersResponse,
-};
+use caliptra_mcu_pldm_common::message::firmware_update::query_devid::QueryDeviceIdentifiersRequest;
 use caliptra_mcu_pldm_common::message::firmware_update::request_cancel::{
     CancelUpdateComponentRequest, CancelUpdateComponentResponse, CancelUpdateRequest,
     CancelUpdateResponse,
@@ -44,12 +40,13 @@ use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::{
     VerifyCompleteRequest, VerifyResult,
 };
 use caliptra_mcu_pldm_common::protocol::base::{
-    PldmBaseCompletionCode, PldmMsgHeader, PldmMsgType, TransferRespFlag,
+    PldmBaseCompletionCode, PldmFailureResponse, PldmMsgHeader, PldmMsgType, PldmSupportedType,
+    TransferRespFlag, PLDM_MSG_HEADER_LEN,
 };
 use caliptra_mcu_pldm_common::protocol::firmware_update::{
     ComponentActivationMethods, ComponentCompatibilityResponse, ComponentCompatibilityResponseCode,
-    ComponentResponse, ComponentResponseCode, Descriptor, FirmwareDeviceState, FwUpdateCmd,
-    FwUpdateCompletionCode, PldmFirmwareString, UpdateOptionFlags, MAX_DESCRIPTORS_COUNT,
+    ComponentResponse, ComponentResponseCode, FirmwareDeviceState, FwUpdateCmd,
+    FwUpdateCompletionCode, PldmFirmwareString, UpdateOptionFlags,
     PLDM_FWUP_BASELINE_TRANSFER_SIZE,
 };
 use caliptra_mcu_pldm_common::util::fw_component::FirmwareComponent;
@@ -58,6 +55,38 @@ use crate::firmware_device::fd_internal::{
     ApplyState, DownloadState, InitiatorModeState, VerifyState,
 };
 use crate::firmware_device::transfer_session::CancellationFlag;
+
+// The FD writes the QueryDeviceIdentifiers and GetFirmwareParameters bodies after the
+// header and completion code.
+const FD_RSP_BODY_OFFSET: usize = core::mem::size_of::<PldmFailureResponse>();
+
+// A success header before the body that `fill` writes, InvalidLength when the body does not fit.
+fn identity_rsp(
+    payload: &mut [u8],
+    req_hdr: PldmMsgHeader<[u8; PLDM_MSG_HEADER_LEN]>,
+    fill: impl FnOnce(&mut [u8]) -> McuResult<usize>,
+) -> McuResult<usize> {
+    let body_len = payload
+        .get_mut(FD_RSP_BODY_OFFSET..)
+        .ok_or(errors::BUFFER_TOO_SMALL)
+        .and_then(fill);
+    match body_len {
+        Ok(body_len) => {
+            let hdr = PldmFailureResponse::new(
+                req_hdr.instance_id(),
+                PldmSupportedType::FwUpdate,
+                req_hdr.cmd_code(),
+                PldmBaseCompletionCode::Success as u8,
+            );
+            let len = hdr.encode(payload).map_err(|_| errors::CODEC_ERROR)?;
+            Ok(len + body_len)
+        }
+        Err(e) if e == errors::BUFFER_TOO_SMALL => {
+            generate_failure_response(payload, PldmBaseCompletionCode::InvalidLength as u8)
+        }
+        Err(_) => Err(errors::FD_OPS_ERROR),
+    }
+}
 
 pub struct FirmwareDeviceContext<'a> {
     ops: &'a dyn FdOps,
@@ -91,58 +120,18 @@ impl<'a> FirmwareDeviceContext<'a> {
     }
 
     pub async fn query_devid_rsp(&self, payload: &mut [u8]) -> McuResult<usize> {
-        // Decode the request message
         let req =
             QueryDeviceIdentifiersRequest::decode(payload).map_err(|_| errors::CODEC_ERROR)?;
-
-        let mut device_identifiers: [Descriptor; MAX_DESCRIPTORS_COUNT] =
-            [Descriptor::default(); MAX_DESCRIPTORS_COUNT];
-
-        // Get the device identifiers
-        let descriptor_cnt = self
-            .ops
-            .get_device_identifiers(&mut device_identifiers)
-            .map_err(|_| errors::FD_OPS_ERROR)?;
-
-        // Create the response message
-        let resp = QueryDeviceIdentifiersResponse::new(
-            req.hdr.instance_id(),
-            PldmBaseCompletionCode::Success as u8,
-            &device_identifiers[0],
-            device_identifiers.get(1..descriptor_cnt),
-        )
-        .map_err(|_| errors::PLDM_COMMON_ERROR)?;
-
-        match resp.encode(payload) {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => {
-                generate_failure_response(payload, PldmBaseCompletionCode::InvalidLength as u8)
-            }
-        }
+        identity_rsp(payload, req.hdr, |body| {
+            self.ops.device_identifiers_bytes(body)
+        })
     }
 
     pub async fn get_firmware_parameters_rsp(&self, payload: &mut [u8]) -> McuResult<usize> {
-        // Decode the request message
         let req = GetFirmwareParametersRequest::decode(payload).map_err(|_| errors::CODEC_ERROR)?;
-
-        let mut firmware_params = FirmwareParameters::default();
-        self.ops
-            .get_firmware_parms(&mut firmware_params)
-            .map_err(|_| errors::FD_OPS_ERROR)?;
-
-        // Construct response
-        let resp = GetFirmwareParametersResponse::new(
-            req.hdr.instance_id(),
-            PldmBaseCompletionCode::Success as u8,
-            &firmware_params,
-        );
-
-        match resp.encode(payload) {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => {
-                generate_failure_response(payload, PldmBaseCompletionCode::InvalidLength as u8)
-            }
-        }
+        identity_rsp(payload, req.hdr, |body| {
+            self.ops.firmware_parameters_bytes(body)
+        })
     }
 
     pub async fn request_update_rsp(&self, payload: &mut [u8]) -> McuResult<(usize, bool)> {
@@ -241,18 +230,9 @@ impl<'a> FirmwareDeviceContext<'a> {
             None,
         );
 
-        let mut firmware_params = FirmwareParameters::default();
-        self.ops
-            .get_firmware_parms(&mut firmware_params)
-            .map_err(|_| errors::FD_OPS_ERROR)?;
-
         let comp_resp_code = self
             .ops
-            .handle_component(
-                &pass_comp,
-                &firmware_params,
-                ComponentOperation::PassComponent,
-            )
+            .handle_component(&pass_comp, ComponentOperation::PassComponent)
             .map_err(|_| errors::FD_OPS_ERROR)?;
 
         // Construct response
@@ -325,18 +305,9 @@ impl<'a> FirmwareDeviceContext<'a> {
         self.internal
             .set_update_flags(UpdateOptionFlags(req.fixed.update_option_flags));
 
-        let mut firmware_params = FirmwareParameters::default();
-        self.ops
-            .get_firmware_parms(&mut firmware_params)
-            .map_err(|_| errors::FD_OPS_ERROR)?;
-
         let comp_resp_code = self
             .ops
-            .handle_component(
-                &update_comp,
-                &firmware_params,
-                ComponentOperation::UpdateComponent, /* This indicates this is an update request */
-            )
+            .handle_component(&update_comp, ComponentOperation::UpdateComponent)
             .map_err(|_| errors::FD_OPS_ERROR)?;
 
         // Construct response
@@ -1047,6 +1018,10 @@ mod test {
     use caliptra_mcu_pldm_common::message::firmware_update::apply_complete::{
         ApplyOutcome, ApplyResult,
     };
+    use caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::{
+        FirmwareParameters, GetFirmwareParametersResponse,
+    };
+    use caliptra_mcu_pldm_common::message::firmware_update::query_devid::QueryDeviceIdentifiersResponse;
     use caliptra_mcu_pldm_common::message::firmware_update::request_cancel::{
         CancelUpdateRequest, CancelUpdateResponse,
     };
@@ -1059,13 +1034,13 @@ mod test {
         PldmBaseCompletionCode, PldmFailureResponse, PldmMsgType,
     };
     use caliptra_mcu_pldm_common::protocol::firmware_update::{
-        ComponentClassification, FirmwareDeviceState, FwUpdateCmd, FwUpdateCompletionCode,
-        PldmFirmwareString, UpdateOptionFlags,
+        ComponentClassification, Descriptor, DescriptorType, FirmwareDeviceState, FwUpdateCmd,
+        FwUpdateCompletionCode, PldmFirmwareString, UpdateOptionFlags,
     };
     use futures::executor::block_on;
 
     use crate::firmware_device::fd_internal::FdReqState;
-    use crate::firmware_device::fd_ops::FdOps;
+    use crate::firmware_device::fd_ops::{encode_device_identifiers, FdOps};
 
     /// Minimal mock FdOps for testing.
     struct MockFdOps {
@@ -1096,17 +1071,11 @@ mod test {
 
     #[async_trait::async_trait(?Send)]
     impl FdOps for MockFdOps {
-        fn get_device_identifiers(
-            &self,
-            _device_identifiers: &mut [caliptra_mcu_pldm_common::protocol::firmware_update::Descriptor],
-        ) -> McuResult<usize> {
+        fn device_identifiers_bytes(&self, _buf: &mut [u8]) -> McuResult<usize> {
             Ok(0)
         }
-        fn get_firmware_parms(
-            &self,
-            _firmware_params: &mut caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::FirmwareParameters,
-        ) -> McuResult<()> {
-            Ok(())
+        fn firmware_parameters_bytes(&self, _buf: &mut [u8]) -> McuResult<usize> {
+            Ok(0)
         }
         async fn get_xfer_size(&self, ua_transfer_size: usize) -> McuResult<usize> {
             Ok(ua_transfer_size)
@@ -1114,7 +1083,6 @@ mod test {
         fn handle_component(
             &self,
             _component: &caliptra_mcu_pldm_common::util::fw_component::FirmwareComponent,
-            _fw_params: &caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::FirmwareParameters,
             _op: ComponentOperation,
         ) -> McuResult<caliptra_mcu_pldm_common::protocol::firmware_update::ComponentResponseCode>
         {
@@ -1807,6 +1775,46 @@ mod test {
                 assert_eq!(mock_ops.apply_calls.get(), 0);
             }
         }
+    }
+
+    #[test]
+    fn test_identity_responses_match_the_response_encoders() {
+        let mut expected = [0u8; 64];
+        let mut payload = [0u8; 64];
+
+        let uuid = Descriptor::new(DescriptorType::Uuid, &[0x5a; 16]).unwrap();
+        let req = QueryDeviceIdentifiersRequest::new(3, PldmMsgType::Request);
+        let expected_len = QueryDeviceIdentifiersResponse::new(3, 0, &uuid, None)
+            .unwrap()
+            .encode(&mut expected)
+            .unwrap();
+        let len = identity_rsp(&mut payload, req.hdr, |body| {
+            encode_device_identifiers(&[uuid], body)
+        })
+        .unwrap();
+        assert_eq!(payload[..len], expected[..expected_len]);
+
+        let params = FirmwareParameters::default();
+        let fill = |body: &mut [u8]| params.encode(body).map_err(|_| errors::BUFFER_TOO_SMALL);
+        let req = GetFirmwareParametersRequest::new(4, PldmMsgType::Request);
+        let expected_len = GetFirmwareParametersResponse::new(4, 0, &params)
+            .encode(&mut expected)
+            .unwrap();
+        let len = identity_rsp(&mut payload, req.hdr, fill).unwrap();
+        assert_eq!(payload[..len], expected[..expected_len]);
+
+        // A body that does not fit gets InvalidLength, as with the response encoders.
+        req.encode(&mut payload).unwrap();
+        let len = identity_rsp(&mut payload[..expected_len - 1], req.hdr, fill).unwrap();
+        let expected_len = PldmFailureResponse::new(
+            4,
+            PldmSupportedType::FwUpdate,
+            FwUpdateCmd::GetFirmwareParameters as u8,
+            PldmBaseCompletionCode::InvalidLength as u8,
+        )
+        .encode(&mut expected)
+        .unwrap();
+        assert_eq!(payload[..len], expected[..expected_len]);
     }
 
     #[test]

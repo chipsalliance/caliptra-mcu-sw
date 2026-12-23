@@ -3,6 +3,7 @@
 extern crate alloc;
 use super::pldm_context::State;
 use super::pldm_fdops::StreamingFdOps;
+use super::PldmFirmwareDeviceParams;
 use caliptra_mcu_flash_image::{FlashHeader, ImageHeader, MAX_FLASH_HEADER_SIZE};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -14,9 +15,7 @@ use embassy_sync::signal::Signal;
 
 use caliptra_mcu_libtock_platform::ErrorCode;
 
-use caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::FirmwareParameters;
 use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult;
-use caliptra_mcu_pldm_common::protocol::firmware_update::Descriptor;
 use caliptra_mcu_pldm_lib::daemon::PldmService;
 
 use super::pldm_context::{DOWNLOAD_CTX, PLDM_STATE};
@@ -190,8 +189,7 @@ impl Drop for ClearPayloadDst {
 
 pub async fn initialize_pldm(
     spawner: Spawner,
-    descriptors: &'static [Descriptor],
-    fw_params: &'static FirmwareParameters,
+    params: PldmFirmwareDeviceParams<'static>,
     dma_mapping: &'static dyn DMAMapping,
 ) -> Result<(), ErrorCode> {
     let is_initialiazed = PLDM_STATE.lock(|state| {
@@ -204,11 +202,10 @@ pub async fn initialize_pldm(
         }
     });
     if !is_initialiazed {
-        if descriptors.is_empty() {
-            panic!("PLDM descriptors cannot be empty");
+        if params.device_identifiers.is_empty() {
+            panic!("PLDM device identifiers cannot be empty");
         }
-        let fd_ops =
-            FD_OPS.get_or_init(|| StreamingFdOps::new(descriptors, fw_params, dma_mapping));
+        let fd_ops = FD_OPS.get_or_init(|| StreamingFdOps::new(params, dma_mapping));
         PLDM_SERVICE
             .get_or_init(|| PldmService::init(fd_ops, spawner))
             .start()

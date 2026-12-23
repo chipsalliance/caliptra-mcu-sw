@@ -297,8 +297,9 @@ async fn image_loading<D: DMAMapping>(
             #[cfg(feature = "streaming-boot")]
             {
                 let fw_params = PldmFirmwareDeviceParams {
-                    descriptors: &config::streaming_boot_consts::DESCRIPTOR.get()[..],
-                    fw_params: config::streaming_boot_consts::STREAMING_BOOT_FIRMWARE_PARAMS.get(),
+                    device_identifiers: &config::streaming_boot_consts::DEVICE_IDENTIFIERS,
+                    firmware_parameters: &config::streaming_boot_consts::FIRMWARE_PARAMETERS,
+                    component: &config::streaming_boot_consts::COMPONENT,
                 };
                 let pldm_image_loader =
                     PldmImageLoader::new(&fw_params, EXECUTOR.get().spawner(), dma_mapping);

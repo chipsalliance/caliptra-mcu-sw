@@ -4,6 +4,7 @@ extern crate alloc;
 
 use super::pldm_client::{IMAGE_LOADING_TASK_YIELD, PLDM_TASK_YIELD};
 use super::pldm_context::{State, DOWNLOAD_CTX, PLDM_STATE};
+use super::PldmFirmwareDeviceParams;
 use alloc::boxed::Box;
 use async_trait::async_trait;
 use caliptra_mcu_flash_image::MIN_FLASH_IMAGE_SIZE;
@@ -11,13 +12,12 @@ use caliptra_mcu_libsyscall_caliptra::dma::{
     AXIAddr, DMAMapping, DMASource, DMATransaction, DMA as DMASyscall,
 };
 use caliptra_mcu_pldm_common::message::firmware_update::apply_complete::ApplyResult;
-use caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::FirmwareParameters;
 use caliptra_mcu_pldm_common::message::firmware_update::get_status::ProgressPercent;
 use caliptra_mcu_pldm_common::message::firmware_update::request_fw_data::MAX_PLDM_FW_DATA_SIZE as MAX_PLDM_TRANSFER_SIZE;
 use caliptra_mcu_pldm_common::message::firmware_update::transfer_complete::TransferResult;
 use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult;
 use caliptra_mcu_pldm_common::protocol::firmware_update::{
-    ComponentResponseCode, Descriptor, PLDM_FWUP_BASELINE_TRANSFER_SIZE,
+    ComponentResponseCode, PLDM_FWUP_BASELINE_TRANSFER_SIZE,
 };
 use caliptra_mcu_pldm_common::util::fw_component::FirmwareComponent;
 use caliptra_mcu_pldm_lib::errors as pldm_errors;
@@ -26,21 +26,18 @@ use mcu_error::McuResult;
 
 // Not generic over the DMA mapping, so the PLDM tasks can use it from a static.
 pub struct StreamingFdOps<'a> {
-    descriptors: &'a [Descriptor],
-    fw_params: &'a FirmwareParameters,
+    params: PldmFirmwareDeviceParams<'a>,
     dma_mapping: &'a dyn DMAMapping,
 }
 
 impl<'a> StreamingFdOps<'a> {
     /// Creates a new instance of the StreamingFdOps.
     pub const fn new(
-        descriptors: &'a [Descriptor],
-        fw_params: &'a FirmwareParameters,
+        params: PldmFirmwareDeviceParams<'a>,
         dma_mapping: &'a dyn DMAMapping,
     ) -> Self {
         Self {
-            descriptors,
-            fw_params,
+            params,
             dma_mapping,
         }
     }
@@ -145,21 +142,12 @@ impl<'a> StreamingFdOps<'a> {
 
 #[async_trait(?Send)]
 impl FdOps for StreamingFdOps<'_> {
-    fn get_device_identifiers(&self, device_identifiers: &mut [Descriptor]) -> McuResult<usize> {
-        self.descriptors
-            .iter()
-            .enumerate()
-            .for_each(|(i, descriptor)| {
-                if i < device_identifiers.len() {
-                    device_identifiers[i] = *descriptor;
-                }
-            });
-        Ok(self.descriptors.len())
+    fn device_identifiers_bytes(&self, buf: &mut [u8]) -> McuResult<usize> {
+        copy_body(self.params.device_identifiers, buf)
     }
 
-    fn get_firmware_parms(&self, firmware_params: &mut FirmwareParameters) -> McuResult<()> {
-        *firmware_params = (*self.fw_params).clone();
-        Ok(())
+    fn firmware_parameters_bytes(&self, buf: &mut [u8]) -> McuResult<usize> {
+        copy_body(self.params.firmware_parameters, buf)
     }
 
     async fn get_xfer_size(&self, ua_transfer_size: usize) -> McuResult<usize> {
@@ -169,7 +157,6 @@ impl FdOps for StreamingFdOps<'_> {
     fn handle_component(
         &self,
         component: &FirmwareComponent,
-        fw_params: &FirmwareParameters,
         _op: ComponentOperation,
     ) -> McuResult<ComponentResponseCode> {
         if let Some(size) = component.comp_image_size {
@@ -181,7 +168,7 @@ impl FdOps for StreamingFdOps<'_> {
             }
         }
 
-        Ok(component.evaluate_update_eligibility(fw_params))
+        Ok(component.evaluate_against(self.params.component))
     }
 
     async fn query_download_offset_and_length(
@@ -342,6 +329,13 @@ impl FdOps for StreamingFdOps<'_> {
     }
 }
 
+fn copy_body(body: &[u8], buf: &mut [u8]) -> McuResult<usize> {
+    buf.get_mut(..body.len())
+        .ok_or(pldm_errors::BUFFER_TOO_SMALL)?
+        .copy_from_slice(body);
+    Ok(body.len())
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -349,6 +343,7 @@ mod tests {
     use super::*;
     use caliptra_mcu_libtock_platform::{ErrorCode, Syscalls};
     use caliptra_mcu_libtock_unittest::{command_return, fake, ExpectedSyscall};
+    use caliptra_mcu_pldm_common::util::fw_component::ActiveComponent;
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use std::rc::Rc;
@@ -393,6 +388,14 @@ mod tests {
         }
     }
 
+    fn no_identity(component: &ActiveComponent) -> PldmFirmwareDeviceParams<'_> {
+        PldmFirmwareDeviceParams {
+            device_identifiers: &[],
+            firmware_parameters: &[],
+            component,
+        }
+    }
+
     fn run_ready<F: Future>(future: F) -> F::Output {
         let mut future = core::pin::pin!(future);
         match future
@@ -407,8 +410,8 @@ mod tests {
     #[test]
     fn header_and_toc_copies_update_progress_only_on_success() {
         let _guard = TEST_LOCK.lock().unwrap();
-        let params = FirmwareParameters::default();
-        let ops = StreamingFdOps::new(&[], &params, &NoDma);
+        let active = ActiveComponent::default();
+        let ops = StreamingFdOps::new(no_identity(&active), &NoDma);
         let saved_ctx = DOWNLOAD_CTX.lock(|ctx| *ctx.borrow());
         let saved_state = PLDM_STATE.lock(|state| *state.borrow());
         let data = [0x11, 0x22, 0x33];
@@ -482,8 +485,8 @@ mod tests {
         }
 
         let _guard = TEST_LOCK.lock().unwrap();
-        let params = FirmwareParameters::default();
-        let ops = StreamingFdOps::new(&[], &params, &FailingDmaMapping);
+        let active = ActiveComponent::default();
+        let ops = StreamingFdOps::new(no_identity(&active), &FailingDmaMapping);
         let saved_ctx = DOWNLOAD_CTX.lock(|ctx| *ctx.borrow());
         let saved_state = PLDM_STATE.lock(|state| *state.borrow());
         PLDM_STATE.lock(|state| *state.borrow_mut() = State::DownloadingImage);
@@ -536,8 +539,8 @@ mod tests {
         let kernel = fake::Kernel::new();
         let dma = std::rc::Rc::new(fake::FakeDMADriver::new());
         kernel.add_driver(&dma);
-        let params = FirmwareParameters::default();
-        let ops = StreamingFdOps::new(&[], &params, &IdentityDmaMapping);
+        let active = ActiveComponent::default();
+        let ops = StreamingFdOps::new(no_identity(&active), &IdentityDmaMapping);
         let saved_ctx = DOWNLOAD_CTX.lock(|ctx| *ctx.borrow());
         let saved_state = PLDM_STATE.lock(|state| *state.borrow());
         let component = FirmwareComponent::default();
@@ -642,8 +645,8 @@ mod tests {
         let kernel = fake::Kernel::new();
         let dma = Rc::new(fake::FakeDMADriver::new());
         kernel.add_driver(&dma);
-        let params = FirmwareParameters::default();
-        let ops = StreamingFdOps::new(&[], &params, &TestDma);
+        let active = ActiveComponent::default();
+        let ops = StreamingFdOps::new(no_identity(&active), &TestDma);
         let saved_ctx = DOWNLOAD_CTX.lock(|ctx| *ctx.borrow());
         let saved_state = PLDM_STATE.lock(|state| *state.borrow());
         let data = [0x5a; PLDM_FWUP_BASELINE_TRANSFER_SIZE];
@@ -694,8 +697,8 @@ mod tests {
         let kernel = fake::Kernel::new();
         let dma = Rc::new(fake::FakeDMADriver::new());
         kernel.add_driver(&dma);
-        let params = FirmwareParameters::default();
-        let ops = StreamingFdOps::new(&[], &params, &TestDma);
+        let active = ActiveComponent::default();
+        let ops = StreamingFdOps::new(no_identity(&active), &TestDma);
         let saved_ctx = DOWNLOAD_CTX.lock(|ctx| *ctx.borrow());
         let saved_state = PLDM_STATE.lock(|state| *state.borrow());
         PLDM_STATE.lock(|state| *state.borrow_mut() = State::DownloadingImage);
@@ -727,8 +730,8 @@ mod tests {
     #[test]
     fn image_copy_at_or_past_the_end_does_not_start_dma() {
         let _guard = TEST_LOCK.lock().unwrap();
-        let params = FirmwareParameters::default();
-        let ops = StreamingFdOps::new(&[], &params, &NoDma);
+        let active = ActiveComponent::default();
+        let ops = StreamingFdOps::new(no_identity(&active), &NoDma);
         let saved_ctx = DOWNLOAD_CTX.lock(|ctx| *ctx.borrow());
         let saved_state = PLDM_STATE.lock(|state| *state.borrow());
         PLDM_STATE.lock(|state| *state.borrow_mut() = State::DownloadingImage);
@@ -755,8 +758,8 @@ mod tests {
     #[test]
     fn rejected_image_can_finish_the_pldm_transfer_without_downloading_it() {
         let _guard = TEST_LOCK.lock().unwrap();
-        let params = FirmwareParameters::default();
-        let ops = StreamingFdOps::new(&[], &params, &NoDma);
+        let active = ActiveComponent::default();
+        let ops = StreamingFdOps::new(no_identity(&active), &NoDma);
         let saved_ctx = DOWNLOAD_CTX.lock(|ctx| *ctx.borrow());
         let saved_state = PLDM_STATE.lock(|state| *state.borrow());
         PLDM_STATE.lock(|state| *state.borrow_mut() = State::ImageDownloadReady);

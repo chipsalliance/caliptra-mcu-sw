@@ -1,6 +1,7 @@
 // Licensed under the Apache-2.0 license
 
 use crate::control_context::ProtocolCapability;
+use crate::firmware_device::fd_ops::DEVICE_IDENTIFIERS_FIXED_LEN;
 use caliptra_mcu_pldm_common::message::firmware_update::update_component::UpdateComponentRequestFixed;
 use caliptra_mcu_pldm_common::protocol::base::{
     PldmControlCmd, PldmFailureResponse, PldmSupportedType,
@@ -27,12 +28,12 @@ const _: () = assert!(
     PLDM_RESPONDER_MSG_SIZE
         >= MCTP_PLDM_MSG_HDR_LEN + size_of::<UpdateComponentRequestFixed>() + u8::MAX as usize
 );
-// QueryDeviceIdentifiers: length (4) and count (1), then descriptors of type (2), length (2), data.
+// QueryDeviceIdentifiers at the caps: descriptors of type (2), length (2) and data.
 const _: () = assert!(
     PLDM_RESPONDER_MSG_SIZE
         >= MCTP_PLDM_MSG_HDR_LEN
             + size_of::<PldmFailureResponse>()
-            + 5
+            + DEVICE_IDENTIFIERS_FIXED_LEN
             + MAX_DESCRIPTORS_COUNT * (4 + DESCRIPTOR_DATA_MAX_LEN)
 );
 
