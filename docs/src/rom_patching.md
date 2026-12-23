@@ -19,9 +19,8 @@ How it works:
 - **Redirect.** The ROM's redirect handler finds the original in the redirect
   table and jumps to its replacement.
 
-Where the blob comes from is up to the integrator: the platform's ROM passes
-the 4 KiB blob area to `populate_probe_and_arm`. The emulator and FPGA ROMs use
-the last 4 KiB of the staging SRAM.
+The platform passes one `RomPatchSource` to `populate_probe_and_arm`. The
+emulator and FPGA default to the last 4 KiB of staging SRAM.
 
 Every ROM pass runs these steps before the rest of the ROM: cold boot, warm
 reset, firmware boot and hitless update. The pass that finds the patch SRAM
@@ -32,6 +31,32 @@ only arm the PMP entries again. A bad blob is a fatal ROM error.
 Loading a new patch requires a cold reset. Once Caliptra leaves reset,
 hardware blocks further patch SRAM writes until that cold reset; a warm reset
 can reuse an active patch but cannot make a previously skipped blob loadable.
+
+## Providing a patch
+
+Implement `RomPatchSource` in `platforms/<platform>/rom/`. The SDK calls
+`validate(&mut self, regions)` only when it needs to load a patch. Return
+`Ok(None)` for no patch or `Err` for a failed read or integrity check. For a
+present patch, call `validate_storage(storage, regions)` and return the
+resulting `ValidatedPatch` in `Ok(Some(...))`. The shared validator rejects
+an empty patch or missing Start Header and checks the format, layout and SRAM
+capacity before the first write.
+
+The snapshot flow below uses an intermediate buffer that stays unchanged from
+validation through loading. Stable source storage can also be used directly.
+
+```mermaid
+sequenceDiagram
+    participant Source as Patch source (e.g., OTP)
+    participant Buffer as Intermediate locked buffer
+    participant SRAM as Patch SRAM
+
+    Note over Buffer: Optional, integrator-specific storage. The integrator chooses whether to use it and where it resides.
+    Source->>Buffer: 1. Copy the declared patch words
+    Note over Buffer: 2. Run any platform integrity checks, then validate format, layout, and capacity
+    Buffer->>SRAM: 3. Load the redirect table and replacement code from the validated copy
+    Note over SRAM: 4. Probe the last written word, then arm the PMP redirects
+```
 
 ## Lifecycle states
 

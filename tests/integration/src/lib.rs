@@ -176,6 +176,13 @@ mod test {
         /// If true, capture MCU emulator exit codes in `mcu_exit_status()` instead
         /// of terminating the test process.
         pub capture_mcu_exit: bool,
+        /// Encoded patch blob loaded into reserved staging SRAM before FPGA boot.
+        pub rom_patch_blob: Option<Vec<u8>>,
+        /// Optional `(byte_offset, bytes)` overlaid onto OTP memory without
+        /// clearing unrelated provisioned fuses.
+        pub otp_overlay: Option<(usize, Vec<u8>)>,
+        /// Log OTP DAI commands for `McuHwModel::take_otp_dai_log`.
+        pub log_otp_dai: bool,
     }
 
     impl Default for TestParams<'_> {
@@ -218,6 +225,9 @@ mod test {
                 caliptra_svn: None,
                 unprovisioned_idevid_otp: false,
                 capture_mcu_exit: false,
+                rom_patch_blob: None,
+                otp_overlay: None,
+                log_otp_dai: false,
             }
         }
     }
@@ -1082,6 +1092,12 @@ mod test {
             active_i3c1: params.active_i3c1,
             use_strap_secrets: params.use_strap_secrets,
             capture_mcu_exit: params.capture_mcu_exit,
+            rom_patch_blob: params.rom_patch_blob.as_deref(),
+            otp_overlay: params
+                .otp_overlay
+                .as_ref()
+                .map(|(offset, bytes)| (*offset, bytes.as_slice())),
+            log_otp_dai: params.log_otp_dai,
             ..Default::default()
         })
         .unwrap();

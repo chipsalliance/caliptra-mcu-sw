@@ -78,11 +78,13 @@ pub enum CaliptraCommandId {
     HashUpdate = 0x2002,
     HashFinalize = 0x2003,
 
-    // HMAC and Key Commands (0x2013-0x2016)
+    // HMAC and Key Commands (0x2013-0x2018)
     Hmac = 0x2013,
     HmacKdfCounter = 0x2014,
     Import = 0x2015,
     Delete = 0x2016,
+    HkdfExtract = 0x2017,
+    HkdfExpand = 0x2018,
 
     // Symmetric Crypto Commands (0x3001-0x3015)
     AesEncryptInit = 0x3001,

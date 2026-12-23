@@ -1,5 +1,9 @@
 # Caliptra MCU firmware and software
 
+Caliptra 2.2 development is on `main-2.1`. See the
+[ROM SDK 2.2.0 release notes](./CHANGELOG.md#rom-sdk-220) for release scope
+and compatibility.
+
 ## Building
 
 Install `rustup` to manage your Rust toolchain:
@@ -13,7 +17,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 Do a full clone of the repository
 
 ```shell
-git clone --recursive https://github.com/chipsalliance/caliptra-mcu-sw.git
+git clone --branch main-2.1 --recursive https://github.com/chipsalliance/caliptra-mcu-sw.git
 ```
 
 Now you should be able to run all checks and builds:
@@ -32,7 +36,7 @@ Both the Caliptra Core and MCU emulator will run if you use the `runtime` xtask:
 cargo xtask runtime
 ```
 
-This uses the full [active, or subsystem, mode boot flow](https://chipsalliance.github.io/caliptra-mcu-sw/rom.html#cold-boot-flow).
+This uses the full [active, or subsystem, mode boot flow](./docs/src/rom.md#cold-boot-flow).
 
 ## Testing
 
@@ -42,12 +46,13 @@ The primary way to run integration tests with the emulator is using the `test` x
 cargo xtask test
 ```
 
-For more details on how to run tests locally, how CI works, and how to add new tests, see the [Testing chapter](https://chipsalliance.github.io/caliptra-mcu-sw/testing.html) in the documentation.
+For more details on how to run tests locally, how CI works, and how to add new tests, see the [Testing chapter](./docs/src/testing.md).
 
 ## Hardware revisions
 
-Set `CALIPTRA_HW_REV` to `2.1` or `latest` (default) to select the hardware
-revision. Use the matching Caliptra software version as shown below.
+Set `CALIPTRA_HW_REV` to `2.1` for Caliptra 2.1 hardware or `latest` (the
+default) for Caliptra 2.2 hardware. Use the matching Core software
+[pinned for that selection](./core/versions.toml).
 
 Functionality is gated by named capabilities rather than revision labels:
 
@@ -67,6 +72,7 @@ selected hardware revision and its pinned Core:
 | `mbox-target-done` (mailbox completion requires DONE) | Yes | No |
 | `mbox-status-completion` (mailbox completion uses non-BUSY status) | No | Yes |
 | `dedicated-itrng-config` (dedicated CONFIG_2 and independent ES1 configuration) | No | Yes |
+| `mcu-rt-svn-fuse` (independent MCU Runtime minimum SVN) | No | Yes |
 | `rom-patching` (reserves PMP entries 56..63 for MCU ROM patching) | No | Yes |
 | `rom-i3c-dot-recovery` (legacy ROM I3C DOT command service) | Yes | No |
 
@@ -106,12 +112,15 @@ retain the `main-2.1` required names (`precheckin` and `test_emulator (1)` throu
 `test_emulator (8)`) and fail if either revision fails, is cancelled, or is skipped.
 Each emulator aggregate requires the entire revision/shard matrix to succeed.
 Build artifacts are retained for seven days to support queued jobs and reruns.
-FPGA and SPDM execution remains on the validated 2.1 bitstream; latest is
-build-only until its separate FPGA integration is qualified.
+The FPGA and SPDM workflows include regression jobs for both hardware
+selections. Regression results do not establish hardware or protocol
+qualification.
 
 ## Documentation
 
-The specification is published [here](https://chipsalliance.github.io/caliptra-mcu-sw/).
+Use the [documentation in this checkout](./docs/src/SUMMARY.md) for the
+specification that matches the branch or release tag. The [hosted book](https://chipsalliance.github.io/caliptra-mcu-sw/)
+is published from the default branch and may describe a different revision.
 
 To build the documentation locally, you need to install `mdbook`:
 
@@ -146,7 +155,7 @@ The general structure of any platform-specific ROM entry point should be:
 * Do any other platform-specific code, including clearing any state.
 * Jump to the firmware.
 
-The `caliptra_mcu_rom_common::rom_start()` will handle the standard [MCU ROM boot flow](https://chipsalliance.github.io/caliptra-mcu-sw/rom.html).
+The `caliptra_mcu_rom_common::rom_start()` will handle the standard [MCU ROM boot flow](./docs/src/rom.md).
 
 Additional callbacks and handlers may be defined in the future for the common MCU ROM to utilize.
 
@@ -253,4 +262,4 @@ When implementing a new emulator peripheral and firmware driver, the workflow wi
 
 ## FPGA
 
-See [specification](https://chipsalliance.github.io/caliptra-mcu-sw/) for FPGA instructions.
+See the [FPGA guide](./docs/src/fpga.md) for FPGA instructions.

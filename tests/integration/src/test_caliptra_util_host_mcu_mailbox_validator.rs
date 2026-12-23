@@ -19,7 +19,8 @@ pub mod test {
     use crate::test::{CustomCaliptraFw, TestParams, TEST_LOCK};
     use caliptra_api::SocManager;
     use caliptra_mailbox_client::{
-        AsymmetricCommandAuthorizer, DebugUnlockKeys, LocalDebugUnlockSigner, TestConfig, Validator,
+        AsymmetricCommandAuthorizer, CaliptraHwRevision, DebugUnlockKeys, LocalDebugUnlockSigner,
+        TestConfig, Validator,
     };
     use caliptra_mcu_builder::FirmwareBinaries;
     use caliptra_mcu_hw_model::{McuHwModel, McuManager};
@@ -266,6 +267,8 @@ pub mod test {
         let validator_failed = Arc::new(AtomicBool::new(false));
         let validator_failed_clone = validator_failed.clone();
         let validator_config = validator_config(bind_addr, fuse_suite.as_deref());
+        let hw_revision = CaliptraHwRevision::parse(env!("CALIPTRA_MCU_HW_REV"))
+            .expect("unsupported hardware revision");
         let fuse_only = fuse_suite.is_some();
 
         // Spawn the validator client in a background thread.
@@ -274,6 +277,7 @@ pub mod test {
                 .expect("Failed to create validator from test config")
                 .set_recv_timeout(Duration::from_secs(120))
                 .set_verbose(true)
+                .set_hw_revision(hw_revision)
                 .set_debug_unlock_signer(Box::new(debug_unlock_signer))
                 .set_command_authorizer(Box::new(
                     AsymmetricCommandAuthorizer::new(&TEST_ECC_PRIV_KEY, &TEST_MLDSA_SEED).unwrap(),

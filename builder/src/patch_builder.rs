@@ -77,7 +77,7 @@ const MAX_REPORTED_DIFFERENCES: usize = 20;
 const WORD: u32 = WORD_BYTES as u32;
 
 /// A patch blob and what it does.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RomPatch {
     /// The blob, for the ROM's blob area.
     pub blob: Vec<u8>,
@@ -96,7 +96,7 @@ pub struct RomPatch {
 }
 
 /// A ROM function the patch redirects to its copy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PatchedFunction {
     /// The original's definition path.
     pub target_name: String,
@@ -109,7 +109,7 @@ pub struct PatchedFunction {
 }
 
 /// A function in `.patch_funcs` that no redirect targets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PatchHelper {
     /// The function's definition path, or its symbol name if it has none.
     pub name: String,

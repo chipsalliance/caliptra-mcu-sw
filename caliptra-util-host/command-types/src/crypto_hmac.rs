@@ -9,6 +9,7 @@
 //!
 //! KDF operations:
 //! - `HmacKdfCounterRequest` - Derive a key using HMAC-based KDF in counter mode
+//! - `HkdfExtractRequest` and `HkdfExpandRequest` - Derive key handles using HKDF
 
 use crate::{CaliptraCommandId, CommandRequest, CommandResponse, CommonResponse};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -18,6 +19,7 @@ pub const MAX_HMAC_INPUT_SIZE: usize = 4096;
 pub const MAX_HMAC_SIZE: usize = 64;
 
 pub const CMK_SIZE: usize = 128;
+pub const MAX_HKDF_INFO_SIZE: usize = 4096;
 
 /// Cryptographic Mailbox Key (CMK)
 ///
@@ -233,3 +235,103 @@ impl CommandRequest for HmacKdfCounterRequest {
 }
 
 impl CommandResponse for HmacKdfCounterResponse {}
+
+#[repr(C)]
+#[derive(Debug, Clone, IntoBytes, FromBytes, Immutable)]
+pub struct HkdfExtractRequest {
+    pub hash_algorithm: u32,
+    pub salt: Cmk,
+    pub ikm: Cmk,
+}
+
+impl HkdfExtractRequest {
+    pub fn new(salt: &Cmk, ikm: &Cmk, algorithm: HmacAlgorithm) -> Self {
+        Self {
+            hash_algorithm: algorithm as u32,
+            salt: salt.clone(),
+            ikm: ikm.clone(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, IntoBytes, FromBytes, Immutable)]
+pub struct HkdfExtractResponse {
+    pub common: CommonResponse,
+    pub prk: Cmk,
+}
+
+impl Default for HkdfExtractResponse {
+    fn default() -> Self {
+        Self {
+            common: CommonResponse { fips_status: 0 },
+            prk: Cmk::default(),
+        }
+    }
+}
+
+impl CommandRequest for HkdfExtractRequest {
+    type Response = HkdfExtractResponse;
+    const COMMAND_ID: CaliptraCommandId = CaliptraCommandId::HkdfExtract;
+}
+
+impl CommandResponse for HkdfExtractResponse {}
+
+#[repr(C)]
+#[derive(Debug, Clone, IntoBytes, FromBytes, Immutable)]
+pub struct HkdfExpandRequest {
+    pub prk: Cmk,
+    pub hash_algorithm: u32,
+    pub key_usage: u32,
+    pub key_size: u32,
+    pub info_size: u32,
+    pub info: [u8; MAX_HKDF_INFO_SIZE],
+}
+
+impl HkdfExpandRequest {
+    pub fn new(
+        prk: &Cmk,
+        algorithm: HmacAlgorithm,
+        key_usage: CmKeyUsage,
+        key_size: u32,
+        info: &[u8],
+    ) -> Option<Self> {
+        if info.len() > MAX_HKDF_INFO_SIZE {
+            return None;
+        }
+
+        let mut request = Self {
+            prk: prk.clone(),
+            hash_algorithm: algorithm as u32,
+            key_usage: key_usage as u32,
+            key_size,
+            info_size: info.len() as u32,
+            info: [0; MAX_HKDF_INFO_SIZE],
+        };
+        request.info[..info.len()].copy_from_slice(info);
+        Some(request)
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, IntoBytes, FromBytes, Immutable)]
+pub struct HkdfExpandResponse {
+    pub common: CommonResponse,
+    pub okm: Cmk,
+}
+
+impl Default for HkdfExpandResponse {
+    fn default() -> Self {
+        Self {
+            common: CommonResponse { fips_status: 0 },
+            okm: Cmk::default(),
+        }
+    }
+}
+
+impl CommandRequest for HkdfExpandRequest {
+    type Response = HkdfExpandResponse;
+    const COMMAND_ID: CaliptraCommandId = CaliptraCommandId::HkdfExpand;
+}
+
+impl CommandResponse for HkdfExpandResponse {}

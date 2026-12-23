@@ -239,6 +239,9 @@ impl McuHwModel for ModelEmulated {
         } else {
             vec![0u8; otp_size]
         };
+        if let Some((offset, data)) = params.otp_overlay {
+            crate::overlay_otp(&mut otp_mem, offset, data)?;
+        }
         if let Some(state) = params.lifecycle_controller_state {
             println!("Setting lifecycle controller state to {}", state);
             let mem = lc_generate_memory(state, 1)?;

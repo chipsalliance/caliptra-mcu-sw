@@ -98,8 +98,10 @@ The bitmap describes capabilities implemented by the ROM image, independent of
 the source selected for the current boot. Runtime reports zero when paired with
 a handoff version before 1.3.
 
-Handoff version 1.4 adds `mcu_rom_version`. ROM v2.1.1 reports `0x02010001`:
-major occupies bits 31:24, minor bits 23:16, and patch bits 15:0.
+Handoff version 1.4 adds `mcu_rom_version`: major occupies bits 31:24,
+minor bits 23:16, and patch bits 15:0. ROM SDK 2.2.0 reports `0x02020000`
+(v2.2.0) for `CALIPTRA_HW_REV=latest` and `0x02010001` (v2.1.1) for
+`CALIPTRA_HW_REV=2.1`. The MCU Runtime version is separate from this field.
 `System::mcu_rom_version()` exposes this value through System command 4.
 A valid older handoff returns `NoSupport`; an invalid handoff or a reported
 zero version returns `Invalid`. Runtime preserves this ROM-owned data across
@@ -107,8 +109,10 @@ hitless updates.
 
 The firmware updater uses this field to gate flash image formats. With a valid
 legacy handoff that lacks the field, v1 and v2 are allowed, but customers must
-select the format their ROM actually supports. New ROM builds report v2.1.1 and
-support v3 only; Runtime rejects v1/v2 updates when paired with those ROMs.
+select the format their ROM actually supports. ROM v2.1.0 uses v2 only;
+ROM v2.1.1 and later 2.1 releases, and ROM v2.2.0, use v3 only. Runtime
+rejects unmapped versions. For flash updates on ROM v2.2.0, use Runtime firmware
+that recognizes that version; the Runtime built from RC1 does not.
 `UsbStreaming` preserves the existing Runtime PLDM streaming-loader behavior
 for additional SoC images; it does not add a Runtime USB image loader.
 `HwOcpUsb` reports that operation as unsupported, as network boot does, rather

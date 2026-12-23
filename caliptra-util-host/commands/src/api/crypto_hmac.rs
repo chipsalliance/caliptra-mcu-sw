@@ -2,7 +2,7 @@
 
 //! Cryptographic HMAC API functions
 //!
-//! High-level functions for HMAC and HMAC-based KDF operations.
+//! High-level functions for HMAC, HKDF, and HMAC-based KDF operations.
 //!
 //! HMAC operations:
 //! - `caliptra_cmd_hmac` - Compute HMAC-SHA384/SHA512 over data
@@ -12,7 +12,8 @@
 
 use crate::api::{CaliptraApiError, CaliptraResult};
 use caliptra_mcu_core_util_host_command_types::crypto_hmac::{
-    CmKeyUsage, Cmk, HmacAlgorithm, HmacKdfCounterRequest, HmacKdfCounterResponse, HmacRequest,
+    CmKeyUsage, Cmk, HkdfExpandRequest, HkdfExpandResponse, HkdfExtractRequest,
+    HkdfExtractResponse, HmacAlgorithm, HmacKdfCounterRequest, HmacKdfCounterResponse, HmacRequest,
     HmacResponse,
 };
 use caliptra_mcu_core_util_host_command_types::CaliptraCommandId;
@@ -98,4 +99,35 @@ pub fn caliptra_cmd_hmac_kdf_counter(
     session
         .execute_command_with_id(CaliptraCommandId::HmacKdfCounter, &request)
         .map_err(|_| CaliptraApiError::SessionError("HMAC KDF counter command execution failed"))
+}
+
+/// Perform HKDF-Extract and return the pseudorandom key as an encrypted CMK.
+pub fn caliptra_cmd_hkdf_extract(
+    session: &mut CaliptraSession,
+    salt: &Cmk,
+    ikm: &Cmk,
+    algorithm: HmacAlgorithm,
+) -> CaliptraResult<HkdfExtractResponse> {
+    let request = HkdfExtractRequest::new(salt, ikm, algorithm);
+    session
+        .execute_command_with_id(CaliptraCommandId::HkdfExtract, &request)
+        .map_err(|_| CaliptraApiError::SessionError("HKDF-Extract command execution failed"))
+}
+
+/// Perform HKDF-Expand and return the output keying material as an encrypted CMK.
+pub fn caliptra_cmd_hkdf_expand(
+    session: &mut CaliptraSession,
+    prk: &Cmk,
+    algorithm: HmacAlgorithm,
+    key_usage: CmKeyUsage,
+    key_size: u32,
+    info: &[u8],
+) -> CaliptraResult<HkdfExpandResponse> {
+    let request = HkdfExpandRequest::new(prk, algorithm, key_usage, key_size, info).ok_or(
+        CaliptraApiError::InvalidParameter("HKDF info exceeds maximum size"),
+    )?;
+
+    session
+        .execute_command_with_id(CaliptraCommandId::HkdfExpand, &request)
+        .map_err(|_| CaliptraApiError::SessionError("HKDF-Expand command execution failed"))
 }
