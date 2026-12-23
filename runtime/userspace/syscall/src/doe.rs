@@ -5,6 +5,7 @@ use caliptra_mcu_libtock_platform::share;
 use caliptra_mcu_libtock_platform::{DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
 use core::marker::PhantomData;
+use core::pin::pin;
 
 pub struct Doe<S: Syscalls = DefaultSyscalls> {
     _syscall: PhantomData<S>,
@@ -41,23 +42,21 @@ impl<S: Syscalls> Doe<S> {
             return Err(ErrorCode::Invalid);
         }
 
+        let sub = pin!(TockSubscribe::new());
         let (recv_len, _, _) = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_rw::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::MESSAGE_RECEIVED,
-                allow_rw::MESSAGE_READ,
-                buf,
-            );
-
-            if let Err(e) = S::command(self.driver_num, command::RECEIVE_MESSAGE, 0, 0)
-                .to_result::<(), ErrorCode>()
-            {
-                // Cancel the future if the command fails
-                sub.cancel();
-                Err(e)?;
+            unsafe {
+                sub.as_ref().subscribe_allow_rw::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::MESSAGE_RECEIVED,
+                    allow_rw::MESSAGE_READ,
+                    buf,
+                );
             }
 
-            Ok(TockSubscribe::subscribe_finish(sub))
+            S::command(self.driver_num, command::RECEIVE_MESSAGE, 0, 0)
+                .to_result::<(), ErrorCode>()?;
+
+            Ok(sub)
         })?
         .await?;
 
@@ -75,23 +74,21 @@ impl<S: Syscalls> Doe<S> {
             return Err(ErrorCode::Invalid);
         }
 
+        let sub = pin!(TockSubscribe::new());
         let (_, _, _) = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::MESSAGE_TRANSMITTED,
-                allow_ro::MESSAGE_WRITE,
-                buf,
-            );
-
-            if let Err(e) = S::command(self.driver_num, command::SEND_MESSAGE, 0, 0)
-                .to_result::<(), ErrorCode>()
-            {
-                // Cancel the future if the command fails
-                sub.cancel();
-                Err(e)?;
+            unsafe {
+                sub.as_ref().subscribe_allow_ro::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::MESSAGE_TRANSMITTED,
+                    allow_ro::MESSAGE_WRITE,
+                    buf,
+                );
             }
 
-            Ok(TockSubscribe::subscribe_finish(sub))
+            S::command(self.driver_num, command::SEND_MESSAGE, 0, 0)
+                .to_result::<(), ErrorCode>()?;
+
+            Ok(sub)
         })?
         .await?;
 

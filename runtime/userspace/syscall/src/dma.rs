@@ -8,7 +8,7 @@
 use crate::DefaultSyscalls;
 use caliptra_mcu_libtock_platform::{share, AllowRo, DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
-use core::{marker::PhantomData, ops::Range};
+use core::{marker::PhantomData, ops::Range, pin::pin};
 /// DMA interface.
 pub struct DMA<S: Syscalls = DefaultSyscalls> {
     syscall: PhantomData<S>,
@@ -83,13 +83,23 @@ impl<S: Syscalls> DMA<S> {
     }
 
     async fn xfer_src_address(&self) -> Result<(), ErrorCode> {
-        let async_start = TockSubscribe::subscribe::<S>(self.driver_num, dma_subscribe::XFER_DONE);
+        let async_start = pin!(TockSubscribe::new());
+        unsafe {
+            async_start
+                .as_ref()
+                .subscribe::<S>(self.driver_num, dma_subscribe::XFER_DONE);
+        }
         S::command(self.driver_num, dma_cmd::XFER_AXI_TO_AXI, 0, 0).to_result::<(), ErrorCode>()?;
         async_start.await.map(|_| ())
     }
 
     async fn xfer_src_buffer(&self, buffer: &[u8]) -> Result<(), ErrorCode> {
-        let async_start = TockSubscribe::subscribe::<S>(self.driver_num, dma_subscribe::XFER_DONE);
+        let async_start = pin!(TockSubscribe::new());
+        unsafe {
+            async_start
+                .as_ref()
+                .subscribe::<S>(self.driver_num, dma_subscribe::XFER_DONE);
+        }
 
         share::scope::<AllowRo<_, DMA_DRIVER_NUM, { dma_ro_buffer::LOCAL_SOURCE }>, _, _>(
             |handle| {

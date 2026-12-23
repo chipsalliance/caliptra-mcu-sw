@@ -3,7 +3,7 @@
 use crate::DefaultSyscalls;
 use caliptra_mcu_libtock_platform::{share, DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
-use core::{hint::black_box, marker::PhantomData};
+use core::{hint::black_box, marker::PhantomData, pin::pin};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 
 static MCU_MBOX_MUTEX: Mutex<CriticalSectionRawMutex, u32> = Mutex::new(0);
@@ -88,22 +88,21 @@ impl<S: Syscalls> McuMbox<S> {
         }
 
         let mutex = MCU_MBOX_MUTEX.lock().await;
+        let sub = pin!(TockSubscribe::new());
         let rx_fut = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_rw::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::REQUEST_RECEIVED,
-                rw_allow::REQUEST,
-                data,
-            );
-
-            if let Err(e) = S::command(self.driver_num, command::RECEIVE_REQUEST, 0, 0)
-                .to_result::<(), ErrorCode>()
-            {
-                sub.cancel();
-                Err(e)?;
+            unsafe {
+                sub.as_ref().subscribe_allow_rw::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::REQUEST_RECEIVED,
+                    rw_allow::REQUEST,
+                    data,
+                );
             }
 
-            Ok(TockSubscribe::subscribe_finish(sub))
+            S::command(self.driver_num, command::RECEIVE_REQUEST, 0, 0)
+                .to_result::<(), ErrorCode>()?;
+
+            Ok(sub)
         })?;
 
         if let Some(on_listening_cb) = on_listening_cb {
@@ -132,23 +131,25 @@ impl<S: Syscalls> McuMbox<S> {
         }
 
         let mutex = MCU_MBOX_MUTEX.lock().await;
+        let sub = pin!(TockSubscribe::new());
         let (_, _, _) = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
-                self.driver_num,
-                subscribe::RESPONSE_SENT,
-                ro_allow::RESPONSE,
-                data,
-            );
+            unsafe {
+                sub.as_ref().subscribe_allow_ro::<S, DefaultConfig>(
+                    self.driver_num,
+                    subscribe::RESPONSE_SENT,
+                    ro_allow::RESPONSE,
+                    data,
+                );
+            }
 
             if let Err(e) = S::command(self.driver_num, command::SEND_RESPONSE, 0, 0)
                 .to_result::<(), ErrorCode>()
             {
                 S::unallow_ro(self.driver_num, ro_allow::RESPONSE);
-                sub.cancel();
                 Err(e)?;
             }
 
-            Ok(TockSubscribe::subscribe_finish(sub))
+            Ok(sub)
         })?
         .await?;
 
