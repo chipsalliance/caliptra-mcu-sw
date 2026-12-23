@@ -554,7 +554,6 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                 .await?;
         }
 
-        let sha_dma_base = self.sha_dma_base();
         for i in 0..flash_header.image_count as usize {
             let image_header = self
                 .get_image_toc_by_index(
@@ -577,7 +576,6 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                 .await?;
 
             self.verify_mcu_or_soc_image(
-                sha_dma_base,
                 image_header.offset as usize,
                 image_header.size as usize,
                 image_len,
@@ -680,7 +678,6 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
         let soc_manifest = StagedAuthManifest::soc(manifest_offset, manifest_len);
         let owner_manifest = self.get_staged_owner_manifest(flash_header).await;
 
-        let sha_dma_base = self.sha_dma_base();
         for i in 0..flash_header.image_count as usize {
             let image_header = self
                 .get_image_toc_by_index(
@@ -694,14 +691,17 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                 continue;
             }
 
-            let hash = self
-                .hash_staged_image(
-                    sha_dma_base,
-                    image_header.offset as usize,
-                    image_header.size as usize,
-                    self.staging_memory.size(),
-                )
-                .await?;
+            let mut digest = self
+                .alloc
+                .alloc(HashAlgo::Sha384.hash_size())
+                .map_err(|_| ErrorCode::Fail)?;
+            self.hash_staged_image(
+                image_header.offset as usize,
+                image_header.size as usize,
+                self.staging_memory.size(),
+                &mut digest,
+            )
+            .await?;
 
             // Compare against the digest in the staged auth manifest
             let metadata = self
@@ -711,7 +711,7 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                     image_header.identifier,
                 )
                 .await?;
-            if hash != metadata.digest {
+            if digest[..] != metadata.digest[..] {
                 console_writeln!(
                     Console::<DefaultSyscalls>::writer(),
                     "[FW Upd] Image 0x{:x} digest mismatch with running firmware",
@@ -1050,18 +1050,20 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
 
     async fn verify_mcu_or_soc_image(
         &mut self,
-        sha_dma_base: Option<u64>,
         image_offset: usize,
         len: usize,
         downloaded_len: usize,
         metadata: &AuthManifestImageMetadata,
     ) -> Result<(), ErrorCode> {
-        let hash = self
-            .hash_staged_image(sha_dma_base, image_offset, len, downloaded_len)
+        let mut digest = self
+            .alloc
+            .alloc(HashAlgo::Sha384.hash_size())
+            .map_err(|_| ErrorCode::Fail)?;
+        self.hash_staged_image(image_offset, len, downloaded_len, &mut digest)
             .await?;
 
         // Compare the computed hash with the expected hash from the metadata
-        if hash != metadata.digest {
+        if digest[..] != metadata.digest[..] {
             console_writeln!(
                 Console::<DefaultSyscalls>::writer(),
                 "[FW Upd] Image 0x{:x} digest mismatch",
@@ -1073,30 +1075,20 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
         Ok(())
     }
 
-    /// Caliptra's AXI address of the staging memory, if it reports one, for
-    /// `CM_SHA_DMA`; else `None` for `CM_SHA`.
-    fn sha_dma_base(&self) -> Option<u64> {
-        let base = self.staging_memory.caliptra_axi_base()?;
-        console_writeln!(
-            Console::<DefaultSyscalls>::writer(),
-            "[FW Upd] Hashing staged images with CM_SHA_DMA"
-        );
-        Some(base)
-    }
-
-    /// SHA-384 of the `len` staged bytes at `offset`, which must end within `limit`.
+    /// Writes to `digest` the SHA-384 of the `len` staged bytes at `offset`, which
+    /// must end within `limit`.
     ///
-    /// Uses `CM_SHA_DMA` when `sha_dma_base` is set and `sha_dma_range()` accepts
-    /// the range, else streams the bytes through `CM_SHA`. A `CM_SHA_DMA` error is
-    /// not retried with `CM_SHA`, so a Caliptra runtime without `CM_SHA_DMA` fails
-    /// verification.
+    /// Uses `CM_SHA_DMA` when the staging memory reports a Caliptra AXI address and
+    /// `sha_dma_range()` accepts the range, else streams the bytes through `CM_SHA`.
+    /// A `CM_SHA_DMA` error is not retried with `CM_SHA`, so a Caliptra runtime
+    /// without `CM_SHA_DMA` fails verification.
     async fn hash_staged_image(
         &self,
-        sha_dma_base: Option<u64>,
         offset: usize,
         len: usize,
         limit: usize,
-    ) -> Result<[u8; 48], ErrorCode> {
+        digest: &mut [u8],
+    ) -> Result<(), ErrorCode> {
         // The TOC is re-read from staging, so bound it again before hashing.
         if offset.checked_add(len).is_none_or(|end| end > limit) {
             console_writeln!(
@@ -1108,11 +1100,15 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
             );
             return Err(ErrorCode::Size);
         }
-        let mut hash = [0u8; 48];
-        if let Some(base) = sha_dma_base {
+        if let Some(base) = self.staging_memory.caliptra_axi_base() {
             match sha_dma_range(base, offset, len) {
                 Ok((axi_addr, len)) => {
-                    sha_dma(self.alloc, HashAlgo::Sha384, axi_addr, len, &mut hash)
+                    console_writeln!(
+                        Console::<DefaultSyscalls>::writer(),
+                        "[FW Upd] Hashing image at offset {} with CM_SHA_DMA",
+                        offset
+                    );
+                    return sha_dma(self.alloc, HashAlgo::Sha384, axi_addr, len, digest)
                         .await
                         .map_err(|error| {
                             console_writeln!(
@@ -1122,8 +1118,7 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                                 error
                             );
                             ErrorCode::Fail
-                        })?;
-                    return Ok(hash);
+                        });
                 }
                 Err(reason) => console_writeln!(
                     Console::<DefaultSyscalls>::writer(),
@@ -1141,7 +1136,10 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
         let mut hasher = sha_init(self.alloc, hash_context, HashAlgo::Sha384, &[])
             .await
             .map_err(|_| ErrorCode::Fail)?;
-        let mut buffer = [0u8; SHA_CHUNK_SIZE];
+        let mut buffer = self
+            .alloc
+            .alloc(SHA_CHUNK_SIZE)
+            .map_err(|_| ErrorCode::Fail)?;
         let mut total_bytes_read = 0;
         while total_bytes_read < len {
             let bytes_to_read = (len - total_bytes_read).min(SHA_CHUNK_SIZE);
@@ -1154,10 +1152,9 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                 .map_err(|_| ErrorCode::Fail)?;
             total_bytes_read += bytes_to_read;
         }
-        sha_finish(self.alloc, &mut hasher, &mut hash)
+        sha_finish(self.alloc, &mut hasher, digest)
             .await
-            .map_err(|_| ErrorCode::Fail)?;
-        Ok(hash)
+            .map_err(|_| ErrorCode::Fail)
     }
 
     pub async fn update_mcu(&mut self, flash_header: &FlashHeader) -> Result<(), ErrorCode> {

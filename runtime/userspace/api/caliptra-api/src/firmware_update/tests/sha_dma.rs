@@ -351,11 +351,12 @@ fn staged_range_past_the_limit_is_not_hashed() {
     let fixture = Fixture::new(Some(AXI_BASE), MCU_OFFSET);
     let limit = fixture.staging.size();
     for (offset, len) in [(MCU_OFFSET, MCU_LEN + 4), (usize::MAX - 3, 8)] {
+        let mut digest = [0u8; 48];
         assert_eq!(
             run_with_upcalls(
                 fixture
                     .updater
-                    .hash_staged_image(Some(AXI_BASE), offset, len, limit)
+                    .hash_staged_image(offset, len, limit, &mut digest)
             ),
             Err(ErrorCode::Size)
         );

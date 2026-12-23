@@ -1113,10 +1113,7 @@ mod test {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.status.code(), Some(0), "{log}");
-        assert!(
-            log.contains("[FW Upd] Hashing staged images with CM_SHA_DMA"),
-            "{log}"
-        );
+        assert!(log.contains("with CM_SHA_DMA"), "{log}");
         assert!(!log.contains("hashing with CM_SHA"), "{log}");
         assert!(log.contains("[FW Upd] AXI-staged update verified"), "{log}");
         lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
