@@ -40,9 +40,6 @@ use caliptra_mcu_pldm_common::message::firmware_update::get_status::{
     AuxState, AuxStateStatus, GetStatusReasonCode, GetStatusRequest, GetStatusResponse,
     UpdateOptionResp,
 };
-use caliptra_mcu_pldm_common::message::firmware_update::request_fw_data::{
-    RequestFirmwareDataRequest, RequestFirmwareDataResponseFixed,
-};
 use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::{
     VerifyCompleteRequest, VerifyResult,
 };
@@ -744,84 +741,11 @@ impl<'a> FirmwareDeviceContext<'a> {
         self.set_fd_t1_ts().await;
 
         match FwUpdateCmd::try_from(cmd_code) {
-            Ok(FwUpdateCmd::RequestFirmwareData) => self.process_request_fw_data_rsp(payload).await,
             Ok(FwUpdateCmd::TransferComplete) => self.process_transfer_complete_rsp(payload).await,
             Ok(FwUpdateCmd::VerifyComplete) => self.process_verify_complete_rsp(payload).await,
             Ok(FwUpdateCmd::ApplyComplete) => self.process_apply_complete_rsp(payload).await,
             _ => Err(errors::FD_INITIATOR_MODE_ERROR),
         }
-    }
-
-    async fn process_request_fw_data_rsp(&self, payload: &mut [u8]) -> McuResult<()> {
-        let fd_state = self.internal.get_fd_state();
-        if fd_state != FirmwareDeviceState::Download {
-            return Err(errors::FD_INITIATOR_MODE_ERROR);
-        }
-
-        let fd_req = self.internal.get_fd_req();
-        if fd_req.complete {
-            // Received data after completion
-            return Err(errors::FD_INITIATOR_MODE_ERROR);
-        }
-
-        // Decode the response message fixed
-        let fw_data_rsp_fixed: RequestFirmwareDataResponseFixed =
-            RequestFirmwareDataResponseFixed::decode(payload).map_err(|_| errors::CODEC_ERROR)?;
-
-        match fw_data_rsp_fixed.completion_code {
-            code if code == PldmBaseCompletionCode::Success as u8 => {}
-            code if code == FwUpdateCompletionCode::RetryRequestFwData as u8 => return Ok(()),
-            _ => {
-                self.internal.set_fd_req(
-                    FdReqState::Ready,
-                    true,
-                    Some(TransferResult::FdAbortedTransfer as u8),
-                    None,
-                    None,
-                    None,
-                );
-                return Ok(());
-            }
-        }
-
-        let (offset, length) = self
-            .internal
-            .get_fd_download_state()
-            .ok_or(errors::FD_INITIATOR_MODE_ERROR)?;
-
-        let fw_data = payload[core::mem::size_of::<RequestFirmwareDataResponseFixed>()..]
-            .get(..length as usize)
-            .ok_or(errors::CODEC_ERROR)?;
-
-        let fw_component = &self.internal.get_component();
-        let res = self
-            .ops
-            .download_fw_data(offset as usize, fw_data, fw_component)
-            .await
-            .map_err(|_| errors::FD_OPS_ERROR)?;
-
-        if res == TransferResult::TransferSuccess {
-            if self.ops.is_download_complete(fw_component) {
-                // Mark as complete, next progress() call will send the TransferComplete request
-                self.internal.set_fd_req(
-                    FdReqState::Ready,
-                    true,
-                    Some(TransferResult::TransferSuccess as u8),
-                    None,
-                    None,
-                    None,
-                );
-            } else {
-                // Invoke another request if there is more data to download
-                self.internal
-                    .set_fd_req(FdReqState::Ready, false, None, None, None, None);
-            }
-        } else {
-            // Pass the callback error as the TransferResult
-            self.internal
-                .set_fd_req(FdReqState::Ready, true, Some(res as u8), None, None, None);
-        }
-        Ok(())
     }
 
     async fn process_transfer_complete_rsp(&self, _payload: &mut [u8]) -> McuResult<()> {
@@ -915,13 +839,9 @@ impl<'a> FirmwareDeviceContext<'a> {
     }
 
     async fn fd_progress_download(&self, payload: &mut [u8]) -> McuResult<usize> {
-        // Get offset and length from ops first (this is async but outside the batch)
-        // We need to do this before the batch because query_download_offset_and_length
-        // needs the component, and getting it requires a lock.
-        // For now, we'll get component separately to call query_download_offset_and_length.
+        // Kept for its side effects: StreamingFdOps yields to the image loader here.
         let component = self.internal.get_component();
-        let (requested_offset, requested_length) = self
-            .ops
+        self.ops
             .query_download_offset_and_length(&component)
             .await
             .map_err(|_| errors::FD_OPS_ERROR)?;
@@ -929,7 +849,7 @@ impl<'a> FirmwareDeviceContext<'a> {
         // Use batch operation to prepare the download request
         let info = self
             .internal
-            .prepare_download_request(requested_offset as u32, requested_length as u32)
+            .prepare_download_request()
             .ok_or(errors::FD_INITIATOR_MODE_ERROR)?;
 
         // If the request is complete, send TransferComplete
@@ -947,8 +867,6 @@ impl<'a> FirmwareDeviceContext<'a> {
             // Finalize request state in a single batch operation
             let req_sent_timestamp = self.ops.now();
             self.internal.finalize_download_request(
-                0,
-                0,
                 info.instance_id,
                 FwUpdateCmd::TransferComplete as u8,
                 req_sent_timestamp,
@@ -958,31 +876,8 @@ impl<'a> FirmwareDeviceContext<'a> {
 
             Ok(msg_len)
         } else {
-            let (chunk_offset, chunk_length) =
-                info.chunk_info.ok_or(errors::FD_INITIATOR_MODE_ERROR)?;
-
-            let msg_len = RequestFirmwareDataRequest::new(
-                info.instance_id,
-                PldmMsgType::Request,
-                chunk_offset,
-                chunk_length,
-            )
-            .encode(payload)
-            .map_err(|_| errors::CODEC_ERROR)?;
-
-            // Finalize download state and request state in a single batch operation
-            let req_sent_timestamp = self.ops.now();
-            self.internal.finalize_download_request(
-                chunk_offset,
-                chunk_length,
-                info.instance_id,
-                FwUpdateCmd::RequestFirmwareData as u8,
-                req_sent_timestamp,
-                false,
-                None,
-            );
-
-            Ok(msg_len)
+            // RequestFirmwareData goes through the initiator's transfer session.
+            Err(errors::FD_INITIATOR_MODE_ERROR)
         }
     }
 
@@ -1119,7 +1014,7 @@ impl<'a> FirmwareDeviceContext<'a> {
         self.cancellation_flag.reset();
     }
 
-    /// Create a transfer session for optimized download.
+    /// Create a transfer session for the download phase.
     /// This captures the current state to avoid mutex acquisitions in the hot path.
     pub async fn create_transfer_session(&self) -> super::transfer_session::TransferSession {
         self.reset_cancellation();
@@ -1154,9 +1049,6 @@ mod test {
     };
     use caliptra_mcu_pldm_common::message::firmware_update::request_cancel::{
         CancelUpdateRequest, CancelUpdateResponse,
-    };
-    use caliptra_mcu_pldm_common::message::firmware_update::request_fw_data::{
-        RequestFirmwareDataResponse, RequestFirmwareDataResponseFixed,
     };
     use caliptra_mcu_pldm_common::message::firmware_update::request_update::RequestUpdateRequest;
     use caliptra_mcu_pldm_common::message::firmware_update::update_component::{
@@ -1810,24 +1702,6 @@ mod test {
         req.encode(payload).unwrap()
     }
 
-    fn prepare_download_request(
-        fd_ctx: &FirmwareDeviceContext<'_>,
-        instance_id: u8,
-        offset: u32,
-        length: u32,
-    ) {
-        fd_ctx.internal.set_fd_state(FirmwareDeviceState::Download);
-        fd_ctx.internal.set_fd_download_state(offset, length);
-        fd_ctx.internal.set_fd_req(
-            FdReqState::Sent,
-            false,
-            None,
-            Some(instance_id),
-            Some(FwUpdateCmd::RequestFirmwareData as u8),
-            Some(0),
-        );
-    }
-
     #[test]
     fn test_unconvertible_component_response_uses_ops_error() {
         let mock_ops = MockFdOps {
@@ -1888,37 +1762,6 @@ mod test {
             }
             assert!(block_on(fd_ctx.get_status_rsp(&mut payload)).is_ok());
         }
-    }
-
-    #[test]
-    fn test_missing_download_mode_uses_initiator_error() {
-        let mock_ops = MockFdOps::default();
-        let fd_ctx = FirmwareDeviceContext::new(&mock_ops);
-        fd_ctx.internal.set_fd_state(FirmwareDeviceState::Download);
-        fd_ctx
-            .internal
-            .set_initiator_mode(InitiatorModeState::Verify(VerifyState::default()));
-        fd_ctx.internal.set_fd_req(
-            FdReqState::Sent,
-            false,
-            None,
-            Some(3),
-            Some(FwUpdateCmd::RequestFirmwareData as u8),
-            Some(0),
-        );
-        let mut payload = [0u8; 256];
-        let response =
-            RequestFirmwareDataResponse::new(3, PldmBaseCompletionCode::Success as u8, &[0x5a; 32]);
-        let response_len = response.encode(&mut payload).unwrap();
-        let before = payload;
-
-        assert_eq!(
-            block_on(fd_ctx.handle_response(&mut payload[..response_len])),
-            Err(errors::FD_INITIATOR_MODE_ERROR)
-        );
-        assert_eq!(payload, before);
-        assert_eq!(fd_ctx.internal.get_fd_req_state(), FdReqState::Sent);
-        assert!(!fd_ctx.internal.is_fd_req_complete());
     }
 
     #[test]
@@ -2001,88 +1844,41 @@ mod test {
     }
 
     #[test]
-    fn test_partial_firmware_data_response_is_rejected() {
-        let mock_ops = MockFdOps::default();
+    fn test_aborted_download_is_reported_without_restarting() {
+        let mock_ops = MockFdOps {
+            download_result: TransferResult::FdAbortedTransfer,
+            ..Default::default()
+        };
         let fd_ctx = FirmwareDeviceContext::new(&mock_ops);
         let mut payload = [0u8; 256];
-        prepare_download_request(&fd_ctx, 3, 0, 64);
+        fd_ctx.internal.set_fd_state(FirmwareDeviceState::Download);
 
-        let response =
-            RequestFirmwareDataResponse::new(3, PldmBaseCompletionCode::Success as u8, &[0x5a; 32]);
-        let response_len = response.encode(&mut payload).unwrap();
+        let mut session = block_on(fd_ctx.create_transfer_session());
+        session.mark_complete(TransferResult::FdAbortedTransfer);
+        block_on(fd_ctx.sync_transfer_session(&session));
 
-        assert!(block_on(fd_ctx.handle_response(&mut payload[..response_len])).is_err());
+        assert_eq!(fd_ctx.internal.get_fd_req_state(), FdReqState::Ready);
+        assert!(fd_ctx.internal.is_fd_req_complete());
+        assert!(!block_on(fd_ctx.should_start_initiator_mode()));
+        assert!(!block_on(fd_ctx.should_stop_initiator_mode()));
+
+        let length = block_on(fd_ctx.fd_progress(&mut payload)).unwrap();
+        let request = TransferCompleteRequest::decode(&payload[..length]).unwrap();
+        assert_eq!(
+            request.tranfer_result,
+            TransferResult::FdAbortedTransfer as u8
+        );
+        block_on(fd_ctx.process_transfer_complete_rsp(&mut [])).unwrap();
+        fd_ctx.transfer_complete_reported(Ok(()));
+
+        assert_eq!(fd_ctx.internal.get_fd_req_state(), FdReqState::Failed);
+        assert_eq!(mock_ops.transfer_reported.get(), Some(Ok(())));
+        assert!(!block_on(fd_ctx.should_start_initiator_mode()));
+        assert!(block_on(fd_ctx.should_stop_initiator_mode()));
         assert_eq!(
             fd_ctx.internal.get_fd_state(),
             FirmwareDeviceState::Download
         );
-        assert!(!fd_ctx.internal.is_fd_req_complete());
-    }
-
-    #[test]
-    fn test_out_of_order_firmware_data_response_is_rejected() {
-        let mock_ops = MockFdOps::default();
-        let fd_ctx = FirmwareDeviceContext::new(&mock_ops);
-        let mut payload = [0u8; 256];
-        prepare_download_request(&fd_ctx, 4, 64, 64);
-
-        let response =
-            RequestFirmwareDataResponse::new(3, PldmBaseCompletionCode::Success as u8, &[0x5a; 64]);
-        let response_len = response.encode(&mut payload).unwrap();
-
-        assert!(block_on(fd_ctx.handle_response(&mut payload[..response_len])).is_err());
-        assert_eq!(fd_ctx.internal.get_fd_download_state(), Some((64, 64)));
-        assert_eq!(fd_ctx.internal.get_fd_req_state(), FdReqState::Sent);
-    }
-
-    #[test]
-    fn test_aborted_download_is_reported_without_restarting() {
-        for optimized in [false, true] {
-            let mock_ops = MockFdOps {
-                download_result: TransferResult::FdAbortedTransfer,
-                ..Default::default()
-            };
-            let fd_ctx = FirmwareDeviceContext::new(&mock_ops);
-            let mut payload = [0u8; 256];
-            prepare_download_request(&fd_ctx, 3, 0, 64);
-
-            if optimized {
-                let mut session = block_on(fd_ctx.create_transfer_session());
-                session.mark_complete(TransferResult::FdAbortedTransfer);
-                block_on(fd_ctx.sync_transfer_session(&session));
-            } else {
-                let response = RequestFirmwareDataResponse::new(
-                    3,
-                    PldmBaseCompletionCode::Success as u8,
-                    &[0x5a; 64],
-                );
-                let response_len = response.encode(&mut payload).unwrap();
-                block_on(fd_ctx.handle_response(&mut payload[..response_len])).unwrap();
-            }
-
-            assert_eq!(fd_ctx.internal.get_fd_req_state(), FdReqState::Ready);
-            assert!(fd_ctx.internal.is_fd_req_complete());
-            assert!(!block_on(fd_ctx.should_start_initiator_mode()));
-            assert!(!block_on(fd_ctx.should_stop_initiator_mode()));
-
-            let length = block_on(fd_ctx.fd_progress(&mut payload)).unwrap();
-            let request = TransferCompleteRequest::decode(&payload[..length]).unwrap();
-            assert_eq!(
-                request.tranfer_result,
-                TransferResult::FdAbortedTransfer as u8
-            );
-            block_on(fd_ctx.process_transfer_complete_rsp(&mut [])).unwrap();
-            fd_ctx.transfer_complete_reported(Ok(()));
-
-            assert_eq!(fd_ctx.internal.get_fd_req_state(), FdReqState::Failed);
-            assert_eq!(mock_ops.transfer_reported.get(), Some(Ok(())));
-            assert!(!block_on(fd_ctx.should_start_initiator_mode()));
-            assert!(block_on(fd_ctx.should_stop_initiator_mode()));
-            assert_eq!(
-                fd_ctx.internal.get_fd_state(),
-                FirmwareDeviceState::Download
-            );
-        }
     }
 
     #[test]
@@ -2115,33 +1911,6 @@ mod test {
         );
         assert!(!block_on(commands.should_start_initiator_mode()));
         assert!(block_on(commands.should_stop_initiator_mode()));
-    }
-
-    #[test]
-    fn test_retry_firmware_data_response_keeps_download_retryable() {
-        let mock_ops = MockFdOps::default();
-        let fd_ctx = FirmwareDeviceContext::new(&mock_ops);
-        let mut payload = [0u8; 256];
-        prepare_download_request(&fd_ctx, 5, 64, 64);
-
-        let response = RequestFirmwareDataResponseFixed {
-            hdr: PldmMsgHeader::new(
-                5,
-                PldmMsgType::Response,
-                caliptra_mcu_pldm_common::protocol::base::PldmSupportedType::FwUpdate,
-                FwUpdateCmd::RequestFirmwareData as u8,
-            ),
-            completion_code: FwUpdateCompletionCode::RetryRequestFwData as u8,
-        };
-        let response_len = response.encode(&mut payload).unwrap();
-
-        block_on(fd_ctx.handle_response(&mut payload[..response_len])).unwrap();
-        assert_eq!(
-            fd_ctx.internal.get_fd_state(),
-            FirmwareDeviceState::Download
-        );
-        assert_eq!(fd_ctx.internal.get_fd_req_state(), FdReqState::Sent);
-        assert!(!fd_ctx.internal.is_fd_req_complete());
     }
 
     #[test]
