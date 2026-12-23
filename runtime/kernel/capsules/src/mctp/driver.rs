@@ -12,7 +12,7 @@ use kernel::deferred_call::{DeferredCall, DeferredCallClient};
 use kernel::grant::{AllowRoCount, AllowRwCount, Grant, GrantKernelData, UpcallCount};
 use kernel::processbuffer::{ReadableProcessBuffer, WriteableProcessBuffer};
 use kernel::syscall::{CommandReturn, SyscallDriver};
-use kernel::utilities::cells::{MapCell, OptionalCell, TakeCell};
+use kernel::utilities::cells::{OptionalCell, TakeCell};
 use kernel::utilities::leasable_buffer::SubSliceMut;
 use kernel::{ErrorCode, ProcessId};
 
@@ -137,7 +137,8 @@ pub struct MCTPDriver<'a> {
     current_app: Cell<Option<ProcessId>>,
     msg_type: MessageType,
     max_msg_size: usize,
-    kernel_msg_buf: MapCell<SubSliceMut<'static, u8>>,
+    /// Address of the read-only allow buffer being sent.
+    tx_src: Cell<usize>,
     kernel_rx_buf: TakeCell<'static, [u8]>,
     buffered_message: OptionalCell<BufferedMessage>,
     deferred_call: DeferredCall,
@@ -154,7 +155,6 @@ impl<'a> MCTPDriver<'a> {
         >,
         msg_type: MessageType,
         max_msg_size: usize,
-        msg_buf: SubSliceMut<'static, u8>,
         rx_buf: &'static mut [u8],
     ) -> MCTPDriver<'a> {
         MCTPDriver {
@@ -163,7 +163,7 @@ impl<'a> MCTPDriver<'a> {
             current_app: Cell::new(None),
             msg_type,
             max_msg_size,
-            kernel_msg_buf: MapCell::new(msg_buf),
+            tx_src: Cell::new(0),
             kernel_rx_buf: TakeCell::new(rx_buf),
             buffered_message: OptionalCell::empty(),
             deferred_call: DeferredCall::new(),
@@ -199,22 +199,22 @@ impl<'a> MCTPDriver<'a> {
     }
 
     /// Send the message payload to the peer EID.
-    /// Copies the message payload from the process buffer to the kernel buffer.
-    /// Sends the message to the peer EID.
+    /// The mux reads each packet from the process buffer through `read_tx`, so the
+    /// buffer must stay allowed until the message is transmitted.
     /// If the send is successful, the operation context is updated. Otherwise, the result is returned immediately to the caller.
     ///
     /// # Arguments
+    /// * `process_id` - The application's process ID
     /// * `app` - The application context
     /// * `kernel_data` - Application's grant data provided to kernel
-    /// * `msg_type` - Message type
     /// * `dest_eid` - Destination EID to send the message to
     /// * `msg_tag` - Message tag of the message. It is MCTP_TAG_OWNER if the message is a request message or
     ///   a value between 0 and 7 if it is a response message.
     ///
     /// # Returns
     /// Returns Ok(()) if the message is successfully submitted to be sent to the peer EID.
-    /// Returns NOMEM if the kernel buffer is not available.
-    /// Returns SIZE if the message payload is too large for the kernel buffer.
+    /// Returns NOMEM if another message of this driver is being sent.
+    /// Returns SIZE if the message payload is larger than `max_msg_size`.
     fn send_msg_payload(
         &self,
         process_id: ProcessId,
@@ -223,50 +223,24 @@ impl<'a> MCTPDriver<'a> {
         dest_eid: u8,
         msg_tag: u8,
     ) -> Result<(), ErrorCode> {
-        kernel_data
-            .get_readonly_processbuffer(ro_allow::MESSAGE_WRITE)
-            .and_then(|write| {
-                write.enter(|wpayload| {
-                    match self.kernel_msg_buf.take() {
-                        Some(mut kernel_msg_buf) => {
-                            if wpayload.len() > kernel_msg_buf.len() {
-                                return Err(ErrorCode::SIZE);
-                            }
+        let wpayload = kernel_data.get_readonly_processbuffer(ro_allow::MESSAGE_WRITE)?;
+        if self.current_app.get().is_some() {
+            return Err(ErrorCode::NOMEM);
+        }
+        if wpayload.len() > self.max_msg_size {
+            return Err(ErrorCode::SIZE);
+        }
 
-                            wpayload.copy_to_slice(&mut kernel_msg_buf[..wpayload.len()]);
-                            // Slice the kernel buffer to the length of the message payload
-                            kernel_msg_buf.slice(0..wpayload.len());
-
-                            app.pending_tx = Some(OpContext {
-                                msg_tag,
-                                peer_eid: dest_eid,
-                                op_type: OpType::Tx,
-                            });
-                            self.current_app.set(Some(process_id));
-                            match self.sender.send_msg(
-                                self.msg_type as u8,
-                                dest_eid,
-                                msg_tag,
-                                kernel_msg_buf,
-                            ) {
-                                Ok(_) => Ok(()),
-                                Err(mut buf) => {
-                                    capsule_error!("MCTP", "send_msg failed");
-                                    // Reset the kernel buffer to original size and restore it
-                                    buf.reset();
-                                    self.kernel_msg_buf.replace(buf);
-                                    // clear
-                                    app.pending_tx.take();
-                                    self.current_app.take();
-                                    Err(ErrorCode::FAIL)
-                                }
-                            }
-                        }
-                        None => Err(ErrorCode::NOMEM),
-                    }
-                })
-            })
-            .unwrap_or_else(|err| err.into())
+        self.tx_src.set(wpayload.ptr() as usize);
+        app.pending_tx = Some(OpContext {
+            msg_tag,
+            peer_eid: dest_eid,
+            op_type: OpType::Tx,
+        });
+        self.current_app.set(Some(process_id));
+        self.sender
+            .send_msg_from_client(self.msg_type as u8, dest_eid, msg_tag, wpayload.len());
+        Ok(())
     }
 
     fn pending_rx_request(&self, app: &mut App, msg_tag: u8, src_eid: u8) -> bool {
@@ -596,11 +570,8 @@ impl MCTPTxClient for MCTPDriver<'_> {
         msg_type: u8,
         msg_tag: u8,
         result: Result<(), ErrorCode>,
-        mut msg_payload: SubSliceMut<'static, u8>,
+        _msg_payload: SubSliceMut<'static, u8>,
     ) {
-        msg_payload.reset();
-        self.kernel_msg_buf.replace(msg_payload);
-
         if self.msg_type as u8 != msg_type {
             panic!(
                 "[MCTP-CAPSULE]::send_done received for msg_type {} that does not match driver msg type {}",
@@ -637,6 +608,25 @@ impl MCTPTxClient for MCTPDriver<'_> {
                 .ok();
         });
         self.current_app.set(None);
+    }
+
+    fn read_tx(&self, offset: usize, dst: &mut [u8]) -> Result<(), ErrorCode> {
+        let process_id = self.current_app.get().ok_or(ErrorCode::FAIL)?;
+        self.apps
+            .enter(process_id, |_, kernel_data| {
+                let src = kernel_data.get_readonly_processbuffer(ro_allow::MESSAGE_WRITE)?;
+                // Stop if the app allowed a different buffer mid-send. Bytes changed in
+                // place in the same buffer are not detected and go out as changed.
+                if src.ptr() as usize != self.tx_src.get() {
+                    return Err(ErrorCode::FAIL);
+                }
+                src.enter(|src| {
+                    src.get(offset..offset + dst.len())
+                        .ok_or(ErrorCode::FAIL)?
+                        .copy_to_slice_or_err(dst)
+                })?
+            })
+            .unwrap_or(Err(ErrorCode::FAIL))
     }
 }
 

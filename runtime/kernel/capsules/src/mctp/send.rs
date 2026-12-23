@@ -25,10 +25,15 @@ pub trait MCTPSender<'a> {
         msg_tag: u8,
         msg_payload: SubSliceMut<'static, u8>,
     ) -> Result<(), SubSliceMut<'static, u8>>;
+
+    /// Sends a `len`-byte message that the client copies in packet by packet.
+    /// The client must implement `MCTPTxClient::read_tx`.
+    fn send_msg_from_client(&'a self, msg_type: u8, dest_eid: u8, msg_tag: u8, len: usize);
 }
 
 /// This trait is implemented by client to get notified after message is sent.
 pub trait MCTPTxClient {
+    /// Hands back the `send_msg` buffer, or an empty slice after `send_msg_from_client`.
     fn send_done(
         &self,
         dest_eid: u8,
@@ -37,6 +42,12 @@ pub trait MCTPTxClient {
         result: Result<(), ErrorCode>,
         msg_payload: SubSliceMut<'static, u8>,
     );
+
+    /// Copies bytes `offset..offset + dst.len()` of a `send_msg_from_client` message into `dst`.
+    /// Clients that only use `send_msg` keep this default.
+    fn read_tx(&self, _offset: usize, _dst: &mut [u8]) -> Result<(), ErrorCode> {
+        Err(ErrorCode::NOSUPPORT)
+    }
 }
 
 /// Send state for MCTP
@@ -51,13 +62,15 @@ pub struct MCTPTxState<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> {
     tag_owner: Cell<bool>,
     /// Current packet sequence
     pkt_seq: Cell<u8>,
-    /// Offset into the message buffer
+    /// Offset of the next packet in the message
     offset: Cell<usize>,
-    /// Client to invoke when send done. This is set to the corresponding Virtual MCTP driver
+    /// Message length
+    len: Cell<usize>,
+    /// Client to invoke when send done, and the packet source for `send_msg_from_client`
     client: OptionalCell<&'a dyn MCTPTxClient>,
     /// next node in the list
     next: ListLink<'a, MCTPTxState<'a, A, M>>,
-    /// The message buffer is set by the virtual MCTP driver when it issues the Tx request.
+    /// Message buffer from `send_msg`; empty for `send_msg_from_client`.
     msg_payload: MapCell<SubSliceMut<'static, u8>>,
 }
 
@@ -81,6 +94,20 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MCTPSender<'a> for MCTPTxSta
         msg_tag: u8,
         msg_payload: SubSliceMut<'static, u8>,
     ) -> Result<(), SubSliceMut<'static, u8>> {
+        self.len.set(msg_payload.len());
+        self.msg_payload.replace(msg_payload);
+        self.start(msg_type, dest_eid, msg_tag);
+        Ok(())
+    }
+
+    fn send_msg_from_client(&'a self, msg_type: u8, dest_eid: u8, msg_tag: u8, len: usize) {
+        self.len.set(len);
+        self.start(msg_type, dest_eid, msg_tag);
+    }
+}
+
+impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MCTPTxState<'a, A, M> {
+    fn start(&'a self, msg_type: u8, dest_eid: u8, msg_tag: u8) {
         self.dest_eid.set(dest_eid);
         // Response message should not have the owner bit set
         if msg_tag & MCTP_TAG_OWNER == 0 {
@@ -92,17 +119,12 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MCTPSender<'a> for MCTPTxSta
             self.tag_owner.set(true);
         }
         self.msg_type.set(msg_type);
-        self.msg_payload.replace(msg_payload);
         self.pkt_seq.set(0);
         self.offset.set(0);
 
         self.mctp_mux_sender.add_sender(self);
-
-        Ok(())
     }
-}
 
-impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MCTPTxState<'a, A, M> {
     pub fn new(mctp_mux_sender: &'a MuxMCTPDriver<'a, A, M>) -> MCTPTxState<'a, A, M> {
         MCTPTxState {
             mctp_mux_sender,
@@ -112,6 +134,7 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MCTPTxState<'a, A, M> {
             msg_type: Cell::new(0),
             pkt_seq: Cell::new(0),
             offset: Cell::new(0),
+            len: Cell::new(0),
             client: OptionalCell::empty(),
             next: ListLink::empty(),
             msg_payload: MapCell::empty(),
@@ -119,7 +142,7 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MCTPTxState<'a, A, M> {
     }
 
     pub fn is_eom(&self) -> bool {
-        self.offset.get() >= self.msg_payload.map_or(0, |msg_payload| msg_payload.len())
+        self.offset.get() >= self.len.get()
     }
 
     /// Fills the next packet in the packet buffer.
@@ -141,45 +164,53 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MCTPTxState<'a, A, M> {
             Err(ErrorCode::FAIL)?;
         }
 
+        let (header, payload) = pkt_buf
+            .as_slice()
+            .split_at_mut_checked(MCTP_HDR_SIZE)
+            .ok_or(ErrorCode::FAIL)?;
+        let max_payload_len = payload.len();
+        let offset = self.offset.get();
+        let pkt_seq = self.pkt_seq.get();
+        let remaining_len = self.len.get() - offset;
+        let som = if offset == 0 { 1 } else { 0 };
+        let eom = if remaining_len <= max_payload_len {
+            1
+        } else {
+            0
+        };
+        let copy_len = max_payload_len.min(remaining_len);
+        let dst = payload.get_mut(..copy_len).ok_or(ErrorCode::FAIL)?;
+
+        // Without a kernel buffer, the client copies the packet from its own memory.
         self.msg_payload
-            .map_or(Err(ErrorCode::FAIL), |msg_payload| {
-                let (header, payload) = pkt_buf
-                    .as_slice()
-                    .split_at_mut_checked(MCTP_HDR_SIZE)
-                    .ok_or(ErrorCode::FAIL)?;
-                let max_payload_len = payload.len();
-                let offset = self.offset.get();
-                let pkt_seq = self.pkt_seq.get();
-                let msg_payload = msg_payload
+            .map(|msg_payload| -> Result<(), ErrorCode> {
+                let src = msg_payload
                     .as_slice()
                     .get(offset..)
                     .ok_or(ErrorCode::FAIL)?;
-                let remaining_len = msg_payload.len();
-                let som = if offset == 0 { 1 } else { 0 };
-                let eom = if remaining_len <= max_payload_len {
-                    1
-                } else {
-                    0
-                };
-                let copy_len = max_payload_len.min(remaining_len);
-
-                let mctp_hdr = MCTPHeader::new(
-                    self.dest_eid.get(),
-                    src_eid,
-                    som,
-                    eom,
-                    self.pkt_seq.get(),
-                    self.tag_owner.get() as u8,
-                    self.msg_tag.get(),
-                );
-                header.copy_from_slice(&mctp_hdr.0.to_le_bytes());
-                for (out, byte) in payload.iter_mut().zip(msg_payload) {
+                for (out, byte) in dst.iter_mut().zip(src) {
                     *out = *byte;
                 }
-                self.offset.set(offset + copy_len);
-                self.pkt_seq.set((pkt_seq + 1) % 4);
-                Ok(copy_len + MCTP_HDR_SIZE)
+                Ok(())
             })
+            .unwrap_or_else(|| {
+                self.client
+                    .map_or(Err(ErrorCode::FAIL), |client| client.read_tx(offset, dst))
+            })?;
+
+        let mctp_hdr = MCTPHeader::new(
+            self.dest_eid.get(),
+            src_eid,
+            som,
+            eom,
+            pkt_seq,
+            self.tag_owner.get() as u8,
+            self.msg_tag.get(),
+        );
+        header.copy_from_slice(&mctp_hdr.0.to_le_bytes());
+        self.offset.set(offset + copy_len);
+        self.pkt_seq.set((pkt_seq + 1) % 4);
+        Ok(copy_len + MCTP_HDR_SIZE)
     }
 
     /// Informs the client that the message has been sent.
@@ -188,23 +219,21 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MCTPTxState<'a, A, M> {
     /// `result` - The result of the send operation.
     pub fn send_done(&self, result: Result<(), ErrorCode>) {
         self.client.map(|client| {
-            if let Some(msg_payload) = self.msg_payload.take() {
-                let msg_tag = self.msg_tag.get()
-                    | if self.tag_owner.get() {
-                        MCTP_TAG_OWNER
-                    } else {
-                        0
-                    };
-                client.send_done(
-                    self.dest_eid.get(),
-                    self.msg_type.get(),
-                    msg_tag,
-                    result,
-                    msg_payload,
-                );
-            } else {
-                capsule_error!("MCTP-TX", "send_done: msg_payload is None");
-            }
+            let msg_tag = self.msg_tag.get()
+                | if self.tag_owner.get() {
+                    MCTP_TAG_OWNER
+                } else {
+                    0
+                };
+            // A message sent from the client has no kernel buffer to hand back.
+            let msg_payload = self.msg_payload.take().unwrap_or(SubSliceMut::new(&mut []));
+            client.send_done(
+                self.dest_eid.get(),
+                self.msg_type.get(),
+                msg_tag,
+                result,
+                msg_payload,
+            );
         });
     }
 }
