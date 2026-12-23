@@ -49,7 +49,8 @@ use core::mem::offset_of;
 
 use crate::image_loader::convert_dma_cptra_addr_to_mcu_addr;
 use crate::{
-    sha_finish, sha_init, sha_update, HashAlgo, ScratchAlloc, SHA_CHUNK_SIZE, SHA_CONTEXT_SIZE,
+    sha_dma, sha_finish, sha_init, sha_update, HashAlgo, ScratchAlloc, SHA_CHUNK_SIZE,
+    SHA_CONTEXT_SIZE,
 };
 
 async fn read_flash_header(
@@ -577,6 +578,7 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
             self.verify_mcu_or_soc_image(
                 image_header.offset as usize,
                 image_header.size as usize,
+                image_len,
                 &metadata,
             )
             .await?;
@@ -689,32 +691,17 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                 continue;
             }
 
-            // Compute SHA-384 of the downloaded image
-            let hash_context = self
+            let mut digest = self
                 .alloc
-                .alloc(SHA_CONTEXT_SIZE)
+                .alloc(HashAlgo::Sha384.hash_size())
                 .map_err(|_| ErrorCode::Fail)?;
-            let mut hasher = sha_init(self.alloc, hash_context, HashAlgo::Sha384, &[])
-                .await
-                .map_err(|_| ErrorCode::Fail)?;
-            let mut buffer = [0u8; SHA_CHUNK_SIZE];
-            let mut total_bytes_read = 0;
-            let img_offset = image_header.offset as usize;
-            let img_size = image_header.size as usize;
-            while total_bytes_read < img_size {
-                let bytes_to_read = (img_size - total_bytes_read).min(SHA_CHUNK_SIZE);
-                self.staging_memory
-                    .read(img_offset + total_bytes_read, &mut buffer[..bytes_to_read])
-                    .await?;
-                sha_update(self.alloc, &mut hasher, &buffer[..bytes_to_read])
-                    .await
-                    .map_err(|_| ErrorCode::Fail)?;
-                total_bytes_read += bytes_to_read;
-            }
-            let mut hash = [0u8; 48];
-            sha_finish(self.alloc, &mut hasher, &mut hash)
-                .await
-                .map_err(|_| ErrorCode::Fail)?;
+            self.hash_staged_image(
+                image_header.offset as usize,
+                image_header.size as usize,
+                self.staging_memory.size(),
+                &mut digest,
+            )
+            .await?;
 
             // Compare against the digest in the staged auth manifest
             let metadata = self
@@ -724,7 +711,7 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                     image_header.identifier,
                 )
                 .await?;
-            if hash != metadata.digest {
+            if digest[..] != metadata.digest[..] {
                 console_writeln!(
                     Console::<DefaultSyscalls>::writer(),
                     "[FW Upd] Image 0x{:x} digest mismatch with running firmware",
@@ -1065,8 +1052,83 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
         &mut self,
         image_offset: usize,
         len: usize,
+        downloaded_len: usize,
         metadata: &AuthManifestImageMetadata,
     ) -> Result<(), ErrorCode> {
+        let mut digest = self
+            .alloc
+            .alloc(HashAlgo::Sha384.hash_size())
+            .map_err(|_| ErrorCode::Fail)?;
+        self.hash_staged_image(image_offset, len, downloaded_len, &mut digest)
+            .await?;
+
+        // Compare the computed hash with the expected hash from the metadata
+        if digest[..] != metadata.digest[..] {
+            console_writeln!(
+                Console::<DefaultSyscalls>::writer(),
+                "[FW Upd] Image 0x{:x} digest mismatch",
+                metadata.component_id
+            );
+            return Err(ErrorCode::Fail);
+        }
+
+        Ok(())
+    }
+
+    /// Writes to `digest` the SHA-384 of the `len` staged bytes at `offset`, which
+    /// must end within `limit`.
+    ///
+    /// Uses `CM_SHA_DMA` when the staging memory reports a Caliptra AXI address and
+    /// `sha_dma_range()` accepts the range, else streams the bytes through `CM_SHA`.
+    /// A `CM_SHA_DMA` error is not retried with `CM_SHA`, so a Caliptra runtime
+    /// without `CM_SHA_DMA` fails verification.
+    async fn hash_staged_image(
+        &self,
+        offset: usize,
+        len: usize,
+        limit: usize,
+        digest: &mut [u8],
+    ) -> Result<(), ErrorCode> {
+        // The TOC is re-read from staging, so bound it again before hashing.
+        if offset.checked_add(len).is_none_or(|end| end > limit) {
+            console_writeln!(
+                Console::<DefaultSyscalls>::writer(),
+                "[FW Upd] Image at offset {} len {} exceeds {}",
+                offset,
+                len,
+                limit
+            );
+            return Err(ErrorCode::Size);
+        }
+        if let Some(base) = self.staging_memory.caliptra_axi_base() {
+            match sha_dma_range(base, offset, len) {
+                Ok((axi_addr, len)) => {
+                    console_writeln!(
+                        Console::<DefaultSyscalls>::writer(),
+                        "[FW Upd] Hashing image at offset {} with CM_SHA_DMA",
+                        offset
+                    );
+                    return sha_dma(self.alloc, HashAlgo::Sha384, axi_addr, len, digest)
+                        .await
+                        .map_err(|error| {
+                            console_writeln!(
+                                Console::<DefaultSyscalls>::writer(),
+                                "[FW Upd] ERROR: CM_SHA_DMA at offset {} failed: {:?}",
+                                offset,
+                                error
+                            );
+                            ErrorCode::Fail
+                        });
+                }
+                Err(reason) => console_writeln!(
+                    Console::<DefaultSyscalls>::writer(),
+                    "[FW Upd] Image at offset {} {}, hashing with CM_SHA",
+                    offset,
+                    reason
+                ),
+            }
+        }
+
         let hash_context = self
             .alloc
             .alloc(SHA_CONTEXT_SIZE)
@@ -1074,16 +1136,15 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
         let mut hasher = sha_init(self.alloc, hash_context, HashAlgo::Sha384, &[])
             .await
             .map_err(|_| ErrorCode::Fail)?;
-        let mut buffer = [0u8; SHA_CHUNK_SIZE];
-        let mut hash = [0u8; 48]; // SHA-384 produces a 48-byte hash
+        let mut buffer = self
+            .alloc
+            .alloc(SHA_CHUNK_SIZE)
+            .map_err(|_| ErrorCode::Fail)?;
         let mut total_bytes_read = 0;
         while total_bytes_read < len {
             let bytes_to_read = (len - total_bytes_read).min(SHA_CHUNK_SIZE);
             self.staging_memory
-                .read(
-                    image_offset + total_bytes_read,
-                    &mut buffer[..bytes_to_read],
-                )
+                .read(offset + total_bytes_read, &mut buffer[..bytes_to_read])
                 .await
                 .map_err(|_| ErrorCode::Fail)?;
             sha_update(self.alloc, &mut hasher, &buffer[..bytes_to_read])
@@ -1091,17 +1152,9 @@ impl<'a, D: DMAMapping, A: ScratchAlloc> FirmwareUpdater<'a, D, A> {
                 .map_err(|_| ErrorCode::Fail)?;
             total_bytes_read += bytes_to_read;
         }
-
-        sha_finish(self.alloc, &mut hasher, &mut hash)
+        sha_finish(self.alloc, &mut hasher, digest)
             .await
-            .map_err(|_| ErrorCode::Fail)?;
-
-        // Compare the computed hash with the expected hash from the metadata
-        if hash != metadata.digest {
-            return Err(ErrorCode::Fail);
-        }
-
-        Ok(())
+            .map_err(|_| ErrorCode::Fail)
     }
 
     pub async fn update_mcu(&mut self, flash_header: &FlashHeader) -> Result<(), ErrorCode> {
@@ -1205,6 +1258,34 @@ pub trait StagingMemory: core::fmt::Debug + Send + Sync {
     async fn read(&self, offset: usize, data: &mut [u8]) -> Result<(), ErrorCode>;
     async fn image_valid(&self, img_sz: usize) -> Result<(), ErrorCode>;
     fn size(&self) -> usize;
+
+    /// Caliptra's AXI address of staging offset 0, used to hash staged images with
+    /// `CM_SHA_DMA`; `None` (the default) keeps `CM_SHA`. Return `Some` only if the
+    /// running Caliptra runtime supports `CM_SHA_DMA`: failures are not retried with `CM_SHA`.
+    fn caliptra_axi_base(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// Caliptra's AXI range for the staged bytes `[offset, offset + len)`, or why
+/// `CM_SHA_DMA` cannot hash it: Caliptra needs a non-empty, 4-byte aligned range
+/// inside one 4 GiB block.
+fn sha_dma_range(base: u64, offset: usize, len: usize) -> Result<(u64, u32), &'static str> {
+    let len = u32::try_from(len).map_err(|_| "is too large")?;
+    if len == 0 {
+        return Err("is empty");
+    }
+    let addr = base.checked_add(offset as u64).ok_or("is out of range")?;
+    if (addr | u64::from(len)) & 3 != 0 {
+        return Err("is not 4-byte aligned");
+    }
+    let last = addr
+        .checked_add(u64::from(len) - 1)
+        .ok_or("is out of range")?;
+    if addr >> 32 != last >> 32 {
+        return Err("crosses a 4 GiB boundary");
+    }
+    Ok((addr, len))
 }
 
 async fn apply_image(
@@ -1470,6 +1551,7 @@ impl StagedAuthManifest {
 mod tests {
     extern crate std;
 
+    mod sha_dma;
     mod svn;
 
     use super::*;

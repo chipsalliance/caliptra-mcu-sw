@@ -1086,6 +1086,39 @@ mod test {
         lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    // Stages the update in SRAM that Caliptra's DMA can read, so verification
+    // hashes each image with CM_SHA_DMA. The firmware stops after verification.
+    // A digest mismatch on this path is covered by the caliptra-api unit tests.
+    #[cfg(hw_rev = "latest")]
+    #[test]
+    fn test_firmware_update_axi_staging_with_sha_dma() {
+        let lock = TEST_LOCK.lock().unwrap();
+        env::set_var(
+            "CPTRA_EMULATOR_SS_MCI_OFFSET",
+            format!("0x{:016x}", MCI_BASE_AXI_ADDRESS),
+        );
+        let i3c_port = PortPicker::new().random(true).pick().unwrap().into();
+        let opts = create_firmware_update_test_options_build(
+            "test-firmware-update-axi-staging",
+            true,
+            i3c_port,
+            None,
+        );
+        let output = runtime_command_with_options(&opts)
+            .output()
+            .expect("Failed to run emulator");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(0), "{log}");
+        assert!(log.contains("with CM_SHA_DMA"), "{log}");
+        assert!(!log.contains("hashing with CM_SHA"), "{log}");
+        assert!(log.contains("[FW Upd] AXI-staged update verified"), "{log}");
+        lock.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// PLDM transfer benchmark: transfers 64KB, then rejects the incomplete image.
     /// Run with RUST_LOG=info to see KB/s output from the UA.
     #[test]
