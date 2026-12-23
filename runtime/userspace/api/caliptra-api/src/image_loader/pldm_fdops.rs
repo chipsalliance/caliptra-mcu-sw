@@ -110,8 +110,15 @@ impl<'a> StreamingFdOps<'a> {
             } else if state == State::DownloadingPayload {
                 let bytes_to_copy = data.len().min(ctx.total_length - ctx.total_downloaded);
                 let end = start + bytes_to_copy;
-                let dst = ctx
-                    .payload
+                if ctx.payload_dst == 0 {
+                    return Err(pldm_errors::FW_DOWNLOAD_ERROR);
+                }
+                // SAFETY: pldm_download_payload_chunk borrows this `total_length`-byte buffer until
+                // its guard clears payload_dst on drop; leaking that future is not supported.
+                let payload = unsafe {
+                    core::slice::from_raw_parts_mut(ctx.payload_dst as *mut u8, ctx.total_length)
+                };
+                let dst = payload
                     .get_mut(start..end)
                     .ok_or(pldm_errors::FW_DOWNLOAD_ERROR)?;
                 for (out, byte) in dst.iter_mut().zip(data) {

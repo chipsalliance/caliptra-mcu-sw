@@ -166,7 +166,10 @@ pub async fn pldm_download_payload_chunk(
         ctx.initial_offset = offset;
         ctx.current_offset = offset;
         ctx.total_downloaded = 0;
+        ctx.payload_dst = buffer.as_mut_ptr() as usize;
     });
+    // The PLDM task writes the chunk straight into `buffer`, until this returns or is dropped.
+    let _clear_dst = ClearPayloadDst;
 
     PLDM_TASK_YIELD.signal(());
     IMAGE_LOADING_TASK_YIELD.wait().await;
@@ -174,12 +177,15 @@ pub async fn pldm_download_payload_chunk(
     if state != State::PayloadDownloadComplete {
         return Err(ErrorCode::Fail);
     }
-    DOWNLOAD_CTX.lock(|ctx| {
-        for (out, byte) in buffer.iter_mut().zip(ctx.borrow().payload.iter()) {
-            *out = *byte;
-        }
-    });
     Ok(())
+}
+
+struct ClearPayloadDst;
+
+impl Drop for ClearPayloadDst {
+    fn drop(&mut self) {
+        DOWNLOAD_CTX.lock(|ctx| ctx.borrow_mut().payload_dst = 0);
+    }
 }
 
 pub async fn initialize_pldm(

@@ -39,7 +39,8 @@ pub struct DownloadCtx {
     pub verify_result: VerifyResult,
     pub header: [u8; MAX_FLASH_HEADER_SIZE],
     pub image_info: [u8; MAX_IMAGE_HEADER_SIZE],
-    pub payload: [u8; PLDM_PAYLOAD_CHUNK_SIZE],
+    /// Address of the caller's buffer while a payload chunk downloads, else 0.
+    pub payload_dst: usize,
     pub load_address: AXIAddr,
 }
 
@@ -53,7 +54,7 @@ pub static DOWNLOAD_CTX: Mutex<CriticalSectionRawMutex, RefCell<DownloadCtx>> =
         verify_result: VerifyResult::VerifySuccess,
         header: [0; MAX_FLASH_HEADER_SIZE],
         image_info: [0; MAX_IMAGE_HEADER_SIZE],
-        payload: [0; PLDM_PAYLOAD_CHUNK_SIZE],
+        payload_dst: 0,
         load_address: 0,
         last_requested_length: 0,
     }));
