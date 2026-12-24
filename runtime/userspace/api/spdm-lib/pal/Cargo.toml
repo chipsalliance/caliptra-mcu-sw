@@ -20,6 +20,7 @@ mcu-error = { workspace = true }
 zerocopy = { workspace = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 caliptra-mcu-libtock_unittest = { workspace = true }
 futures.workspace = true
 
