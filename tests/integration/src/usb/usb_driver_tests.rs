@@ -266,6 +266,36 @@ fn test_lpcip_shared_driver_setup_and_reset_cancel_pending_address_changes() {
 }
 
 #[test]
+fn test_lpcip_shared_driver_ignores_ocp_setup_behind_a_status_out_completion() {
+    let mut model = model(true);
+    connected(&mut model);
+    let host = model.lpcip_usb_host_controller.clone();
+    host.host_setup(0, &[0x80, 6, 0, 1, 0, 0, 8, 0]).unwrap();
+    assert_eq!(input(&mut model, 0).unwrap().len(), 8);
+    output(&mut model, 0, &[]).unwrap();
+    // Firmware has not serviced the Status-OUT, so its EP0 OUT interrupt is
+    // still pending when hardware claims this OCP request.
+    host.host_setup(0, &[0xa1, 0, 0x22, 0, 0, 0, 64, 0])
+        .unwrap();
+    advance(&mut model, 2000);
+    assert_ne!(
+        model
+            .mcu_bus_for_test()
+            .read(RvSize::Word, 0x2000_0000)
+            .unwrap()
+            & (1 << 8),
+        0,
+        "ROM answered a hardware-owned SETUP"
+    );
+    assert_eq!(&input(&mut model, 0).unwrap()[..8], b"OCP RECV");
+    output(&mut model, 0, &[]).unwrap();
+    assert_eq!(
+        read(&mut model, 0, [0x80, 6, 0, 1, 0, 0, 8, 0]),
+        [18, 1, 0, 2, 0, 0, 0, 64]
+    );
+}
+
+#[test]
 fn test_lpcip_shared_driver_leaves_hardware_owned_ocp_setup_untouched() {
     let mut model = model(true);
     connected(&mut model);
