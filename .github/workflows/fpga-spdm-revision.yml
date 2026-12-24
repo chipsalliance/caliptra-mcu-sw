@@ -15,8 +15,8 @@ jobs:
   build_test_binaries:
     if: ${{ vars.RUN_FPGA_CI != 'false' }}
     runs-on: [ e2-standard-8-big-disk ]
-    # Cold dual-revision builds can reach artifact upload after one hour.
-    timeout-minutes: 90
+    # Build times vary from 40 to 90 minutes. Leave room for slow runs.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:

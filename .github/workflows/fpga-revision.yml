@@ -15,7 +15,8 @@ jobs:
   build_firmware_fpga:
     if: ${{ vars.RUN_FPGA_CI != 'false' }}
     runs-on: [e2-standard-8-big-disk]
-    timeout-minutes: 45
+    # Build times vary from 20 to 45 minutes. Leave room for slow runs.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
