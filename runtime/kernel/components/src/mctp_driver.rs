@@ -29,7 +29,9 @@ use caliptra_mcu_capsules_runtime::mctp::mux::MuxMCTPDriver;
 use caliptra_mcu_capsules_runtime::mctp::recv::MCTPRxState;
 use caliptra_mcu_capsules_runtime::mctp::send::MCTPSender;
 use caliptra_mcu_capsules_runtime::mctp::send::MCTPTxState;
-use caliptra_mcu_capsules_runtime::mctp::transport_binding::MCTPI3CBinding;
+use caliptra_mcu_capsules_runtime::mctp::transport_binding::{
+    MCTPI3CBinding, MCTPTransportBinding,
+};
 use capsules_core::virtualizers::virtual_alarm::VirtualMuxAlarm;
 use core::mem::MaybeUninit;
 use kernel::capabilities;
@@ -41,17 +43,18 @@ use kernel::utilities::leasable_buffer::SubSliceMut;
 // Setup static space for the objects.
 #[macro_export]
 macro_rules! mctp_driver_component_static {
-    ($A:ty  $(,)?) => {{
+    ($A:ty $(,)?) => {{
+        use caliptra_mcu_capsules_runtime::mctp::transport_binding::MCTPI3CBinding;
+        $crate::mctp_driver_component_static!($A, MCTPI3CBinding<'static>)
+    }};
+    ($A:ty, $M:ty $(,)?) => {{
         use caliptra_mcu_capsules_runtime::mctp::driver::MCTPDriver;
         use caliptra_mcu_capsules_runtime::mctp::driver::MCTP_MAX_MESSAGE_SIZE;
         use caliptra_mcu_capsules_runtime::mctp::recv::MCTPRxState;
         use caliptra_mcu_capsules_runtime::mctp::send::MCTPTxState;
-        use caliptra_mcu_capsules_runtime::mctp::transport_binding::MCTPI3CBinding;
         use capsules_core::virtualizers::virtual_alarm::VirtualMuxAlarm;
 
-        let tx_state = kernel::static_buf!(
-            MCTPTxState<'static, VirtualMuxAlarm<'static, $A>, MCTPI3CBinding<'static>>
-        );
+        let tx_state = kernel::static_buf!(MCTPTxState<'static, VirtualMuxAlarm<'static, $A>, $M>);
         let rx_state = kernel::static_buf!(MCTPRxState<'static>);
         let rx_msg_buf = kernel::static_buf!([u8; MCTP_MAX_MESSAGE_SIZE]);
         let tx_msg_buf = kernel::static_buf!([u8; MCTP_MAX_MESSAGE_SIZE]);
@@ -68,22 +71,21 @@ macro_rules! mctp_driver_component_static {
     }};
 }
 
-pub struct MCTPDriverComponent<A: Alarm<'static> + 'static> {
+pub struct MCTPDriverComponent<
+    A: Alarm<'static> + 'static,
+    M: MCTPTransportBinding<'static> + 'static = MCTPI3CBinding<'static>,
+> {
     board_kernel: &'static kernel::Kernel,
     driver_num: usize,
-    mux_mctp: &'static MuxMCTPDriver<'static, VirtualMuxAlarm<'static, A>, MCTPI3CBinding<'static>>,
+    mux_mctp: &'static MuxMCTPDriver<'static, VirtualMuxAlarm<'static, A>, M>,
     msg_type: MessageType,
 }
 
-impl<A: Alarm<'static>> MCTPDriverComponent<A> {
+impl<A: Alarm<'static>, M: MCTPTransportBinding<'static>> MCTPDriverComponent<A, M> {
     pub fn new(
         board_kernel: &'static kernel::Kernel,
         driver_num: usize,
-        mux_mctp: &'static MuxMCTPDriver<
-            'static,
-            VirtualMuxAlarm<'static, A>,
-            MCTPI3CBinding<'static>,
-        >,
+        mux_mctp: &'static MuxMCTPDriver<'static, VirtualMuxAlarm<'static, A>, M>,
         msg_type: MessageType,
     ) -> Self {
         Self {
@@ -95,11 +97,9 @@ impl<A: Alarm<'static>> MCTPDriverComponent<A> {
     }
 }
 
-impl<A: Alarm<'static>> Component for MCTPDriverComponent<A> {
+impl<A: Alarm<'static>, M: MCTPTransportBinding<'static>> Component for MCTPDriverComponent<A, M> {
     type StaticInput = (
-        &'static mut MaybeUninit<
-            MCTPTxState<'static, VirtualMuxAlarm<'static, A>, MCTPI3CBinding<'static>>,
-        >,
+        &'static mut MaybeUninit<MCTPTxState<'static, VirtualMuxAlarm<'static, A>, M>>,
         &'static mut MaybeUninit<MCTPRxState<'static>>,
         &'static mut MaybeUninit<[u8; MCTP_MAX_MESSAGE_SIZE]>,
         &'static mut MaybeUninit<[u8; MCTP_MAX_MESSAGE_SIZE]>,

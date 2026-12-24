@@ -7,7 +7,8 @@ authors.workspace = true
 edition.workspace = true
 
 [dependencies]
-caliptra-mcu-usb-common = { workspace = true, optional = true, features = ["test-stress"] }
+caliptra-mcu-usb-common = { workspace = true, optional = true }
+caliptra-mcu-usb-driver = { workspace = true, optional = true }
 arrayvec.workspace = true
 capsules-core.workspace = true
 capsules-extra.workspace = true
@@ -121,12 +122,17 @@ test-mci = []
 test-mctp-ctrl-cmds = ["spdm", "streaming-boot", "mctp-vdm-service"]
 test-mctp-capsule-loopback = []
 test-mctp-capsule-loopback-warm-reset = []
+test-mctp-usb-loopback = [
+	"dep:caliptra-mcu-usb-common",
+	"dep:caliptra-mcu-usb-driver",
+	"caliptra-mcu-platforms-common/test-mctp-usb-loopback",
+]
 test-mctp-user-loopback = ["mctp-vdm-service"]
 test-mctp-vdm-cmds = ["mctp-vdm-service", "userspace-log"]
 test-mctp-vdm-cmds-ram = ["test-mctp-vdm-cmds", "test-log-ram-seed", "caliptra-mcu-config/test-ram-log"]
 test-mctp-vdm-production = ["mctp-vdm-service"]
 test-mcu-mbox-driver = []
-test-usb-stress-dev0 = ["dep:caliptra-mcu-usb-common"]
+test-usb-stress-dev0 = ["dep:caliptra-mcu-usb-common", "caliptra-mcu-usb-common/test-stress"]
 test-usb-stress-dev0-htg940 = ["test-usb-stress-dev0"]
 test-mcu-mbox-cmds = ["mcu-mbox-service"]
 test-mcu-mbox-cmds-ram = ["test-mcu-mbox-cmds", "test-log-ram-seed", "caliptra-mcu-config/test-ram-log"]
