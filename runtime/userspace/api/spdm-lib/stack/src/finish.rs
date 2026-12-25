@@ -39,7 +39,6 @@ pub(crate) const FINISH_RSP_MAX_SPDM_SIZE: usize = SpdmMsgHdrPdu::SIZE + 4;
 /// 1. Encrypt the response with `ResponseHandshakeKey`
 /// 2. Destroy handshake secrets
 /// 3. Transition session state to [`SessionState::Established`]
-#[inline(never)]
 pub(crate) async fn handle_finish<Pal: SpdmPal>(
     version: SpdmVersion,
     session: &mut SessionInfo<<Pal as SpdmPalSessionCrypto>::Key, Pal::State>,

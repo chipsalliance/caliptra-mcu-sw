@@ -27,7 +27,6 @@ pub const PRODUCTION_AUTH_DEBUG_UNLOCK_TOKEN_RSP_LEN: usize = MBOX_RESP_HEADER_S
 ///
 /// On success, writes `unique_device_identifier(32) | challenge(48)` into
 /// `out` and returns [`DEBUG_UNLOCK_CHALLENGE_LEN`].
-#[inline(never)]
 pub async fn request_debug_unlock_challenge<A: ScratchAlloc>(
     _alloc: &A,
     unlock_level: u8,

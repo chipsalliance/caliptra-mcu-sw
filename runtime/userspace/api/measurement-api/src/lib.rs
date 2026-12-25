@@ -347,7 +347,6 @@ pub async fn sign<A: ScratchAlloc>(
 /// `pki_entity_slot` selects the endorsement hierarchy for the signing key.
 /// TODO: it is unused while every slot signs with the same DPE leaf key; pass
 /// it to the cert store once signing is slot-aware.
-#[inline(never)]
 pub async fn signed_measurement_evidence<A, B>(
     alloc: &A,
     key_label: &[u8; DPE_LABEL_LEN],

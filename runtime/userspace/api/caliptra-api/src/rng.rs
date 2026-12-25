@@ -27,7 +27,6 @@ const _: () = assert!(REQ_SIZE == 8);
 const RSP_HEADER_SIZE: usize = MBOX_RESP_HEADER_SIZE + 4; // +data_len field
 
 /// Generate `out.len()` random bytes from Caliptra RNG.
-#[inline(never)]
 pub async fn rng_generate<A: ScratchAlloc>(_alloc: &A, out: &mut [u8]) -> McuResult<()> {
     if out.is_empty() || out.len() > MAX_RANDOM_SIZE {
         return Err(INVARIANT);

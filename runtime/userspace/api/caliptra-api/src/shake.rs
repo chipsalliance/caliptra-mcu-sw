@@ -90,7 +90,6 @@ const _: () =
     assert!(offset_of!(CmShake256FinalResp, hash) == offset_of!(Shake256FinalResp, output));
 
 /// Begin a SHAKE256 operation using caller-owned context storage.
-#[inline(never)]
 pub async fn shake256_init<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
     alloc: &A,
     mut buffer: B,
@@ -115,7 +114,6 @@ pub async fn shake256_init<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
 }
 
 /// Append data to a running SHAKE256 operation.
-#[inline(never)]
 pub async fn shake256_update<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
     alloc: &A,
     state: &mut Shake256State<B>,
@@ -128,7 +126,6 @@ pub async fn shake256_update<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut
 }
 
 /// Finalize SHAKE256 and return its 64-byte output.
-#[inline(never)]
 pub async fn shake256_finish<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
     alloc: &A,
     state: &mut Shake256State<B>,
@@ -138,7 +135,6 @@ pub async fn shake256_finish<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut
 }
 
 /// Compute a 64-byte SHAKE256 output over one contiguous input.
-#[inline(never)]
 pub async fn shake256_hash<A: ScratchAlloc>(
     alloc: &A,
     data: &[u8],

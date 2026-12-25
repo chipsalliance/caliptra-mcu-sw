@@ -79,7 +79,6 @@ const _: () = assert!(PCR_QUOTE_MLDSA87_LEN == 6388);
 /// Generate a Caliptra ECC PCR quote into `out`, excluding the mailbox response header.
 ///
 /// The returned payload shape is PCRs, nonce, reset counters, digest, and ECC signature.
-#[inline(never)]
 pub async fn pcr_quote_ecc384<A: ScratchAlloc>(
     alloc: &A,
     nonce: Option<&[u8; NONCE_SIZE]>,
@@ -89,7 +88,6 @@ pub async fn pcr_quote_ecc384<A: ScratchAlloc>(
 }
 
 /// Generate a Caliptra MLDSA87 PCR quote into `out`, excluding the mailbox response header.
-#[inline(never)]
 pub async fn pcr_quote_mldsa87<A: ScratchAlloc>(
     alloc: &A,
     nonce: Option<&[u8; NONCE_SIZE]>,

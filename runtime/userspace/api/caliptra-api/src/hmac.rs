@@ -112,7 +112,6 @@ pub enum HkdfSalt<'a> {
 /// Compute HMAC-SHA384 over `data` using `cmk` as the key.
 ///
 /// Returns up to 48 bytes of MAC in the prefix of `out`.
-#[inline(never)]
 pub async fn cm_hmac<A: ScratchAlloc>(
     alloc: &A,
     cmk: &Cmk,
@@ -123,7 +122,6 @@ pub async fn cm_hmac<A: ScratchAlloc>(
 }
 
 /// Compute HMAC-SHA512 over `data` using `cmk` as the key.
-#[inline(never)]
 pub async fn cm_hmac_sha512<A: ScratchAlloc>(
     alloc: &A,
     cmk: &Cmk,
@@ -193,7 +191,6 @@ async fn cm_hmac_with_algorithm<A: ScratchAlloc>(
 ///
 /// If `salt` is [`HkdfSalt::Data`], it is first imported into an
 /// encrypted CMK blob via `cm_import`.
-#[inline(never)]
 pub async fn hkdf_extract<A: ScratchAlloc>(
     alloc: &A,
     salt: HkdfSalt<'_>,
@@ -229,7 +226,6 @@ pub async fn hkdf_extract<A: ScratchAlloc>(
 }
 
 /// HKDF-Expand(prk, info) → OKM as a CMK handle.
-#[inline(never)]
 pub async fn hkdf_expand<A: ScratchAlloc>(
     alloc: &A,
     prk: &Cmk,
