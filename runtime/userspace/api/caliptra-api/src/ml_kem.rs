@@ -63,7 +63,6 @@ pub const MLKEM_ENCAPSULATE_SCRATCH_PEAK: usize =
 ///
 /// * `seed_cmk` — CMK containing ML-KEM seed (seed_d || seed_z, 64 bytes).
 /// * `encaps_key` — Output buffer for the 1568-byte encapsulation key.
-#[inline(never)]
 pub async fn mlkem_key_gen<A: ScratchAlloc>(
     alloc: &A,
     seed_cmk: &Cmk,
@@ -104,7 +103,6 @@ pub async fn mlkem_key_gen<A: ScratchAlloc>(
 ///   the peer).
 ///
 /// Returns a CMK handle to the shared secret.
-#[inline(never)]
 pub async fn mlkem_encapsulate<A: ScratchAlloc>(
     alloc: &A,
     key_usage: CmKeyUsage,
@@ -150,7 +148,6 @@ pub async fn mlkem_encapsulate<A: ScratchAlloc>(
 /// * `ciphertext` — the 1568-byte ciphertext from the peer.
 ///
 /// Returns a CMK handle to the shared secret.
-#[inline(never)]
 pub async fn mlkem_decapsulate<A: ScratchAlloc>(
     alloc: &A,
     key_usage: CmKeyUsage,

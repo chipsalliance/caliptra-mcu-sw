@@ -23,7 +23,6 @@ const PURE_MLDSA_DOMAIN_SEPARATOR: u8 = 0;
 ///
 /// `raw_public_key` is the 2,592-byte ML-DSA-87 key returned by DPE
 /// `CertifyKey`, not its DER SubjectPublicKeyInfo encoding.
-#[inline(never)]
 pub async fn mldsa87_compute_tr<A: ScratchAlloc>(
     alloc: &A,
     raw_public_key: &[u8; CERTIFY_KEY_MLDSA87_PUBKEY_SIZE],
@@ -36,7 +35,6 @@ pub async fn mldsa87_compute_tr<A: ScratchAlloc>(
 ///
 /// For pure ML-DSA this computes:
 /// `SHAKE256(tr || 0x00 || len(context) || context || message_parts..., 64)`.
-#[inline(never)]
 pub async fn mldsa87_compute_mu<A: ScratchAlloc>(
     alloc: &A,
     tr: &[u8; MLDSA87_TR_SIZE],

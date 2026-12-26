@@ -28,7 +28,6 @@ struct EcdsaVerifyReq {
 
 const _: () = assert!(size_of::<EcdsaVerifyReq>() == 4 + 5 * ECDSA_P384_COORD_SIZE);
 
-#[inline(never)]
 pub async fn ecdsa_verify<A: ScratchAlloc>(
     alloc: &A,
     pubkey_x: &[u8; ECDSA_P384_COORD_SIZE],

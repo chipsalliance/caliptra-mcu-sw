@@ -67,7 +67,6 @@ const FINISH_RSP_SIZE: usize = MBOX_RESP_HEADER_SIZE + CMK_SIZE;
 ///
 /// Writes the encrypted context (needed for [`ecdh_finish`]) and our
 /// public exchange data (to be sent to the peer in KEY_EXCHANGE_RSP).
-#[inline(never)]
 pub async fn ecdh_generate<A: ScratchAlloc>(
     alloc: &A,
     context: &mut [u8],
@@ -114,7 +113,6 @@ pub async fn ecdh_generate<A: ScratchAlloc>(
 ///   for SPDM key schedule).
 /// * `peer_exchange_data` — the peer's public exchange data from
 ///   KEY_EXCHANGE request.
-#[inline(never)]
 pub async fn ecdh_finish<A: ScratchAlloc>(
     alloc: &A,
     context: &[u8],

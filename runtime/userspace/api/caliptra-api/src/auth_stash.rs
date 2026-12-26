@@ -116,7 +116,6 @@ const _: () = assert!(AUTHORIZE_AND_STASH_RESP_LEN == 12);
 /// The helper preserves Caliptra's public `SKIP_STASH` behavior through
 /// [`AuthorizeAndStashFlags`]. Measurement API callers that manage DPE/PCR
 /// state themselves should pass [`AuthorizeAndStashFlags::SKIP_STASH`].
-#[inline(never)]
 pub async fn authorize_and_stash<A: ScratchAlloc>(
     alloc: &A,
     params: &AuthorizeAndStashParams,

@@ -20,7 +20,6 @@ const EXTEND_PCR31_REQ_LEN: usize = 4 + 4 + PCR31_MEASUREMENT_SIZE;
 const _: () = assert!(EXTEND_PCR31_REQ_LEN == 56);
 
 /// Extend Caliptra PCR31 with a SHA-384 measurement.
-#[inline(never)]
 pub async fn extend_pcr31(measurement: &[u8; PCR31_MEASUREMENT_SIZE]) -> McuResult<()> {
     let req = build_extend_pcr31_req(measurement)?;
     let mut rsp = [0u8; MBOX_RESP_HEADER_SIZE];

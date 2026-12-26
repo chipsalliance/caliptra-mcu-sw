@@ -71,7 +71,6 @@ const _: () =
 ///
 /// Only `manifest_size` bytes are placed on the wire; the caller never
 /// materializes the 24 KiB fixed-size upstream request value.
-#[inline(never)]
 pub async fn set_owner_auth_manifest<A: ScratchAlloc>(alloc: &A, manifest: &[u8]) -> McuResult<()> {
     check_manifest_len(manifest.len())?;
 
