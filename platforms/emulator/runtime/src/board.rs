@@ -446,6 +446,14 @@ impl caliptra_mcu_romtime::Exit for EmulatorExiter {
 /// # Safety
 /// Accesses memory, memory-mapped registers and CSRs.
 pub unsafe fn main() {
+    let main_loop_cap = create_capability!(capabilities::MainLoopCapability);
+    let (board_kernel, veer, chip) = start();
+    board_kernel.kernel_loop(veer, chip, None::<&kernel::ipc::IPC<0>>, &main_loop_cap);
+}
+
+/// Board setup, kept out of `main` so its stack frame is freed before the kernel loop.
+#[inline(never)]
+unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip) {
     if cfg!(feature = "test-do-nothing") {
         loop {}
     }
@@ -640,7 +648,6 @@ pub unsafe fn main() {
     let process_mgmt_cap = create_capability!(capabilities::ProcessManagementCapability);
     let memory_allocation_cap = create_capability!(capabilities::MemoryAllocationCapability);
 
-    let main_loop_cap = create_capability!(capabilities::MainLoopCapability);
     let board_kernel = static_init!(kernel::Kernel, kernel::Kernel::new(&*addr_of!(PROCESSES)));
 
     // Configure kernel debug gpios as early as possible
@@ -1385,7 +1392,7 @@ pub unsafe fn main() {
     mci_wdt.disable_wdt();
 
     mci_wdt.set_flow_milestone(McuBootMilestones::FIRMWARE_OS_INITIALIZED.into());
-    board_kernel.kernel_loop(veer, chip, None::<&kernel::ipc::IPC<0>>, &main_loop_cap);
+    (board_kernel, veer, chip)
 }
 
 #[allow(unused)]
