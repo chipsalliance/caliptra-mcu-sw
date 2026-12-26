@@ -183,9 +183,10 @@ const FAULT_RESPONSE: capsules_system::process_policies::PanicFaultPolicy =
     capsules_system::process_policies::PanicFaultPolicy {};
 
 /// Dummy buffer that causes the linker to reserve enough space for the stack.
+/// This sets the kernel stack size; the manifest's `[kernel] stack` does not.
 #[no_mangle]
 #[link_section = ".stack_buffer"]
-pub static mut STACK_MEMORY: [u8; 0x2000] = [0; 0x2000];
+pub static mut STACK_MEMORY: [u8; 0x1000] = [0; 0x1000];
 #[no_mangle]
 pub static mut PIC: Pic = Pic::new(MCU_MEMORY_MAP.pic_offset);
 
@@ -441,6 +442,7 @@ pub unsafe fn main() {
 }
 
 /// Board setup, kept out of `main` so its stack frame is freed before the kernel loop.
+/// `STACK_MEMORY` relies on this: inlining setup into `main` needs a larger stack.
 #[inline(never)]
 unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip) {
     if cfg!(feature = "test-do-nothing") {
