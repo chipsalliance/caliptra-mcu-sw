@@ -2640,7 +2640,6 @@ dependencies = [
  "caliptra-mcu-config-emulator",
  "caliptra-mcu-config-fpga",
  "caliptra-mcu-registers-generated",
- "caliptra-mcu-rom-common",
  "caliptra-mcu-romtime",
  "caliptra-registers",
  "tock-registers",
