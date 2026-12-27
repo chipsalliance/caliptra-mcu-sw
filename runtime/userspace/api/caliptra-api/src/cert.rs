@@ -79,27 +79,13 @@ const _: () =
 /// Populate the signed IDevID ECC-384 certificate into Caliptra via
 /// the `POPULATE_IDEV_ECC384_CERT` mailbox command.
 pub async fn populate_idev_ecc384_cert<A: ScratchAlloc>(alloc: &A, cert: &[u8]) -> McuResult<()> {
-    if cert.is_empty() || cert.len() > POPULATE_IDEV_MAX_CERT_SIZE {
-        return Err(INVARIANT);
-    }
-
-    let req_len = PREFIX_LEN + POPULATE_IDEV_MAX_CERT_SIZE;
-    let mut req = alloc.alloc(req_len)?;
-    req.fill(0);
-
-    {
-        let prefix = PopulateIdevCertReqHeader::mut_from_bytes(&mut req[..PREFIX_LEN])
-            .map_err(|_| INVARIANT)?;
-        prefix.cert_size = U32::new(cert.len() as u32);
-    }
-    req[PREFIX_LEN..PREFIX_LEN + cert.len()].copy_from_slice(cert);
-    let checksum = calc_checksum(CMD_POPULATE_IDEV_ECC384_CERT, &req);
-    req[..4].copy_from_slice(&checksum.to_le_bytes());
-
-    let mut rsp = alloc.alloc(MBOX_RESP_HEADER_SIZE)?;
-    let _rsp_len = crate::wire::mbox_execute(CMD_POPULATE_IDEV_ECC384_CERT, &req, &mut rsp).await?;
-
-    Ok(())
+    populate_idev_cert(
+        alloc,
+        CMD_POPULATE_IDEV_ECC384_CERT,
+        POPULATE_IDEV_MAX_CERT_SIZE,
+        cert,
+    )
+    .await
 }
 
 /// Maximum IDevID ML-DSA-87 cert size accepted by Caliptra
@@ -148,7 +134,25 @@ pub fn mldsa87_cert_der_len(header_word: u32, partition_size: usize) -> Option<u
 /// syscall) would hold the Caliptra mailbox with EXECUTE asserted long enough to
 /// starve other mailbox users. The caller stages the certificate first.
 pub async fn populate_idev_mldsa87_cert<A: ScratchAlloc>(alloc: &A, cert: &[u8]) -> McuResult<()> {
-    if cert.is_empty() || cert.len() > POPULATE_IDEV_MLDSA87_MAX_CERT_SIZE {
+    populate_idev_cert(
+        alloc,
+        CMD_POPULATE_IDEV_MLDSA87_CERT,
+        POPULATE_IDEV_MLDSA87_MAX_CERT_SIZE,
+        cert,
+    )
+    .await
+}
+
+/// Send `cert` as a `chksum | cert_size | cert` populate request. Caliptra
+/// copies a short request into a zeroed request struct, so the unused tail of
+/// the certificate field is not transmitted.
+async fn populate_idev_cert<A: ScratchAlloc>(
+    alloc: &A,
+    cmd: u32,
+    max_cert_size: usize,
+    cert: &[u8],
+) -> McuResult<()> {
+    if cert.is_empty() || cert.len() > max_cert_size {
         return Err(INVARIANT);
     }
 
@@ -156,36 +160,30 @@ pub async fn populate_idev_mldsa87_cert<A: ScratchAlloc>(alloc: &A, cert: &[u8])
     for b in cert {
         bytesum = bytesum.wrapping_add(u32::from(*b));
     }
-    let header = populate_idev_mldsa87_header(cert.len() as u32, bytesum);
+    let header = populate_idev_header(cmd, cert.len() as u32, bytesum);
 
     let mut rsp = alloc.alloc(MBOX_RESP_HEADER_SIZE)?;
-    let _rsp_len = crate::wire::mbox_execute_slice(
-        CMD_POPULATE_IDEV_MLDSA87_CERT,
-        Some(header.as_bytes()),
-        cert,
-        &mut rsp,
-    )
-    .await?;
+    let _rsp_len =
+        crate::wire::mbox_execute_slice(cmd, Some(header.as_bytes()), cert, &mut rsp).await?;
 
     Ok(())
 }
 
-/// Build the `chksum(4) | cert_size(4)` request header for
-/// `POPULATE_IDEV_MLDSA87_CERT`.
+/// Build the `chksum(4) | cert_size(4)` request header for the
+/// `POPULATE_IDEV_*_CERT` command `cmd`.
 ///
 /// The mailbox checksum covers the certificate bytes as well as the header.
 /// Because [`calc_checksum`] already returns the *negated* running sum, folding
 /// in the payload's byte-sum is a single subtraction:
 /// `0 - (S_hdr + S_cert) == calc_checksum(cmd, hdr) - S_cert`.
-fn populate_idev_mldsa87_header(cert_size: u32, cert_bytesum: u32) -> PopulateIdevCertReqHeader {
+fn populate_idev_header(cmd: u32, cert_size: u32, cert_bytesum: u32) -> PopulateIdevCertReqHeader {
     let mut header = PopulateIdevCertReqHeader {
         // chksum stays 0 while it is summed over, matching Caliptra, which
         // verifies over the payload following that field.
         chksum: U32::new(0),
         cert_size: U32::new(cert_size),
     };
-    let chksum =
-        calc_checksum(CMD_POPULATE_IDEV_MLDSA87_CERT, header.as_bytes()).wrapping_sub(cert_bytesum);
+    let chksum = calc_checksum(cmd, header.as_bytes()).wrapping_sub(cert_bytesum);
     header.chksum = U32::new(chksum);
     header
 }
@@ -255,22 +253,11 @@ async fn get_idev_csr_inner(cmd: u32, csr_out: &mut [u8]) -> McuResult<Option<us
     if actual < VAR_SIZE_RSP_PREFIX_LEN {
         return Err(INVARIANT);
     }
-    let data_size = u32::from_le_bytes([csr_out[8], csr_out[9], csr_out[10], csr_out[11]]);
+    let data_size = var_size_rsp_len(csr_out)?;
     if data_size == u32::MAX {
         return Ok(None);
     }
-    let data_size = data_size as usize;
-    if data_size == 0
-        || data_size > csr_out.len() - VAR_SIZE_RSP_PREFIX_LEN
-        || VAR_SIZE_RSP_PREFIX_LEN + data_size > actual
-    {
-        return Err(INVARIANT);
-    }
-    csr_out.copy_within(
-        VAR_SIZE_RSP_PREFIX_LEN..VAR_SIZE_RSP_PREFIX_LEN + data_size,
-        0,
-    );
-    Ok(Some(data_size))
+    move_var_size_data(csr_out, actual, data_size as usize).map(Some)
 }
 
 /// `GET_ATTESTED_*_CSR` request size on the wire:
@@ -317,11 +304,14 @@ async fn get_attested_csr_inner(
     // Build the 40-byte request on the stack (small enough to not bloat the
     // async future captured by an embassy task; the prior approach held a
     // 12,812-byte AttestedCsrResp across `.await`, which we explicitly avoid).
+    let mut body = [0u8; ATTESTED_CSR_REQ_LEN - 4];
+    let (key, nonce_dst) = body.split_at_mut(4);
+    key.copy_from_slice(&key_id.to_le_bytes());
+    nonce_dst.copy_from_slice(nonce);
     let mut req = [0u8; ATTESTED_CSR_REQ_LEN];
-    req[4..8].copy_from_slice(&key_id.to_le_bytes());
-    req[8..ATTESTED_CSR_REQ_LEN].copy_from_slice(nonce);
-    let checksum = calc_checksum(cmd, &req[4..]);
-    req[..4].copy_from_slice(&checksum.to_le_bytes());
+    let (chksum, req_body) = req.split_at_mut(4);
+    chksum.copy_from_slice(&calc_checksum(cmd, &body).to_le_bytes());
+    req_body.copy_from_slice(&body);
 
     // Use the caller's buffer as the mailbox response buffer; afterwards
     // memmove the CSR data over the response prefix.
@@ -329,17 +319,27 @@ async fn get_attested_csr_inner(
     if actual < VAR_SIZE_RSP_PREFIX_LEN {
         return Err(INVARIANT);
     }
-    let data_size = u32::from_le_bytes([csr_out[8], csr_out[9], csr_out[10], csr_out[11]]) as usize;
-    if data_size == 0
-        || data_size > csr_out.len() - VAR_SIZE_RSP_PREFIX_LEN
-        || VAR_SIZE_RSP_PREFIX_LEN + data_size > actual
-    {
+    let data_size = var_size_rsp_len(csr_out)? as usize;
+    move_var_size_data(csr_out, actual, data_size)
+}
+
+/// Read the little-endian `data_size` field of a variable-size response.
+fn var_size_rsp_len(rsp: &[u8]) -> McuResult<u32> {
+    rsp.get(MBOX_RESP_HEADER_SIZE..VAR_SIZE_RSP_PREFIX_LEN)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or(INVARIANT)
+}
+
+/// Validate `data_size` against the response and move the data to offset 0.
+fn move_var_size_data(rsp: &mut [u8], actual: usize, data_size: usize) -> McuResult<usize> {
+    let end = VAR_SIZE_RSP_PREFIX_LEN
+        .checked_add(data_size)
+        .ok_or(INVARIANT)?;
+    if data_size == 0 || end > rsp.len() || end > actual {
         return Err(INVARIANT);
     }
-    csr_out.copy_within(
-        VAR_SIZE_RSP_PREFIX_LEN..VAR_SIZE_RSP_PREFIX_LEN + data_size,
-        0,
-    );
+    rsp.copy_within(VAR_SIZE_RSP_PREFIX_LEN..end, 0);
     Ok(data_size)
 }
 
@@ -358,7 +358,7 @@ mod tests {
             (8192, u32::MAX),
             (547, 12_345),
         ] {
-            let header = populate_idev_mldsa87_header(cert_size, bytesum);
+            let header = populate_idev_header(CMD_POPULATE_IDEV_MLDSA87_CERT, cert_size, bytesum);
             assert_eq!(header.cert_size.get(), cert_size);
             // Field order on the wire, not just the values.
             assert_eq!(&header.as_bytes()[4..8], &cert_size.to_le_bytes());
