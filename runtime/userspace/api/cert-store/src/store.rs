@@ -63,39 +63,6 @@ impl<F: core::future::Future> core::future::Future for NoInlineFut<F> {
     }
 }
 
-#[cfg(test)]
-struct TestSha384([u8; SHA384_HASH_SIZE], usize);
-
-#[cfg(test)]
-impl TestSha384 {
-    const fn new() -> Self {
-        Self([0u8; SHA384_HASH_SIZE], 0)
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            let idx = self.1 % SHA384_HASH_SIZE;
-            self.0[idx] = self.0[idx]
-                .wrapping_mul(31)
-                .wrapping_add(b ^ (self.1 as u8));
-            self.1 += 1;
-        }
-    }
-
-    fn finish(self, out: &mut [u8; SHA384_HASH_SIZE]) {
-        *out = self.0;
-    }
-}
-
-#[cfg(test)]
-fn test_sha384(bytes: &[u8]) -> [u8; SHA384_HASH_SIZE] {
-    let mut hasher = TestSha384::new();
-    hasher.update(bytes);
-    let mut out = [0u8; SHA384_HASH_SIZE];
-    hasher.finish(&mut out);
-    out
-}
-
 async fn compute_root_hash<A: ScratchAlloc>(
     alloc: &A,
     root_cert: &[u8],
@@ -111,7 +78,7 @@ async fn compute_root_hash<A: ScratchAlloc>(
     #[cfg(test)]
     {
         let _ = sha_buf;
-        Ok(test_sha384(root_cert))
+        Ok(tests::test_sha384(root_cert))
     }
 }
 
@@ -934,6 +901,23 @@ impl<S: EndorsementStorage> TaskCertStore<S> {
         Ok(stream)
     }
 
+    /// Reject a mutation while another task's stream is active. With
+    /// `restart`, a stream owned by this task may be replaced.
+    #[cfg(feature = "set-certificate")]
+    fn validate_stream_availability(
+        &self,
+        role: EndorsementRole,
+        algo: CertificateAlgorithm,
+        restart: bool,
+    ) -> McuResult<()> {
+        if self.cert_slot(role).active_stream(algo).is_some()
+            && (!restart || self.owned_stream(role, algo).is_err())
+        {
+            return Err(cert_errors::STORAGE_BUSY);
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "set-certificate")]
     fn abort_owned_stream_under_guard(&self, guard: &OperationGuard<'_, S>) -> McuResult<()> {
         self.owned_stream(guard.role, guard.algo)?;
@@ -956,11 +940,7 @@ impl<S: EndorsementStorage> TaskCertStore<S> {
         Option<ArmedEndorsementWrite>,
     )> {
         let (role, algo) = (guard.role, guard.algo);
-        if self.cert_slot(role).active_stream(algo).is_some()
-            && (!restart || self.owned_stream(role, algo).is_err())
-        {
-            return Err(cert_errors::STORAGE_BUSY);
-        }
+        self.validate_stream_availability(role, algo, restart)?;
         let key_pair_id = self.shared.validate_key_id(role, key_pair_id)?;
         if cert_info != CERT_MODEL_ALIAS_CERT {
             return Err(cert_errors::INVALID_ENDORSEMENT);
@@ -1225,13 +1205,10 @@ impl<S: EndorsementStorage> TaskCertStore<S> {
         let result: McuResult<()> = async {
             let chain = managed_endorsement(self, role, algo)?;
             self.verify_stream_auth(alloc, stream, &chain).await?;
-            let computed_root = match root_hash {
-                Some(expected) => {
-                    validate_streamed_root_hash(alloc, &chain, expected, data_len).await?;
-                    *expected
-                }
-                None => compute_streamed_root_hash(alloc, &chain, data_len).await?,
-            };
+            let computed_root = compute_streamed_root_hash(alloc, &chain, data_len).await?;
+            if root_hash.is_some_and(|expected| *expected != computed_root) {
+                return Err(cert_errors::INVALID_ENDORSEMENT);
+            }
             let chain = chain
                 .finish_stream_update(key_pair_id, cert_info, &computed_root, data_len)
                 .await?;
@@ -1279,10 +1256,8 @@ impl<S: EndorsementStorage> TaskCertStore<S> {
     ) -> McuResult<()> {
         let (role, algo) = (guard.role, guard.algo);
         self.shared.policy.validate_role(role)?;
-        if (self.cert_slot(role).active_stream(algo).is_some()
-            && (!restart || self.owned_stream(role, algo).is_err()))
-            || self.cert_slot(role).any_region_has_readers(algo)
-        {
+        self.validate_stream_availability(role, algo, restart)?;
+        if self.cert_slot(role).any_region_has_readers(algo) {
             return Err(cert_errors::STORAGE_BUSY);
         }
         let chain = managed_endorsement(self, role, algo)?;
@@ -1350,11 +1325,7 @@ impl<S: EndorsementStorage> TaskCertStore<S> {
     ) -> McuResult<()> {
         let (role, algo) = (guard.role, guard.algo);
         if offset == 0 {
-            if self.cert_slot(role).active_stream(algo).is_some()
-                && self.owned_stream(role, algo).is_err()
-            {
-                return Err(cert_errors::STORAGE_BUSY);
-            }
+            self.validate_stream_availability(role, algo, true)?;
             if total_size == 0 {
                 if !data.is_empty() {
                     return Err(cert_errors::INVALID_ENDORSEMENT);
@@ -1716,7 +1687,7 @@ async fn compute_streamed_hash<A: ScratchAlloc, S: EndorsementStorage>(
     #[cfg(test)]
     let mut state = {
         let _ = sha_buf;
-        TestSha384::new()
+        tests::TestSha384::new()
     };
     let mut offset = 0usize;
     let mut buf = [0u8; 256];
@@ -1750,20 +1721,6 @@ async fn compute_streamed_root_hash<A: ScratchAlloc, S: EndorsementStorage>(
 ) -> McuResult<[u8; 48]> {
     let first_cert_len = streamed_first_der_len(managed, data_len).await?;
     compute_streamed_hash(alloc, managed, first_cert_len).await
-}
-
-#[cfg(feature = "set-certificate")]
-async fn validate_streamed_root_hash<A: ScratchAlloc, S: EndorsementStorage>(
-    alloc: &A,
-    managed: &ManagedEndorsementChain<S>,
-    root_hash: &[u8; 48],
-    data_len: usize,
-) -> McuResult<()> {
-    let digest = compute_streamed_root_hash(alloc, managed, data_len).await?;
-    if &digest != root_hash {
-        return Err(cert_errors::INVALID_ENDORSEMENT);
-    }
-    Ok(())
 }
 
 #[cfg(feature = "set-certificate")]
@@ -1900,6 +1857,38 @@ pub(crate) fn der_first_seq_len(buf: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic stand-in for SHA-384 in host unit tests, where the
+    /// Caliptra mailbox is unavailable. It is not a cryptographic hash.
+    pub(super) struct TestSha384([u8; SHA384_HASH_SIZE], usize);
+
+    impl TestSha384 {
+        pub(super) const fn new() -> Self {
+            Self([0u8; SHA384_HASH_SIZE], 0)
+        }
+
+        pub(super) fn update(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                let idx = self.1 % SHA384_HASH_SIZE;
+                self.0[idx] = self.0[idx]
+                    .wrapping_mul(31)
+                    .wrapping_add(b ^ (self.1 as u8));
+                self.1 += 1;
+            }
+        }
+
+        pub(super) fn finish(self, out: &mut [u8; SHA384_HASH_SIZE]) {
+            *out = self.0;
+        }
+    }
+
+    pub(super) fn test_sha384(bytes: &[u8]) -> [u8; SHA384_HASH_SIZE] {
+        let mut hasher = TestSha384::new();
+        hasher.update(bytes);
+        let mut out = [0u8; SHA384_HASH_SIZE];
+        hasher.finish(&mut out);
+        out
+    }
 
     static TEST_CERT: &[u8] = &[0x30, 0x03, 0x02, 0x01, 0x01];
     static TEST_CHAIN: &[&[u8]] = &[TEST_CERT];
