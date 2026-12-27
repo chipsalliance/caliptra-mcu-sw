@@ -81,7 +81,7 @@ fn dpe_store_lineage_contains<S: Syscalls>(
     let mut tcb_entry_count = api.manifest.header().tcb_entry_count;
     if let Some(owner) = &api.owner_policy {
         tcb_entry_count = tcb_entry_count
-            .checked_add(owner.manifest().header().tcb_entry_count)
+            .checked_add(owner.manifest()?.header().tcb_entry_count)
             .and_then(|count| count.checked_add(1))
             .ok_or(MeasurementApiError::InvalidManifest)?;
     }
@@ -197,27 +197,6 @@ fn non_tcb_measurement_from_record(record: &MeasurementRecord) -> MeasurementVal
     }
 }
 
-#[cfg(test)]
-fn should_include_tcb_candidate<F>(
-    target: DpeHandleRecord,
-    expected_target_fw_id: u32,
-    candidate_fw_id: u32,
-    tcb_entry_count: u32,
-    read_record: F,
-) -> MeasurementApiResult<bool>
-where
-    F: FnMut(u32, &mut DpeHandleRecord) -> MeasurementApiResult,
-{
-    selected_ak_lineage_contains(
-        target,
-        expected_target_fw_id,
-        candidate_fw_id,
-        tcb_entry_count,
-        read_record,
-    )
-    .map(|in_lineage| !in_lineage)
-}
-
 fn selected_ak_lineage_contains<F>(
     target: DpeHandleRecord,
     expected_target_fw_id: u32,
@@ -277,6 +256,26 @@ mod tests {
     use crate::AttestationState;
     use caliptra_mcu_libsyscall_caliptra::DefaultSyscalls;
     use std::vec::Vec;
+
+    fn should_include_tcb_candidate<F>(
+        target: DpeHandleRecord,
+        expected_target_fw_id: u32,
+        candidate_fw_id: u32,
+        tcb_entry_count: u32,
+        read_record: F,
+    ) -> MeasurementApiResult<bool>
+    where
+        F: FnMut(u32, &mut DpeHandleRecord) -> MeasurementApiResult,
+    {
+        selected_ak_lineage_contains(
+            target,
+            expected_target_fw_id,
+            candidate_fw_id,
+            tcb_entry_count,
+            read_record,
+        )
+        .map(|in_lineage| !in_lineage)
+    }
 
     const TCB_FW_ID: u32 = 0x1000;
     const CHILD_TCB_FW_ID: u32 = 0x1001;

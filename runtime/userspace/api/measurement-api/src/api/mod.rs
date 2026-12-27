@@ -127,7 +127,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
             return Ok((entry, AuthManifestSource::VendorOwner));
         }
         if let Some(owner) = &self.owner_policy {
-            if let Ok(entry) = owner.manifest().lookup(fw_id) {
+            if let Ok(entry) = owner.manifest()?.lookup(fw_id) {
                 return Ok((entry, AuthManifestSource::Owner));
             }
         }
@@ -782,7 +782,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
             self.manifest.model(),
             measurement_count,
         )?;
-        for entry in self.evidence_entries() {
+        for entry in self.evidence_entries()? {
             if !evidence::inventory_evidence_eligible(entry) {
                 continue;
             }
@@ -815,7 +815,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
             validate_loaded_record::<S>(entry)?;
         }
         if let Some(owner) = &self.owner_policy {
-            let owner_manifest = owner.manifest();
+            let owner_manifest = owner.manifest()?;
             for fw_id in owner.load_list().entries() {
                 let entry = owner_manifest
                     .lookup(fw_id)
@@ -917,20 +917,23 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
         error
     }
 
-    fn evidence_entries(&self) -> impl Iterator<Item = AttestationManifestEntry> + '_ {
-        self.manifest
+    fn evidence_entries(
+        &self,
+    ) -> MeasurementApiResult<impl Iterator<Item = AttestationManifestEntry> + '_> {
+        let owner_manifest = match &self.owner_policy {
+            Some(owner) => Some(owner.manifest()?),
+            None => None,
+        };
+        Ok(self
+            .manifest
             .entries()
-            .chain(self.owner_policy.as_ref().map(|_| OWSM_ENTRY))
-            .chain(
-                self.owner_policy
-                    .iter()
-                    .flat_map(|owner| owner.manifest().entries()),
-            )
+            .chain(owner_manifest.as_ref().map(|_| OWSM_ENTRY))
+            .chain(owner_manifest.into_iter().flat_map(|owner| owner.entries())))
     }
 
     fn evidence_measurement_count(&self) -> MeasurementApiResult<usize> {
         let mut count = 0usize;
-        for entry in self.evidence_entries() {
+        for entry in self.evidence_entries()? {
             if !evidence::inventory_evidence_eligible(entry) {
                 continue;
             }
