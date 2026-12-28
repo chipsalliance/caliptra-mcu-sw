@@ -13,7 +13,7 @@ Abstract:
 --*/
 
 use caliptra_mcu_testing_common::i3c::{
-    DynamicI3cAddress, I3cBusCommand, I3cBusResponse, I3cError, I3cTcriCommandXfer,
+    DynamicI3cAddress, I3cBusCommand, I3cBusResponse, I3cError, I3cTcriCommand, I3cTcriCommandXfer,
     I3cTcriResponseXfer,
 };
 use std::collections::VecDeque;
@@ -261,6 +261,15 @@ pub struct I3cTarget {
 }
 
 impl I3cTarget {
+    /// A target whose peripheral answers private reads itself. Reads are
+    /// queued with the writes in bus order, and each response goes to the
+    /// controller as soon as the peripheral sets it.
+    pub fn new_in_order() -> Self {
+        let target = Self::default();
+        target.target.lock().unwrap().in_order = true;
+        target
+    }
+
     pub fn set_incoming_command_client(
         &mut self,
         client: Arc<dyn I3cIncomingCommandClient + Send + Sync>,
@@ -281,13 +290,19 @@ impl I3cTarget {
         // lock-ordering inversion with the emulator step lock.
         {
             let mut target = self.target.lock().unwrap();
-            if cmd.cmd.is_read() {
+            if cmd.cmd.is_read() && !target.in_order {
                 // A read belongs to the TX path, never to the RX descriptor
                 // FIFO. Retain early requests until a TX packet is available.
                 let tid = ((u64::from(cmd.cmd.clone()) >> 3) & 0xf) as u8;
                 target
                     .read_requests
                     .push_back((cmd.cmd.raw_data_len(), tid));
+                // A read carrying a command code (CP) is a recovery block read
+                // the peripheral answers from its registers, so it also needs
+                // to see the command.
+                if matches!(&cmd.cmd, I3cTcriCommand::Regular(regular) if regular.cp() != 0) {
+                    target.rx_buffer.push_back(cmd);
+                }
             } else {
                 target.rx_buffer.push_back(cmd);
             }
@@ -300,6 +315,9 @@ impl I3cTarget {
 
     pub fn get_response(&mut self) -> Option<I3cTcriResponseXfer> {
         let mut target = self.target.lock().unwrap();
+        if target.in_order {
+            return target.tx_buffer.pop_front();
+        }
         let (requested, tid) = *target.read_requests.front()?;
         let mut resp = target.tx_buffer.pop_front()?;
         target.read_requests.pop_front();
@@ -381,6 +399,8 @@ impl I3cTarget {
 #[derive(Clone, Default)]
 pub struct I3cTargetDevice {
     dynamic_address: Option<DynamicI3cAddress>,
+    /// See [`I3cTarget::new_in_order`].
+    in_order: bool,
     rx_buffer: VecDeque<I3cTcriCommandXfer>,
     tx_buffer: VecDeque<I3cTcriResponseXfer>,
     read_requests: VecDeque<(usize, u8)>,
