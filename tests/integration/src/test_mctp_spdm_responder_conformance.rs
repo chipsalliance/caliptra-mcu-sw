@@ -123,6 +123,8 @@ pub(crate) mod test {
                     .map_err(|err| format!("failed to accept SPDM connection: {err}"))?;
                 let mut test = SpdmValidatorRunner::new(Box::new(transport), test_name);
                 test.run_test(&mut spdm_stream);
+                // After a transport failure the validator still waits for a reply.
+                drop(spdm_stream);
 
                 let validator_passed = validator
                     .join()

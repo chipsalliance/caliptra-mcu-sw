@@ -154,6 +154,12 @@ jobs:
           # Cross compile for the ARM core
           export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
 
+          # Only the 2.2 subsystem has a USB device controller.
+          RUNTIME_FEATURES="test-mctp-spdm-attestation,test-mctp-spdm-attestation-pcr-quote,test-mctp-spdm-responder-conformance"
+          if [[ "${CALIPTRA_HW_REV}" == latest ]]; then
+            RUNTIME_FEATURES+=",test-mctp-usb-spdm-responder-conformance"
+          fi
+
           # Build ROM and runtime binaries
           echo "Cross compiling FPGA binaries"
           cargo xtask-fpga fpga build \
@@ -161,7 +167,7 @@ jobs:
             --rom-features "core_test" \
             --mcu_cfg mcu,0x0,0xB00C0000,2,2,2,test-fpga-flash-ctrl \
             --separate-runtimes \
-            --runtime-features "test-mctp-spdm-attestation,test-mctp-spdm-attestation-pcr-quote,test-mctp-spdm-responder-conformance"
+            --runtime-features "${RUNTIME_FEATURES}"
           sccache --show-stats
 
           mkdir -p /tmp/caliptra-binaries
@@ -279,6 +285,8 @@ jobs:
           chmod +x /tmp/spdm-emu-binaries/spdm_requester_emu
           chmod +x /tmp/spdm-emu-binaries/spdm_device_attester_sample
           chmod +x /tmp/spdm-emu-binaries/spdm_responder_emu
+          # The validator writes fixed file names, so give the USB run its own directory.
+          cp -r /tmp/spdm-emu-binaries /tmp/spdm-emu-binaries-usb
 
       - name: Install Cargo for source-switch validation
         uses: dtolnay/rust-toolchain@stable
@@ -354,6 +362,41 @@ jobs:
           else
             echo "spdm_requester_emu_output.txt not found"
           fi
+
+      - name: Execute SPDM responder tests on MCTP over USB transport
+        if: (success() || failure()) && matrix.hw-revision == 'latest'
+        run: |
+          export RUST_BACKTRACE=1
+          TEST_BIN=/tmp/caliptra-test-binaries
+          VALIDATOR_DIR=/tmp/spdm-emu-binaries-usb
+
+          sudo CALIPTRA_HW_REV="${CALIPTRA_HW_REV}" CPTRA_FIRMWARE_BUNDLE="${PWD}/all-fw.zip" \
+              SPDM_VALIDATOR_DIR="${VALIDATOR_DIR}" \
+              cargo-nextest nextest run \
+              --cargo-metadata="${TEST_BIN}/target/nextest/cargo-metadata.json" \
+              --binaries-metadata="${TEST_BIN}/target/nextest/binaries-metadata.json" \
+              --target-dir-remap="${TEST_BIN}/target" \
+              --workspace-remap=. \
+              --profile=nightly-ci-spdm-usb \
+              --run-ignored all \
+              --test-threads=1
+
+          cat "${VALIDATOR_DIR}/test.log"
+          grep -q '^test result done$' "${VALIDATOR_DIR}/test.log"
+          if grep -E 'test suite \(.*\) - pass: [0-9]+, fail: [1-9][0-9]*' "${VALIDATOR_DIR}/test.log"; then
+            echo "SPDM Validator test suite had failures."
+            exit 1
+          fi
+
+      - name: "Upload SPDM over USB test results"
+        uses: actions/upload-artifact@v7
+        if: (success() || failure()) && matrix.hw-revision == 'latest'
+        with:
+          name: caliptra-spdm-usb-test-results-${{ matrix.hw-revision }}
+          path: |
+            /tmp/spdm-emu-binaries-usb/test.log
+            /tmp/spdm-emu-binaries-usb/spdm_device_validator_output.txt
+            /tmp/spdm-emu-binaries-usb/caliptra_spdm_validator.pcap
 
       - name: "Upload SPDM test results"
         uses: actions/upload-artifact@v7

@@ -15,7 +15,7 @@ pub struct FpgaPeripherals<'a> {
     //    pub dma: caliptra_mcu_dma_driver::axicdma::AxiCDMA<'a, InternalTimers<'a>>,
     pub dma: caliptra_mcu_dma_driver::nodma::NoDMA<'a, InternalTimers<'a>>,
     pub flash_ctrl: caliptra_mcu_flash_ctrl_fpga::EmulatedFlashCtrl<'a>,
-    #[cfg(feature = "test-mctp-usb-loopback")]
+    #[cfg(feature = "mctp-usb")]
     pub usb: caliptra_mcu_usb_driver::lpcip::LpcipUsbBulkDriver<'a>,
 }
 
@@ -31,7 +31,7 @@ impl<'a> FpgaPeripherals<'a> {
             //            dma: caliptra_mcu_dma_driver::axicdma::AxiCDMA::new(caliptra_mcu_dma_driver::axicdma::DMA_CTRL_BASE, false, alarm),
             dma: caliptra_mcu_dma_driver::nodma::NoDMA::new(alarm),
             flash_ctrl: caliptra_mcu_flash_ctrl_fpga::EmulatedFlashCtrl::new(mci_regs),
-            #[cfg(feature = "test-mctp-usb-loopback")]
+            #[cfg(feature = "mctp-usb")]
             usb: caliptra_mcu_usb_driver::lpcip::LpcipUsbBulkDriver::new(
                 crate::usb::device0_params(0x0100),
             ),
@@ -56,7 +56,7 @@ impl<'a> InterruptService for FpgaPeripherals<'a> {
                 true
             });
         }
-        #[cfg(feature = "test-mctp-usb-loopback")]
+        #[cfg(feature = "mctp-usb")]
         if _interrupt == crate::usb::DEVICE0_IRQ {
             self.usb.handle_interrupt();
             return true;

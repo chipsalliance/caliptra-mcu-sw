@@ -3,17 +3,15 @@
 //! Emulator end-to-end test for DSP0283 MCTP over USB on Caliptra 2.2.
 
 use super::mctp_loopback::{
-    echo, exercise_loopback, packet, receive_message, receive_raw, set_endpoint_id, MctpBulkHost,
-    CONTROL, EP1_IN, EP1_OUT, TEST,
+    echo, exercise_loopback, packet, receive_message, set_endpoint_id, MctpBulkHost,
+    UsbMctpTransport, CONTROL, EP1_IN, EP1_OUT, TEST,
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use caliptra_emu_bus::Bus;
 use caliptra_emu_types::RvSize;
 use caliptra_mcu_emulator_periph::{LpcipUsbError, LpcipUsbHostController, LpcipUsbSpeed};
 use caliptra_mcu_hw_model::{McuHwModel, ModelEmulated};
-use caliptra_mcu_testing_common::spdm_responder_validator::transport::{
-    Transport, MAX_CMD_TIMEOUT_SECONDS, SOCKET_TRANSPORT_TYPE_MCTP,
-};
+use caliptra_mcu_testing_common::spdm_responder_validator::transport::MAX_CMD_TIMEOUT_SECONDS;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -73,26 +71,6 @@ fn enumerate(model: &mut ModelEmulated, addr: u8) -> Vec<u8> {
     control(model, 0, [0, 5, addr, 0, 0, 0, 0, 0]);
     control(model, addr, [0, 9, 1, 0, 0, 0, 0, 0]);
     configuration
-}
-
-/// Fragment an MCTP message (starting with the message type byte) into <=255 B
-/// DSP0283 packets batched into <=512 B Bulk OUT transfers.
-fn batch_mctp_message(tag: u8, msg: &[u8]) -> Vec<Vec<u8>> {
-    const MAX_MCTP_PAYLOAD: usize = 255 - 8;
-    let total = msg.chunks(MAX_MCTP_PAYLOAD).len();
-    let mut batches = Vec::new();
-    let mut batch = Vec::new();
-    for (idx, chunk) in msg.chunks(MAX_MCTP_PAYLOAD).enumerate() {
-        let pkt = packet(idx == 0, idx + 1 == total, (idx & 3) as u8, tag, chunk);
-        if !batch.is_empty() && batch.len() + pkt.len() > 512 {
-            batches.push(std::mem::take(&mut batch));
-        }
-        batch.extend_from_slice(&pkt);
-    }
-    if !batch.is_empty() {
-        batches.push(batch);
-    }
-    batches
 }
 
 struct EmulatorHost<'a> {
@@ -183,24 +161,14 @@ fn test_mctp_over_usb() {
     echo(&mut mctp(&mut model, 9), 7, &[0x77]).unwrap();
 }
 
-/// `SpdmValidatorRunner` transport adapter backed by `LpcipUsbHostController`
-/// over DSP0283 Bulk EP1 OUT/IN.
-struct UsbMctpTransport {
+/// Bulk EP1 driven from the validator thread while the test thread steps the model.
+struct ValidatorHost {
     host: LpcipUsbHostController,
     addr: u8,
-    msg_tag: u8,
 }
 
-impl UsbMctpTransport {
-    fn new(host: LpcipUsbHostController, addr: u8) -> Self {
-        Self {
-            host,
-            addr,
-            msg_tag: 0,
-        }
-    }
-
-    /// Repeat one transaction from the validator thread while the device NAKs.
+impl ValidatorHost {
+    /// Repeat one transaction while the device NAKs.
     fn retry<T>(&self, mut transaction: impl FnMut() -> Result<T, LpcipUsbError>) -> Result<T> {
         let deadline = Instant::now() + Duration::from_secs(MAX_CMD_TIMEOUT_SECONDS.into());
         while caliptra_mcu_testing_common::is_emulator_running() {
@@ -214,40 +182,15 @@ impl UsbMctpTransport {
         }
         bail!("emulator stopped")
     }
-
-    fn exchange(&mut self, req: &[u8]) -> Result<Vec<u8>> {
-        // A late reply to an earlier attempt must not match this request.
-        let tag = self.msg_tag;
-        self.msg_tag = (tag + 1) % 8;
-        for batch in batch_mctp_message(tag, req) {
-            self.bulk_out(&batch)?;
-        }
-        receive_raw(self, tag)
-    }
 }
 
-impl MctpBulkHost for UsbMctpTransport {
+impl MctpBulkHost for ValidatorHost {
     fn bulk_out(&mut self, transfer: &[u8]) -> Result<()> {
         self.retry(|| self.host.host_out(self.addr, 1, transfer))
     }
 
     fn bulk_in(&mut self) -> Result<Vec<u8>> {
         self.retry(|| self.host.host_in(self.addr, 1))
-    }
-}
-
-impl Transport for UsbMctpTransport {
-    fn target_send_and_receive(&mut self, req: &[u8], wait_for_responder: bool) -> Option<Vec<u8>> {
-        let attempts = if wait_for_responder { 10 } else { 1 };
-        (0..attempts).find_map(|_| {
-            self.exchange(req)
-                .inspect_err(|err| println!("[USB-MCTP] SPDM exchange failed: {err:#}"))
-                .ok()
-        })
-    }
-
-    fn transport_type(&self) -> u32 {
-        SOCKET_TRANSPORT_TYPE_MCTP
     }
 }
 
@@ -281,7 +224,10 @@ fn test_usb_mctp_spdm_responder_conformance() {
 
     let conformance_result = run_spdm_conformance_test(
         "USB-MCTP-SPDM-RESPONDER-VALIDATOR",
-        UsbMctpTransport::new(hw.lpcip_usb_host_controller.clone(), addr),
+        UsbMctpTransport::new(ValidatorHost {
+            host: hw.lpcip_usb_host_controller.clone(),
+            addr,
+        }),
         Duration::from_secs(9000),
     );
 

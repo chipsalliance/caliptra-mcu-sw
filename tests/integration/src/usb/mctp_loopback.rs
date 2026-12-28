@@ -4,6 +4,9 @@
 
 use anyhow::{ensure, Context, Result};
 use caliptra_mcu_testing_common::mctp_util::base_protocol::{MCTPHdr, MCTP_HDR_SIZE};
+use caliptra_mcu_testing_common::spdm_responder_validator::transport::{
+    Transport, SOCKET_TRANSPORT_TYPE_MCTP,
+};
 use zerocopy::{FromBytes, IntoBytes};
 
 pub(super) const HOST_EID: u8 = 0x08;
@@ -61,7 +64,7 @@ fn unpack_mctp_packet(seq: u8, tag: u8, raw: &[u8]) -> Result<(&[u8], bool)> {
 }
 
 /// Receive and reassemble the response to `tag`, starting with its type byte.
-pub(super) fn receive_raw(host: &mut impl MctpBulkHost, tag: u8) -> Result<Vec<u8>> {
+fn receive_raw(host: &mut impl MctpBulkHost, tag: u8) -> Result<Vec<u8>> {
     let mut message = Vec::new();
     for seq in 0u8..=u8::MAX {
         let raw = host.bulk_in()?;
@@ -79,6 +82,68 @@ pub(super) fn receive_raw(host: &mut impl MctpBulkHost, tag: u8) -> Result<Vec<u
 pub(super) fn receive_message(host: &mut impl MctpBulkHost, tag: u8) -> Result<(u8, Vec<u8>)> {
     let mut message = receive_raw(host, tag)?;
     Ok((message.remove(0), message))
+}
+
+/// Fragment an MCTP message (starting with the message type byte) into <=255 B
+/// DSP0283 packets batched into <=512 B Bulk OUT transfers.
+fn batch_mctp_message(tag: u8, msg: &[u8]) -> Vec<Vec<u8>> {
+    const MAX_MCTP_PAYLOAD: usize = 255 - 8;
+    let total = msg.chunks(MAX_MCTP_PAYLOAD).len();
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    for (idx, chunk) in msg.chunks(MAX_MCTP_PAYLOAD).enumerate() {
+        let pkt = packet(idx == 0, idx + 1 == total, (idx & 3) as u8, tag, chunk);
+        if !batch.is_empty() && batch.len() + pkt.len() > 512 {
+            batches.push(std::mem::take(&mut batch));
+        }
+        batch.extend_from_slice(&pkt);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+/// Send one MCTP message, starting with its type byte.
+fn send_message(host: &mut impl MctpBulkHost, tag: u8, msg: &[u8]) -> Result<()> {
+    batch_mctp_message(tag, msg)
+        .iter()
+        .try_for_each(|batch| host.bulk_out(batch))
+}
+
+/// Carries the SPDM validator's requests over MCTP on Bulk EP1.
+pub(super) struct UsbMctpTransport<H> {
+    host: H,
+    msg_tag: u8,
+}
+
+impl<H: MctpBulkHost> UsbMctpTransport<H> {
+    pub(super) fn new(host: H) -> Self {
+        Self { host, msg_tag: 0 }
+    }
+
+    fn exchange(&mut self, req: &[u8]) -> Result<Vec<u8>> {
+        // A late reply to an earlier attempt must not match this request.
+        let tag = self.msg_tag;
+        self.msg_tag = (tag + 1) % 8;
+        send_message(&mut self.host, tag, req)?;
+        receive_raw(&mut self.host, tag)
+    }
+}
+
+impl<H: MctpBulkHost> Transport for UsbMctpTransport<H> {
+    fn target_send_and_receive(&mut self, req: &[u8], wait_for_responder: bool) -> Option<Vec<u8>> {
+        let attempts = if wait_for_responder { 10 } else { 1 };
+        (0..attempts).find_map(|_| {
+            self.exchange(req)
+                .inspect_err(|err| println!("[USB-MCTP] SPDM exchange failed: {err:#}"))
+                .ok()
+        })
+    }
+
+    fn transport_type(&self) -> u32 {
+        SOCKET_TRANSPORT_TYPE_MCTP
+    }
 }
 
 fn expect_echo(host: &mut impl MctpBulkHost, tag: u8, data: &[u8]) -> Result<()> {

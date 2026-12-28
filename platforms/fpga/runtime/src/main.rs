@@ -27,7 +27,7 @@ mod tests;
 
 #[cfg(all(
     target_arch = "riscv32",
-    any(feature = "test-mctp-usb-loopback", feature = "test-usb-stress-dev0")
+    any(feature = "mctp-usb", feature = "test-usb-stress-dev0")
 ))]
 mod usb;
 

@@ -44,6 +44,21 @@ fn log_host_otp_lc_snapshot(hw: &DefaultHwModel, phase: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open the internal USB host. The caller must hold `TEST_LOCK`, which excludes
+/// other users of the host engine, and keep `hw` alive while it uses the host.
+pub(super) fn ulpi_host(hw: &DefaultHwModel) -> Result<FpgaUlpiUsbHost> {
+    let wrapper_size = hw.base.devs[0]
+        .map_size(0)
+        .map_err(|error| anyhow::anyhow!("read wrapper UIO mapping size: {error:?}"))?;
+    ensure!(
+        wrapper_size >= 0x10000,
+        "the internal USB host requires a 64 KiB wrapper UIO mapping"
+    );
+    // SAFETY: the mapping covers the host, and the caller keeps it alive and
+    // serializes access as documented above.
+    unsafe { FpgaUlpiUsbHost::from_wrapper_ptr(hw.base.wrapper.ptr) }
+}
+
 struct FpgaUlpiRecoveryTransport<'a> {
     host: FpgaUlpiUsbHost,
     hw: &'a mut DefaultHwModel,
@@ -51,16 +66,7 @@ struct FpgaUlpiRecoveryTransport<'a> {
 
 impl<'a> FpgaUlpiRecoveryTransport<'a> {
     fn enumerate(hw: &'a mut DefaultHwModel) -> Result<Self> {
-        let wrapper_size = hw.base.devs[0]
-            .map_size(0)
-            .map_err(|error| anyhow::anyhow!("read wrapper UIO mapping size: {error:?}"))?;
-        ensure!(
-            wrapper_size >= 0x10000,
-            "Architecture B requires a 64 KiB wrapper UIO mapping"
-        );
-        // The borrowed model keeps the UIO mapping alive, and TEST_LOCK excludes
-        // other test users of the shared host engine.
-        let host = unsafe { FpgaUlpiUsbHost::from_wrapper_ptr(hw.base.wrapper.ptr) }?;
+        let host = ulpi_host(hw)?;
         let mut transport = Self { host, hw };
         transport.host.soft_reset();
         transport.enumerate_device()?;
