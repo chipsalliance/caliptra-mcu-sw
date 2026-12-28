@@ -32,3 +32,4 @@ test-dot-recovery-reset-flow = ["caliptra-mcu-rom-common/test-dot-recovery-reset
 test-force-hitless-update = ["caliptra-mcu-rom-common/test-force-hitless-update"]
 test-rom-hooks = []
 test-stash-rom-digest = []
+test-debug-enablement-masks = []
