@@ -320,6 +320,7 @@ library integration examples, and CLI usage.
 | `apps/spdm/tools/caliptra-vdm-validator` | `caliptra-spdm-validator` | `caliptra-spdm-validator` | Validate Caliptra SPDM VDM commands only (OCP Vendor ID `0xA67F`) via SPDM over MCTP |
 | `apps/spdm/tools/ocp-dip` | `ocp-dev-identity-provision` | `ocp_dev_identity_provision_tool` | OCP DIP keypair discovery and verified CSR export (also exposes a Rust library) |
 | `apps/spdm/tools/test-session-retention` | `spdm-test-session-retention` | `spdm-test-session-retention` | Test SPDM 1.3+ PCIe DOE secure session retention across Hitless Firmware Updates |
+| `apps/mailbox/tools/test-signer-context-retention` | `test-signer-context-retention` | `test-signer-context-retention` | Run [exported-CDI signer context tests](../docs/src/testing-signer-context.md) |
 
 ```bash
 # After building libspdm once (see apps/spdm/README.md):

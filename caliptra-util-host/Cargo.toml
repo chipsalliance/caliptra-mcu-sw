@@ -13,6 +13,7 @@ members = [
     "apps/mailbox/config",
     "apps/mailbox/client",
     "apps/mailbox/server",
+    "apps/mailbox/tools/test-signer-context-retention",
     "apps/mctp-vdm/config",
     "apps/mctp-vdm/client",
     "apps/spdm/requester",
@@ -47,6 +48,7 @@ caliptra-spdm-vdm-client = { path = "apps/spdm/client" }
 caliptra-mcu-debug-unlock-signer = { path = "../common/debug-unlock-signer" }
 caliptra-mcu-command-auth-challenge-signer = { path = "../common/command-auth-challenge-signer" }
 caliptra-mcu-mbox-common = { path = "../common/mcu-mbox" }
+caliptra-api = { path = "../core/caliptra-sw/api" }
 
 # External dependencies
 SPDM-Utils = { git = "https://github.com/westerndigitalcorporation/spdm-utils.git", tag = "v0.7.1" }

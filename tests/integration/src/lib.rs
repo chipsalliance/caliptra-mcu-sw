@@ -51,6 +51,8 @@ mod test_pmp_rom_patching;
 mod test_raw_lifecycle_boot;
 #[cfg(all(test, not(feature = "fpga_realtime"), not(target_arch = "wasm32")))]
 mod test_rom_runtime_compatibility;
+#[cfg(test)]
+mod test_signer_context_retention;
 mod test_soc_boot;
 mod test_svn_manifest;
 mod test_sw_pcr_store;

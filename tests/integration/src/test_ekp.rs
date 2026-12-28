@@ -1,12 +1,11 @@
 // Licensed under the Apache-2.0 license
 
 #[cfg(all(test, not(feature = "fpga_realtime")))]
-mod test {
+pub(crate) mod test {
     use crate::test::{start_runtime_hw_model, TestParams, TEST_LOCK};
     use caliptra_mcu_hw_model::McuHwModel;
     use caliptra_mcu_mbox_common::messages::{
-        DpeSignerContextCertReq, EndorsementAlgorithm, GetOcpLockEpochKeyReportReq,
-        MailboxReqHeader, SekState,
+        DpeSignerContextCertReq, EndorsementAlgorithm, GetOcpLockEpochKeyReportReq, SekState,
     };
     use caliptra_mcu_romtime::McuBootMilestones;
     use fips204::traits::{SerDes, Verifier as MldsaVerifier};
@@ -21,7 +20,7 @@ mod test {
     const MAP_LABEL_VAL: &str = "TCG EKP Feature Set Evidence";
     const VERSION_VAL: &str = "1.00";
 
-    fn setup_ekp_test_otp(set_perma: bool) -> Vec<u8> {
+    pub(crate) fn setup_ekp_test_otp(set_perma: bool) -> Vec<u8> {
         let mut otp = vec![0u8; 4096];
         // Slot 0: Sanitized
         crate::test_hek::test::setup_otp_hek(&mut otp, 0, true, false);
@@ -398,48 +397,6 @@ mod test {
                 &[5, 1, 0, 5, 1, 0, 0, 1],
                 algo,
                 &dpe_cert_der,
-            );
-        }
-    }
-
-    #[test]
-    fn test_ekp_attested_report_survives_signer_reexport() {
-        for algo in [
-            EndorsementAlgorithm::ECDSA_384,
-            EndorsementAlgorithm::MLDSA_87,
-        ] {
-            let _lock = TEST_LOCK.lock().unwrap();
-            let mut hw = start_ekp_report_hw(false);
-            let nonce_before = [0xA0u8; 32];
-            let cert_before = export_ekp_signer_cert(&mut hw, algo);
-            let report_before = parse_ekp_report(&request_ekp_report(&mut hw, algo, nonce_before));
-            verify_ekp_report(
-                &report_before,
-                &nonce_before,
-                false,
-                8,
-                6,
-                1,
-                1,
-                &[5, 1, 0, 5, 1, 0, 0, 1],
-                algo,
-                &cert_before,
-            );
-
-            let cert_after = export_ekp_signer_cert(&mut hw, algo);
-            let nonce_after = [0xA1u8; 32];
-            let report_after = parse_ekp_report(&request_ekp_report(&mut hw, algo, nonce_after));
-            verify_ekp_report(
-                &report_after,
-                &nonce_after,
-                false,
-                8,
-                6,
-                1,
-                1,
-                &[5, 1, 0, 5, 1, 0, 0, 1],
-                algo,
-                &cert_after,
             );
         }
     }
