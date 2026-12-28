@@ -1,6 +1,7 @@
 // Licensed under the Apache-2.0 license
 
-use anyhow::{anyhow, bail, Result};
+use crate::openbmc;
+use anyhow::{anyhow, bail, Context, Result};
 use caliptra_image_gen::to_hw_format;
 use caliptra_image_types::FwVerificationPqcKeyType;
 use caliptra_mcu_builder::flash_image::build_flash_image_bytes;
@@ -12,7 +13,7 @@ use configurations::Configuration;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use utils::{
-    check_fpga_dependencies, check_host_dependencies, check_ssh_access, run_command,
+    check_fpga_dependencies, check_host_dependencies, check_ssh_access, rsync_file, run_command,
     run_command_with_output,
 };
 
@@ -38,6 +39,8 @@ struct BuildTestArgs<'a> {
 struct TestArgs<'a> {
     test_filter: &'a Option<String>,
     test_output: &'a bool,
+    /// Path on the FPGA of OpenBMC's recovery tool, for the tests that can use it.
+    recovery_tool: Option<String>,
     default_test_profile: &'a str,
 }
 trait ActionHandler<'a> {
@@ -172,8 +175,15 @@ pub(crate) enum Fpga {
         /// Print test output during execution.
         #[arg(long)]
         test_output: bool,
+        /// Boot with OpenBMC's recovery tool as the BMC. Builds the tool, then
+        /// runs only `test_boot_from_external_recovery_agent`. Needs a C++23 compiler for
+        /// aarch64 (aarch64-linux-gnu-g++ 14, or the one in CXX)
+        #[arg(long, conflicts_with = "test_filter")]
+        openbmc: bool,
     },
 }
+
+const OPENBMC_TEST: &str = "test(test_boot_from_external_recovery_agent)";
 
 pub fn fpga_install_kernel_modules(target_host: Option<&str>) -> Result<()> {
     disable_all_cpus_idle(target_host)?;
@@ -319,6 +329,7 @@ pub(crate) fn fpga_entry(args: &Fpga) -> Result<()> {
             target_host,
             test_filter,
             test_output,
+            openbmc,
         } => {
             println!("Running test suite on FPGA");
             is_module_loaded("io_module", target_host.as_deref())?;
@@ -327,12 +338,21 @@ pub(crate) fn fpga_entry(args: &Fpga) -> Result<()> {
             run_command(target_host.as_deref(), "(sudo rm /tmp/junit.xml || true)")?;
 
             let config = Configuration::from_cmd(target_host.as_deref())?;
+            let recovery_tool = openbmc
+                .then(|| install_recovery_tool(config, target_host.as_deref()))
+                .transpose()?;
+            let test_filter = if *openbmc {
+                &Some(OPENBMC_TEST.to_string())
+            } else {
+                test_filter
+            };
             config
                 .executor()
                 .set_target_host(target_host.as_deref())
                 .test(&TestArgs {
                     test_filter,
                     test_output,
+                    recovery_tool,
                     default_test_profile: config.default_test_profile(),
                 })?;
         }
@@ -340,6 +360,26 @@ pub(crate) fn fpga_entry(args: &Fpga) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Build OpenBMC's recovery tool and copy it to `target_host`. Returns its path
+/// on the FPGA.
+fn install_recovery_tool(config: Configuration, target_host: Option<&str>) -> Result<String> {
+    if !matches!(config, Configuration::Subsystem) {
+        bail!("--openbmc needs the subsystem configuration");
+    }
+    // Static, because the FPGA's C++ library may be missing or too old.
+    let tool = openbmc::build_with(
+        "ocp-recovery-tool-fpga",
+        "aarch64-linux-gnu-g++",
+        &["-static"],
+    )?;
+    let tool = tool.to_str().context("the path of the tool is not UTF-8")?;
+    let Some(target_host) = target_host else {
+        return Ok(tool.into());
+    };
+    rsync_file(target_host, tool, "ocp-recovery-tool", false)?;
+    Ok("$HOME/ocp-recovery-tool".into())
 }
 
 // TODO(clundin): Refactor to match rest of module

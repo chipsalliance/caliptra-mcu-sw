@@ -7,6 +7,7 @@ Abstract:
 --*/
 
 use crate::i3c_protocol::{I3cController, I3cIbiOutcome, I3cIbiStatus};
+use crate::i3c_recovery::{self, ProtocolError, Request};
 use crate::{I3cIncomingCommandClient, I3cTarget};
 use caliptra_emu_bus::{ActionHandle, Clock, ReadWriteRegister, Timer};
 use caliptra_emu_bus::{Device, Event, EventData};
@@ -19,7 +20,8 @@ use caliptra_mcu_registers_generated::i3c::bits::{
     TtiQueueSize,
 };
 use caliptra_mcu_testing_common::i3c::{
-    DynamicI3cAddress, I3cTcriCommand, I3cTcriResponseXfer, IbiDescriptor, ResponseDescriptor,
+    DynamicI3cAddress, I3cTcriCommand, I3cTcriCommandXfer, I3cTcriResponseXfer, IbiDescriptor,
+    ResponseDescriptor, RESPONSE_ERR_NACK,
 };
 use semver::Version;
 use std::collections::VecDeque;
@@ -59,6 +61,13 @@ pub struct I3c {
     timer: Timer,
     /// I3C target abstraction
     i3c_target: I3cTarget,
+    /// The virtual target that gives a Recovery Agent on the bus access to
+    /// the recovery registers.
+    recovery_target: I3cTarget,
+    /// Framed answer to the last recovery command read, until a private read
+    /// collects it.
+    recovery_response: Option<Vec<u8>>,
+    recovery_trace: i3c_recovery::Trace,
     /// RX Command in u32
     tti_rx_desc_queue_raw: VecDeque<u32>,
     /// RX DATA in u8
@@ -83,6 +92,7 @@ pub struct I3c {
         u32,
         caliptra_mcu_registers_generated::i3c::bits::DeviceStatus0::Register,
     >,
+    i3c_ec_sec_fw_recovery_if_device_status_1: ReadWriteRegister<u32>,
     i3c_ec_sec_fw_recovery_if_recovery_status: ReadWriteRegister<u32>,
     i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_0: ReadWriteRegister<
         u32,
@@ -159,10 +169,18 @@ impl I3c {
             pending: incoming_poll_pending.clone(),
             step_lock,
         };
-        i3c_target.set_incoming_command_client(Arc::new(poll_scheduler));
+        let poll_scheduler = Arc::new(poll_scheduler);
+        i3c_target.set_incoming_command_client(poll_scheduler.clone());
+
+        let mut recovery_target = I3cTarget::new_in_order();
+        controller.attach_target(recovery_target.clone()).unwrap();
+        recovery_target.set_incoming_command_client(poll_scheduler);
 
         Self {
             i3c_target,
+            recovery_target,
+            recovery_response: None,
+            recovery_trace: i3c_recovery::Trace::from_env(),
             timer,
             tti_rx_desc_queue_raw: VecDeque::new(),
             tti_rx_data_raw: VecDeque::new(),
@@ -176,6 +194,7 @@ impl I3c {
             hw_revision,
             i3c_ec_sec_fw_recovery_if_prot_cap_2: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_device_status_0: ReadWriteRegister::new(0),
+            i3c_ec_sec_fw_recovery_if_device_status_1: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_recovery_status: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_0: ReadWriteRegister::new(0),
             i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_1: ReadWriteRegister::new(0),
@@ -203,6 +222,11 @@ impl I3c {
 
     pub fn get_dynamic_address(&self) -> Option<DynamicI3cAddress> {
         self.i3c_target.get_address()
+    }
+
+    /// Address of the virtual target that serves the recovery registers.
+    pub fn get_recovery_address(&self) -> Option<DynamicI3cAddress> {
+        self.recovery_target.get_address()
     }
 
     fn write_tx_data_into_target(&mut self) {
@@ -302,6 +326,188 @@ impl I3c {
             .write(IndirectFifoStatus0::Empty::SET);
     }
 
+    /// Size in bytes of the image announced in INDIRECT_FIFO_CTRL.
+    fn indirect_fifo_image_len(&self) -> usize {
+        self.i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_1
+            .reg
+            .get() as usize
+            * std::mem::size_of::<u32>()
+    }
+
+    /// Append a dword to the recovery indirect FIFO. The whole image is kept
+    /// so Caliptra can read it once uploaded; only the software-visible
+    /// indices behave like a 64-dword ring.
+    fn push_indirect_fifo_word(&mut self, word: u32) {
+        self.indirect_fifo_data
+            .extend_from_slice(&word.to_le_bytes());
+        self.indirect_fifo_words_written += 1;
+    }
+
+    /// Serve the transfers that a Recovery Agent sent to the recovery target.
+    fn handle_recovery_transfers(&mut self) {
+        while let Some(xfer) = self.recovery_target.read_command() {
+            if xfer.cmd.is_read() {
+                self.answer_recovery_read(&xfer);
+                continue;
+            }
+            // A new command replaces an answer that was never collected.
+            self.recovery_response = None;
+            let address = self.recovery_target.get_address().unwrap().into();
+            let frame = match xfer.cmd {
+                // Immediate transfers do not say how many bytes are valid.
+                I3cTcriCommand::Immediate(_) => Err(ProtocolError::Length),
+                _ => Request::parse(address, &xfer.data),
+            };
+            let result = frame.and_then(|request| match request {
+                Request::Read { command } => {
+                    let payload = self.read_recovery_command(command)?;
+                    self.recovery_trace.read(command, &payload);
+                    self.recovery_response = Some(i3c_recovery::encode_response(address, &payload));
+                    Ok(())
+                }
+                Request::Write { command, payload } => {
+                    self.recovery_trace.write(command, payload);
+                    self.write_recovery_command(command, payload)
+                }
+            });
+            if let Err(err) = result {
+                println!("[I3C-Emulator] Recovery protocol error: {err:?}");
+            }
+            // The outcome of each command replaces the previous one, as in the
+            // i3c-core. The i3c-core reports only CRC errors; the others
+            // follow the OCP Recovery specification.
+            self.i3c_ec_sec_fw_recovery_if_device_status_0
+                .reg
+                .modify(DeviceStatus0::ProtError.val(result.err().map_or(0, |err| err as u32)));
+        }
+    }
+
+    /// Complete a private read with the prepared answer, or NACK it.
+    fn answer_recovery_read(&mut self, xfer: &I3cTcriCommandXfer) {
+        let mut resp = ResponseDescriptor::default();
+        resp.set_tid(xfer.cmd.tid());
+        let data = match self.recovery_response.take() {
+            Some(mut data) => {
+                // As for the main target, length 0 reads the whole answer.
+                let requested = xfer.cmd.raw_data_len();
+                if requested != 0 {
+                    data.truncate(requested);
+                }
+                data
+            }
+            None => {
+                resp.set_err_status(RESPONSE_ERR_NACK);
+                vec![]
+            }
+        };
+        resp.set_data_length(data.len() as u16);
+        self.recovery_target
+            .set_response(I3cTcriResponseXfer { resp, data });
+    }
+
+    /// Payload of a recovery command read from the bus.
+    fn read_recovery_command(&mut self, command: u8) -> Result<Vec<u8>, ProtocolError> {
+        // Offset of the command's first register, and its length in bytes.
+        let (offset, len) = match command {
+            i3c_recovery::PROT_CAP => (0x04, 15),
+            i3c_recovery::DEVICE_ID => (0x14, 24),
+            i3c_recovery::DEVICE_STATUS => (0x30, 7),
+            i3c_recovery::DEVICE_RESET => (0x38, 3),
+            i3c_recovery::RECOVERY_CTRL => (0x3c, 3),
+            i3c_recovery::RECOVERY_STATUS => (0x40, 2),
+            i3c_recovery::HW_STATUS => (0x44, 4),
+            i3c_recovery::INDIRECT_FIFO_CTRL => {
+                // The size follows the 2 bytes of INDIRECT_FIFO_CTRL_0.
+                let ctrl = self.recovery_register(0x48).to_le_bytes();
+                let size = self.recovery_register(0x4c).to_le_bytes();
+                return Ok([&ctrl[..2], &size].concat());
+            }
+            i3c_recovery::INDIRECT_FIFO_STATUS => {
+                let write_index = self.recovery_register(0x54);
+                let (status, read_index) = if self.events_to_caliptra.is_some() {
+                    // The emulated Caliptra drains the FIFO only after the
+                    // whole image is loaded, so there is always space: report
+                    // an empty FIFO, with equal indices.
+                    (IndirectFifoStatus0::Empty::SET.value, write_index)
+                } else {
+                    (self.recovery_register(0x50), self.recovery_register(0x58))
+                };
+                return Ok([
+                    status,
+                    write_index,
+                    read_index,
+                    self.recovery_register(0x5c),
+                    self.recovery_register(0x60),
+                ]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect());
+            }
+            _ => return Err(ProtocolError::UnsupportedCommand),
+        };
+        let mut payload: Vec<u8> = (offset..offset + len)
+            .step_by(4)
+            .flat_map(|addr| self.recovery_register(addr).to_le_bytes())
+            .collect();
+        payload.truncate(len as usize);
+        Ok(payload)
+    }
+
+    /// Carry out a recovery command written from the bus.
+    fn write_recovery_command(&mut self, command: u8, payload: &[u8]) -> Result<(), ProtocolError> {
+        match (command, payload) {
+            (i3c_recovery::DEVICE_RESET, &[reset, forced_recovery, if_ctrl]) => {
+                self.set_recovery_register(
+                    0x38,
+                    u32::from_le_bytes([reset, forced_recovery, if_ctrl, 0]),
+                );
+                Ok(())
+            }
+            (i3c_recovery::RECOVERY_CTRL, &[cms, image_selection, activate]) => {
+                self.set_recovery_register(
+                    0x3c,
+                    u32::from_le_bytes([cms, image_selection, activate, 0]),
+                );
+                Ok(())
+            }
+            (i3c_recovery::INDIRECT_FIFO_CTRL, &[cms, reset, s0, s1, s2, s3]) => {
+                if cms != 0 {
+                    return Err(ProtocolError::UnsupportedParameter);
+                }
+                self.set_recovery_register(0x48, u32::from_le_bytes([cms, reset, 0, 0]));
+                self.set_recovery_register(0x4c, u32::from_le_bytes([s0, s1, s2, s3]));
+                Ok(())
+            }
+            (i3c_recovery::INDIRECT_FIFO_DATA, data) if !data.is_empty() => {
+                // The i3c-core pads a write to whole dwords.
+                for chunk in data.chunks(4) {
+                    let mut word = [0; 4];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    self.push_indirect_fifo_word(u32::from_le_bytes(word));
+                }
+                Ok(())
+            }
+            (
+                i3c_recovery::DEVICE_RESET
+                | i3c_recovery::RECOVERY_CTRL
+                | i3c_recovery::INDIRECT_FIFO_CTRL
+                | i3c_recovery::INDIRECT_FIFO_DATA,
+                _,
+            ) => Err(ProtocolError::Length),
+            _ => Err(ProtocolError::UnsupportedCommand),
+        }
+    }
+
+    fn recovery_register(&mut self, offset: u32) -> u32 {
+        self.read_recovery_interface(caliptra_emu_types::RvSize::Word, offset)
+            .expect("recovery register offset")
+    }
+
+    fn set_recovery_register(&mut self, offset: u32, value: u32) {
+        self.write_recovery_interface(caliptra_emu_types::RvSize::Word, offset, value)
+            .expect("recovery register offset")
+    }
+
     fn check_ibi_buffer(&mut self) {
         if self.pending_ibi.is_some() || self.tti_ibi_buffer.len() < 4 {
             return;
@@ -389,17 +595,12 @@ impl I3c {
             }
             EventData::RecoveryFifoStatusRequest => {
                 // Set the FIFO status to IMAGE_AVAILABLE only if full image is uploaded to the FIFO
-                let image_size = self
-                    .i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_1
-                    .reg
-                    .get()
-                    * std::mem::size_of::<u32>() as u32;
-                let status =
-                    if image_size == 0 || self.indirect_fifo_data.len() < image_size as usize {
-                        0
-                    } else {
-                        1
-                    };
+                let image_size = self.indirect_fifo_image_len();
+                let status = if image_size == 0 || self.indirect_fifo_data.len() < image_size {
+                    0
+                } else {
+                    1
+                };
 
                 self.events_to_caliptra
                     .as_ref()
@@ -778,11 +979,7 @@ impl I3cPeripheral for I3c {
                     return;
                 }
 
-                // The whole image is kept so Caliptra can read it once uploaded;
-                // only the software-visible indices behave like a 64-dword ring.
-                self.indirect_fifo_data
-                    .extend_from_slice(&val.to_le_bytes());
-                self.indirect_fifo_words_written += 1;
+                self.push_indirect_fifo_word(val);
             } else {
                 println!("[I3C-Emulator] Unknown bypass configuration: {bypass_cfg}");
             }
@@ -857,6 +1054,29 @@ impl I3cPeripheral for I3c {
         )
     }
 
+    fn write_i3c_ec_sec_fw_recovery_if_device_status_1(
+        &mut self,
+        val: caliptra_emu_bus::ReadWriteRegister<
+            u32,
+            caliptra_mcu_registers_generated::i3c::bits::DeviceStatus1::Register,
+        >,
+    ) {
+        self.i3c_ec_sec_fw_recovery_if_device_status_1
+            .reg
+            .set(val.reg.get());
+    }
+
+    fn read_i3c_ec_sec_fw_recovery_if_device_status_1(
+        &mut self,
+    ) -> caliptra_emu_bus::ReadWriteRegister<
+        u32,
+        caliptra_mcu_registers_generated::i3c::bits::DeviceStatus1::Register,
+    > {
+        caliptra_emu_bus::ReadWriteRegister::new(
+            self.i3c_ec_sec_fw_recovery_if_device_status_1.reg.get(),
+        )
+    }
+
     fn write_i3c_ec_sec_fw_recovery_if_recovery_status(
         &mut self,
         val: caliptra_emu_bus::ReadWriteRegister<
@@ -922,12 +1142,8 @@ impl I3cPeripheral for I3c {
             return 0xffff_ffff;
         }
 
-        let address = self.indirect_fifo_words_read * std::mem::size_of::<u32>() as u32;
-        let image_len = self
-            .i3c_ec_sec_fw_recovery_if_indirect_fifo_ctrl_1
-            .reg
-            .get()
-            * std::mem::size_of::<u32>() as u32;
+        let address = self.indirect_fifo_words_read as usize * std::mem::size_of::<u32>();
+        let image_len = self.indirect_fifo_image_len();
         if address >= image_len {
             return 0xffff_ffff;
         };
@@ -936,15 +1152,14 @@ impl I3cPeripheral for I3c {
                 .reg
                 .modify(IndirectFifoStatus0::Full::SET + IndirectFifoStatus0::Empty::CLEAR);
         }
-        let address: usize = address.try_into().unwrap();
         // Read the 4-byte word directly from the FIFO backing store. Avoid
         // cloning the entire (up to ~200 KB) image Vec on every word read,
         // which was O(image_size) per access and O(image_size^2) overall.
-        let word = u32::from_le_bytes(
-            self.indirect_fifo_data[address..address + 4]
-                .try_into()
-                .unwrap(),
-        );
+        let Some(bytes) = self.indirect_fifo_data.get(address..address + 4) else {
+            // A Recovery Agent can restart the image while it is being read.
+            return 0xffff_ffff;
+        };
+        let word = u32::from_le_bytes(bytes.try_into().unwrap());
         self.indirect_fifo_words_read += 1;
 
         word
@@ -1099,6 +1314,7 @@ impl I3cPeripheral for I3c {
         self.read_rx_data_into_buffer();
         self.write_tx_data_into_target();
         self.check_interrupts();
+        self.handle_recovery_transfers();
         if self.incoming_poll_pending.swap(false, Ordering::Relaxed) {
             self.timer.schedule_poll_in(1);
         }

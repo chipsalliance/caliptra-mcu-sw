@@ -1,10 +1,13 @@
 // Licensed under the Apache-2.0 license
 
-use crate::Commands;
+use crate::{openbmc, Commands};
 use anyhow::{anyhow, Result};
 use caliptra_api_types::DeviceLifecycle;
 use caliptra_mcu_builder::{runtime_build_with_apps, CaliptraBuilder, PROJECT_ROOT};
 use std::process::Command;
+
+/// I3C socket port for the boot modes that need one, if none is given.
+const DEFAULT_I3C_PORT: u16 = 65534;
 
 /// Run the Runtime Tock kernel image for RISC-V in the emulator.
 pub(crate) fn runtime_run(args: Commands) -> Result<()> {
@@ -12,6 +15,8 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
         hw_revision,
         trace,
         i3c_port,
+        external_recovery_agent,
+        openbmc,
         features,
         no_stdin,
         caliptra_rom,
@@ -28,6 +33,11 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
     else {
         panic!("Must call runtime_run with Commands::Runtime");
     };
+
+    // Built first, because the firmware takes longer.
+    let recovery_tool = openbmc.then(openbmc::build).transpose()?;
+    let needs_i3c_port = openbmc || streaming_boot.is_some();
+    let i3c_port = i3c_port.or(needs_i3c_port.then_some(DEFAULT_I3C_PORT));
 
     let mut features: Vec<&str> = features.iter().map(|x| x.as_str()).collect();
     if hw_revision >= semver::Version::new(2, 1, 0) && !features.contains(&"hw-2-1") {
@@ -187,6 +197,20 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
     if i3c_port.is_some() {
         cargo_run_args.extend(["--i3c-port", &port]);
     }
+    let recovery_images = [
+        caliptra_firmware.as_path(),
+        soc_manifest.as_path(),
+        tock_binary.as_path(),
+    ];
+    if external_recovery_agent || openbmc {
+        cargo_run_args.push("--external-recovery-agent");
+    }
+    if external_recovery_agent {
+        println!("Images for the Recovery Agent to send, in order:");
+        for image in recovery_images {
+            println!("  {}", image.display());
+        }
+    }
     if trace {
         cargo_run_args.extend(["-t", "-l", PROJECT_ROOT.to_str().unwrap()]);
     }
@@ -200,11 +224,6 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
             "--streaming-boot",
             streaming_boot.as_ref().unwrap().to_str().unwrap(),
         ]);
-
-        // Streaming boot requires i3c port to be set
-        if i3c_port.is_none() {
-            cargo_run_args.extend(["--i3c-port", "65534"]);
-        }
     }
     if flash_image.as_ref().is_some() {
         cargo_run_args.extend([
@@ -212,10 +231,12 @@ pub(crate) fn runtime_run(args: Commands) -> Result<()> {
             flash_image.as_ref().unwrap().to_str().unwrap(),
         ]);
     }
-    let status = Command::new("cargo")
-        .args(cargo_run_args)
-        .current_dir(&*PROJECT_ROOT)
-        .status()?;
+    let mut emulator = Command::new("cargo");
+    emulator.args(cargo_run_args).current_dir(&*PROJECT_ROOT);
+    let status = match (recovery_tool, i3c_port) {
+        (Some(tool), Some(port)) => openbmc::boot(&tool, &mut emulator, port, &recovery_images)?,
+        _ => emulator.status()?,
+    };
     if !status.success() {
         return Err(anyhow!("runtime emulator exited with status {status}"));
     }

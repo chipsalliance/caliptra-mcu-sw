@@ -88,6 +88,7 @@ pub struct ModelEmulated {
     i3c_port: Option<u16>,
     i3c_controller: I3cController,
     i3c_address: Option<u8>,
+    i3c_recovery_address: u8,
     i3c_controller_join_handle: Option<JoinHandle<()>>,
     dot_flash: Rc<RefCell<Ram>>,
     otp_partitions: Rc<RefCell<Vec<u8>>>,
@@ -127,6 +128,8 @@ impl McuHwModel for ModelEmulated {
     where
         Self: Sized,
     {
+        params.check_external_recovery_agent()?;
+
         let hw_version = emulator_hw_revision(&params);
         // Install per-instance emulator state on this thread BEFORE any
         // worker thread is spawned below (start_i3c_socket, I3c::new, etc.
@@ -201,6 +204,7 @@ impl McuHwModel for ModelEmulated {
         );
 
         let i3c_dynamic_address = i3c.get_dynamic_address().unwrap();
+        let i3c_recovery_address = i3c.get_recovery_address().unwrap();
 
         let otp_size = fuses::LIFE_CYCLE_BYTE_OFFSET + fuses::LIFE_CYCLE_BYTE_SIZE;
         let mut otp_mem = if let Some(initial_otp) = params.otp_memory {
@@ -351,8 +355,9 @@ impl McuHwModel for ModelEmulated {
             _ => None,
         };
 
-        // Use MCU recovery interface when flash-based boot is enabled
-        let use_mcu_recovery_interface = params.flash_boot;
+        // Caliptra reads the images from the MCU recovery interface when the
+        // MCU (flash-based boot) or an external Recovery Agent writes them there.
+        let use_mcu_recovery_interface = params.flash_boot || params.external_recovery_agent;
 
         let caliptra_tb_services_cb = params.caliptra_uart_to_output.then(|| {
             let output_sink = output.sink().clone();
@@ -465,10 +470,9 @@ impl McuHwModel for ModelEmulated {
         let (caliptra_event_sender, caliptra_event_receiver) = caliptra_cpu.register_events();
         let (mcu_event_sender, mcu_event_receiver) = cpu.register_events();
 
-        // Use MCU recovery interface (I3C) when flash-based boot is enabled,
-        // otherwise use BMC recovery interface
-        let use_flash_based_boot = params.flash_boot;
-        let bmc = if use_flash_based_boot {
+        // Use MCU recovery interface (I3C) when flash-based boot is enabled or
+        // the BMC is external, otherwise use BMC recovery interface
+        let bmc = if use_mcu_recovery_interface {
             // Connect event channels to I3C peripheral for MCU recovery interface
             cpu.bus
                 .bus
@@ -526,6 +530,7 @@ impl McuHwModel for ModelEmulated {
             i3c_port: params.i3c_port,
             i3c_controller,
             i3c_address: Some(i3c_dynamic_address.into()),
+            i3c_recovery_address: i3c_recovery_address.into(),
             i3c_controller_join_handle: None,
             dot_flash,
             otp_partitions,
@@ -786,6 +791,12 @@ impl ModelEmulated {
         self.i3c_controller
             .target(self.i3c_address.unwrap().into())
             .unwrap()
+    }
+
+    /// Address on the I3C socket of the target that serves the OCP recovery
+    /// registers.
+    pub fn i3c_recovery_address(&self) -> u8 {
+        self.i3c_recovery_address
     }
 
     fn caliptra_axi_bus(&mut self) -> EmulatedAxiBus<'_> {

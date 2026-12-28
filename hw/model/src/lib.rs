@@ -1,6 +1,6 @@
 // Licensed under the Apache-2.0 license
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 pub use api::mailbox::mbox_write_fifo;
 pub use api_types::{DbgManufServiceRegReq, DeviceLifecycle, Fuses, U4};
 use caliptra_api::mailbox::MailboxReqHeader;
@@ -237,6 +237,11 @@ pub struct InitParams<'a> {
 
     pub flash_boot: bool,
 
+    /// Leave OCP recovery to a Recovery Agent on the I3C socket instead of
+    /// running the built-in BMC. The firmware images in these parameters are
+    /// not used. Needs `i3c_port` and excludes `flash_boot`.
+    pub external_recovery_agent: bool,
+
     /// When true, drive the MCI generic input wire strap that forces the ROM
     /// to use the `CPTRA_SS_OWNER_PK_HASH` fuse as the owner, bypassing DOT.
     pub force_fuse_owner_pk_hash: bool,
@@ -252,6 +257,20 @@ pub struct InitParams<'a> {
 }
 
 impl InitParams<'_> {
+    fn check_external_recovery_agent(&self) -> Result<()> {
+        if self.external_recovery_agent {
+            ensure!(
+                self.i3c_port.is_some(),
+                "an external Recovery Agent needs an I3C port"
+            );
+            ensure!(
+                !self.flash_boot,
+                "an external Recovery Agent cannot be used with flash boot"
+            );
+        }
+        Ok(())
+    }
+
     pub fn summary(&self) -> InitParamsSummary {
         InitParamsSummary {
             rom_sha384: sha2::Sha384::digest(self.mcu_rom).into(),
@@ -325,6 +344,7 @@ impl Default for InitParams<'_> {
             check_booted_to_runtime: true,
             caliptra_soc_axi_user: None,
             flash_boot: false,
+            external_recovery_agent: false,
             force_fuse_owner_pk_hash: false,
             active_i3c1: false,
             vendor_test_partition: None,

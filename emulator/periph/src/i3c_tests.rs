@@ -247,3 +247,280 @@ fn rx_error_then_oversized_then_valid_write_preserves_fifo_boundaries() {
         .reg
         .is_set(InterruptStatus::RxDescStat));
 }
+
+/// A Recovery Agent on the bus, with Caliptra connected to the recovery
+/// registers.
+struct RecoveryFixture {
+    fixture: Fixture,
+    target: I3cTarget,
+    address: u8,
+    to_i3c: mpsc::Sender<Event>,
+    from_i3c: mpsc::Receiver<Event>,
+}
+
+impl RecoveryFixture {
+    fn new() -> Self {
+        let mut fixture = Fixture::new();
+        let address = fixture.i3c.get_recovery_address().unwrap();
+        let target = fixture.controller.target(address).unwrap();
+        let (events_to_caliptra, from_i3c) = channel();
+        let (to_i3c, events_from_caliptra) = channel();
+        fixture.i3c.register_event_channels(
+            events_to_caliptra,
+            events_from_caliptra,
+            channel().0,
+            channel().1,
+        );
+        Self {
+            fixture,
+            target,
+            address: address.into(),
+            to_i3c,
+            from_i3c,
+        }
+    }
+
+    fn transfer(&mut self, read: bool, len: u16, data: Vec<u8>) {
+        let mut cmd = ReguDataTransferCommand(0);
+        cmd.set_rnw(read as u8);
+        cmd.set_data_length(len);
+        self.target.send_command(I3cTcriCommandXfer {
+            cmd: I3cTcriCommand::Regular(cmd),
+            data,
+        });
+    }
+
+    fn write_frame(&mut self, mut frame: Vec<u8>) {
+        let mut digest = caliptra_mcu_testing_common::i3c_socket_server::CRC8_SMBUS.digest();
+        digest.update(&[self.address << 1]);
+        digest.update(&frame);
+        frame.push(digest.finalize());
+        self.transfer(false, frame.len() as u16, frame);
+    }
+
+    fn write(&mut self, command: u8, payload: &[u8]) {
+        let len = (payload.len() as u16).to_le_bytes();
+        self.write_frame([&[command], &len[..], payload].concat());
+        self.fixture.i3c.poll();
+    }
+
+    /// Next response on the bus: error status and data.
+    fn response(&mut self) -> Option<(u8, Vec<u8>)> {
+        self.fixture.i3c.poll();
+        self.fixture.controller.run_once();
+        let response = self.fixture.responses.try_recv().ok()?;
+        assert_eq!(u8::from(response.addr), self.address);
+        Some((response.resp.resp.err_status(), response.resp.data))
+    }
+
+    fn read(&mut self, command: u8) -> Option<Vec<u8>> {
+        self.write_frame(vec![command]);
+        self.transfer(true, 0, vec![]);
+        let (err, data) = self.response().unwrap();
+        if err != 0 {
+            assert_eq!((err, data), (RESPONSE_ERR_NACK, vec![]));
+            return None;
+        }
+        let (pec, frame) = data.split_last().unwrap();
+        let mut digest = caliptra_mcu_testing_common::i3c_socket_server::CRC8_SMBUS.digest();
+        digest.update(&[(self.address << 1) | 1]);
+        digest.update(frame);
+        assert_eq!(*pec, digest.finalize());
+        let (len, payload) = frame.split_at(2);
+        assert_eq!(
+            payload.len(),
+            usize::from(len[0]) | usize::from(len[1]) << 8
+        );
+        Some(payload.to_vec())
+    }
+
+    fn protocol_error(&mut self) -> u8 {
+        self.read(i3c_recovery::DEVICE_STATUS).unwrap()[1]
+    }
+
+    fn caliptra_write(&mut self, offset: u32, value: u32) {
+        self.caliptra_event(EventData::MemoryWrite {
+            start_addr: offset,
+            data: value.to_le_bytes().to_vec(),
+        });
+    }
+
+    fn caliptra_event(&mut self, event: EventData) {
+        self.to_i3c
+            .send(Event::new(
+                Device::CaliptraCore,
+                Device::RecoveryIntf,
+                event,
+            ))
+            .unwrap();
+        self.fixture.i3c.poll();
+    }
+
+    fn payload_available(&mut self) -> bool {
+        self.caliptra_event(EventData::RecoveryFifoStatusRequest);
+        match self.from_i3c.try_recv().unwrap().event {
+            EventData::RecoveryFifoStatusResponse { status } => status != 0,
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
+
+    fn caliptra_read_fifo(&mut self, len: u32) -> Vec<u8> {
+        self.caliptra_event(EventData::MemoryRead {
+            start_addr: 0x68,
+            len,
+        });
+        match self.from_i3c.try_recv().unwrap().event {
+            EventData::MemoryReadResponse { data, .. } => data,
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
+}
+
+#[test]
+fn recovery_reads_have_spec_lengths() {
+    let mut bmc = RecoveryFixture::new();
+    for (command, len) in [
+        (i3c_recovery::PROT_CAP, 15),
+        (i3c_recovery::DEVICE_ID, 24),
+        (i3c_recovery::DEVICE_STATUS, 7),
+        (i3c_recovery::DEVICE_RESET, 3),
+        (i3c_recovery::RECOVERY_CTRL, 3),
+        (i3c_recovery::RECOVERY_STATUS, 2),
+        (i3c_recovery::HW_STATUS, 4),
+        (i3c_recovery::INDIRECT_FIFO_CTRL, 6),
+        (i3c_recovery::INDIRECT_FIFO_STATUS, 20),
+    ] {
+        assert_eq!(bmc.read(command).unwrap().len(), len, "{command:#04x}");
+        assert_eq!(bmc.protocol_error(), 0, "{command:#04x}");
+    }
+    assert!(bmc
+        .read(i3c_recovery::PROT_CAP)
+        .unwrap()
+        .starts_with(b"OCP RECV"));
+}
+
+#[test]
+fn recovery_agent_sees_caliptra_status() {
+    let mut bmc = RecoveryFixture::new();
+    bmc.caliptra_write(0x30, 0x0012_0003);
+    bmc.caliptra_write(0x40, 0x21);
+    assert_eq!(
+        bmc.read(i3c_recovery::DEVICE_STATUS).unwrap()[..4],
+        [3, 0, 0x12, 0]
+    );
+    assert_eq!(bmc.read(i3c_recovery::RECOVERY_STATUS).unwrap(), [0x21, 0]);
+}
+
+#[test]
+fn recovery_image_reaches_caliptra() {
+    let mut bmc = RecoveryFixture::new();
+    // Larger than the FIFO, and not a multiple of a chunk.
+    let image: Vec<u8> = (0..1028u32).map(|i| (i * 7) as u8).collect();
+    let size = (image.len() as u32 / 4).to_le_bytes();
+    bmc.write(
+        i3c_recovery::INDIRECT_FIFO_CTRL,
+        &[&[0, 1], &size[..]].concat(),
+    );
+    assert_eq!(
+        bmc.read(i3c_recovery::INDIRECT_FIFO_CTRL).unwrap()[2..],
+        size
+    );
+
+    for chunk in image.chunks(128) {
+        assert!(!bmc.payload_available());
+        bmc.write(i3c_recovery::INDIRECT_FIFO_DATA, chunk);
+        // An agent that waits for space must always find the FIFO empty.
+        let status = bmc.read(i3c_recovery::INDIRECT_FIFO_STATUS).unwrap();
+        assert_eq!(status[..4], [1, 0, 0, 0]);
+        assert_eq!(status[4..8], status[8..12]);
+        assert_eq!(status[12..16], INDIRECT_FIFO_DEPTH.to_le_bytes());
+    }
+    assert!(bmc.payload_available());
+    assert_eq!(bmc.caliptra_read_fifo(image.len() as u32), image);
+
+    bmc.write(i3c_recovery::RECOVERY_CTRL, &[0, 1, 0xf]);
+    assert_eq!(bmc.read(i3c_recovery::RECOVERY_CTRL).unwrap(), [0, 1, 0xf]);
+    assert_eq!(bmc.protocol_error(), 0);
+}
+
+#[test]
+fn recovery_image_restarts_while_caliptra_reads() {
+    let mut bmc = RecoveryFixture::new();
+    bmc.write(i3c_recovery::INDIRECT_FIFO_CTRL, &[0, 1, 2, 0, 0, 0]);
+    bmc.write(i3c_recovery::INDIRECT_FIFO_DATA, &[0xa5; 8]);
+    assert_eq!(bmc.caliptra_read_fifo(4), [0xa5; 4]);
+    bmc.write(i3c_recovery::INDIRECT_FIFO_CTRL, &[0, 1, 2, 0, 0, 0]);
+    assert!(!bmc.payload_available());
+    assert_eq!(bmc.caliptra_read_fifo(4), [0xff; 4]);
+}
+
+#[test]
+fn recovery_protocol_errors() {
+    let mut bmc = RecoveryFixture::new();
+    let mut check = |expected: ProtocolError, send: &dyn Fn(&mut RecoveryFixture)| {
+        send(&mut bmc);
+        assert_eq!(bmc.protocol_error(), expected as u8);
+        // The status reports the outcome of the previous command only.
+        assert_eq!(bmc.protocol_error(), 0);
+        assert_eq!(bmc.read(i3c_recovery::RECOVERY_CTRL).unwrap(), [0, 0, 0]);
+    };
+    check(ProtocolError::Crc, &|bmc| {
+        let frame = vec![i3c_recovery::RECOVERY_CTRL, 3, 0, 0, 1, 0xf, 0];
+        bmc.transfer(false, frame.len() as u16, frame);
+    });
+    check(ProtocolError::Length, &|bmc| {
+        bmc.write(i3c_recovery::RECOVERY_CTRL, &[0, 1]);
+    });
+    check(ProtocolError::Length, &|bmc| {
+        bmc.write_frame(vec![i3c_recovery::RECOVERY_CTRL, 4, 0, 0, 1, 0xf]);
+    });
+    check(ProtocolError::Length, &|bmc| {
+        bmc.transfer(false, 0, vec![]);
+    });
+    check(ProtocolError::UnsupportedCommand, &|bmc| {
+        bmc.write(i3c_recovery::PROT_CAP, &[0; 15]);
+    });
+    // INDIRECT_CTRL, the memory window that Caliptra does not implement.
+    check(ProtocolError::UnsupportedCommand, &|bmc| {
+        bmc.write(0x29, &[0; 6]);
+    });
+    check(ProtocolError::UnsupportedParameter, &|bmc| {
+        bmc.write(i3c_recovery::INDIRECT_FIFO_CTRL, &[1, 1, 2, 0, 0, 0]);
+    });
+    check(ProtocolError::UnsupportedCommand, &|bmc| {
+        assert_eq!(bmc.read(0x2a), None);
+    });
+}
+
+/// Reads are answered in bus order even when the peripheral runs late, and
+/// an answer that nobody reads does not go to a later command.
+#[test]
+fn recovery_reads_follow_bus_order() {
+    let mut bmc = RecoveryFixture::new();
+    bmc.caliptra_write(0x40, 0x21);
+    bmc.write_frame(vec![i3c_recovery::PROT_CAP]);
+    bmc.write_frame(vec![i3c_recovery::RECOVERY_STATUS]);
+    bmc.transfer(true, 0, vec![]);
+    bmc.write_frame(vec![i3c_recovery::DEVICE_ID]);
+    bmc.transfer(true, 6, vec![]);
+    bmc.transfer(true, 0, vec![]);
+
+    let (err, data) = bmc.response().unwrap();
+    assert_eq!((err, &data[..4]), (0, &[2, 0, 0x21, 0][..]));
+    let (err, data) = bmc.response().unwrap();
+    assert_eq!((err, data.len(), data[0]), (0, 6, 24));
+    assert_eq!(bmc.response(), Some((RESPONSE_ERR_NACK, vec![])));
+    assert_eq!(bmc.response(), None);
+}
+
+#[test]
+fn recovery_image_size_does_not_overflow() {
+    let mut bmc = RecoveryFixture::new();
+    bmc.write(
+        i3c_recovery::INDIRECT_FIFO_CTRL,
+        &[0, 1, 0xff, 0xff, 0xff, 0xff],
+    );
+    bmc.write(i3c_recovery::INDIRECT_FIFO_DATA, &[0xa5; 4]);
+    assert!(!bmc.payload_available());
+    assert_eq!(bmc.caliptra_read_fifo(4), [0xa5; 4]);
+}
