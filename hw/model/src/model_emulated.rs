@@ -88,7 +88,6 @@ pub struct ModelEmulated {
 
     events_to_caliptra: mpsc::Sender<Event>,
     events_from_caliptra: mpsc::Receiver<Event>,
-    collected_events_from_caliptra: Vec<Event>,
     bmc: Option<Bmc>,
     i3c_port: Option<u16>,
     i3c_controller: I3cController,
@@ -655,7 +654,6 @@ impl McuHwModel for ModelEmulated {
             iccm_image_tag: None,
             events_to_caliptra,
             events_from_caliptra,
-            collected_events_from_caliptra: vec![],
             bmc,
             i3c_port: params.i3c_port,
             i3c_controller,
@@ -763,8 +761,6 @@ impl McuHwModel for ModelEmulated {
                 buf.clear();
             }
         }
-        let events = self.events_from_caliptra.try_iter().collect::<Vec<_>>();
-        self.collected_events_from_caliptra.extend(events);
         if self
             .cycle_count()
             .is_multiple_of(caliptra_mcu_testing_common::TICK_NOTIFY_TICKS)
@@ -831,7 +827,7 @@ impl McuHwModel for ModelEmulated {
     }
 
     fn events_from_caliptra(&mut self) -> Vec<Event> {
-        self.collected_events_from_caliptra.drain(..).collect()
+        self.events_from_caliptra.try_iter().collect()
     }
 
     fn events_to_caliptra(&mut self) -> mpsc::Sender<Event> {

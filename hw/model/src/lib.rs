@@ -630,6 +630,7 @@ pub trait McuHwModel {
 
     fn set_caliptra_boot_go(&mut self, _value: bool) {}
 
+    /// Removes and returns the events sent since the last call.
     fn events_from_caliptra(&mut self) -> Vec<Event>;
 
     fn mcu_exit_status(&self) -> Option<i32> {
