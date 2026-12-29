@@ -1335,6 +1335,9 @@ mod test {
         response_pending: core::cell::Cell<bool>,
         fail_send: bool,
         fail_receive: bool,
+        hold_request: bool,
+        request_held: core::cell::Cell<bool>,
+        allows_while_held: core::cell::Cell<usize>,
     }
 
     impl caliptra_mcu_libtock_unittest::fake::SyscallDriver for FakeUpdateAgent {
@@ -1360,9 +1363,15 @@ mod test {
             match command {
                 1 => command_return::success(),
                 5 => command_return::success_u32(256),
+                // The capsule refuses a second send from the process while one is pending.
+                3 | 4 if self.request_held.get() => command_return::failure(ErrorCode::Busy),
                 3 if self.fail_send => command_return::failure(ErrorCode::Fail),
                 3 => {
                     *self.received.borrow_mut() = self.request_buffer.borrow().as_ref().to_vec();
+                    if self.hold_request {
+                        self.request_held.set(true);
+                        return command_return::success();
+                    }
                     self.share
                         .schedule_upcall(2, (0, 0, (eid << 16) | 1))
                         .unwrap();
@@ -1391,6 +1400,9 @@ mod test {
             ),
         > {
             assert_eq!(number, 0);
+            if self.request_held.get() && !buffer.is_empty() {
+                self.allows_while_held.set(self.allows_while_held.get() + 1);
+            }
             Ok(self.request_buffer.replace(buffer))
         }
 
@@ -1550,6 +1562,134 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_responder_send_waits_for_the_in_flight_initiator_send() {
+        use crate::cmd_interface::{CmdInterface, ResponderAction};
+        use crate::control_context::ProtocolCapability;
+        use crate::transport::MctpTransport;
+        use caliptra_mcu_libsyscall_caliptra::mctp::driver_num::MCTP_PLDM;
+        use caliptra_mcu_libtock_platform::Syscalls;
+        use caliptra_mcu_libtock_unittest::fake;
+        use caliptra_mcu_pldm_common::message::firmware_update::transfer_complete::TransferCompleteResponse;
+        use caliptra_mcu_pldm_common::protocol::base::PldmSupportedType;
+        use core::future::Future;
+        use core::task::{Context, Poll, Waker};
+        use std::rc::Rc;
+
+        let _guard = MCTP_TEST_LOCK.lock().unwrap();
+        let cancel_commands = [FwUpdateCmd::CancelUpdate as u8];
+        let capabilities =
+            [
+                ProtocolCapability::new(PldmSupportedType::FwUpdate, "1.0.0", &cancel_commands)
+                    .unwrap(),
+            ];
+        let kernel = fake::Kernel::new();
+        let agent = Rc::new(FakeUpdateAgent {
+            hold_request: true,
+            ..Default::default()
+        });
+        kernel.add_driver(&agent);
+        let ops = MockFdOps::default();
+        let fd_ctx = FirmwareDeviceContext::new(&ops);
+        fd_ctx.internal.set_fd_state(FirmwareDeviceState::Download);
+        fd_ctx.internal.set_fd_req(
+            FdReqState::Ready,
+            true,
+            Some(TransferResult::FdAbortedTransfer as u8),
+            None,
+            None,
+            None,
+        );
+        let interface = CmdInterface::new(&capabilities, fd_ctx);
+        let mut initiator_transport = MctpTransport::new(MCTP_PLDM);
+        let mut responder_transport = MctpTransport::new(MCTP_PLDM);
+        let mut initiator_buffer = [0u8; 256];
+        let mut responder_buffer = [0u8; 256];
+        let mut initiator = core::pin::pin!(
+            interface.handle_initiator_msg(&mut initiator_transport, &mut initiator_buffer)
+        );
+        let mut responder = core::pin::pin!(
+            interface.handle_responder_msg(&mut responder_transport, &mut responder_buffer)
+        );
+        let mut context = Context::from_waker(Waker::noop());
+
+        // TransferComplete is on the wire and the UA has not read all of it yet.
+        assert!(initiator.as_mut().poll(&mut context).is_pending());
+        let request = agent.received.borrow().clone();
+        assert!(responder.as_mut().poll(&mut context).is_pending());
+
+        // The UA sends CancelUpdate; the responder handles it but holds its response.
+        let cancel_len = {
+            let mut cancel = agent.incoming_request_buffer.borrow_mut();
+            cancel[0] = 1;
+            PldmMsgHeader::new(
+                7,
+                PldmMsgType::Request,
+                PldmSupportedType::FwUpdate,
+                FwUpdateCmd::CancelUpdate as u8,
+            )
+            .encode(&mut cancel[1..])
+            .unwrap()
+                + 1
+        };
+        agent
+            .share
+            .schedule_upcall(0, (cancel_len as u32, 0, (8 << 16) | 2))
+            .unwrap();
+        fake::Syscalls::yield_no_wait();
+        fake::Syscalls::unallow_rw(MCTP_PLDM, 0);
+        let responder_poll = responder.as_mut().poll(&mut context);
+        assert_eq!(
+            agent.allows_while_held.get(),
+            0,
+            "the responder replaced the in-flight request's buffer"
+        );
+        assert!(responder_poll.is_pending());
+        assert!(!agent.response_pending.get());
+        assert_eq!(*agent.received.borrow(), request);
+
+        // The request finishes; then the responder's CancelUpdate response goes out.
+        agent.request_held.set(false);
+        agent
+            .share
+            .schedule_upcall(2, (0, 0, (8 << 16) | 1))
+            .unwrap();
+        fake::Syscalls::yield_no_wait();
+        fake::Syscalls::unallow_ro(MCTP_PLDM, 0);
+        assert!(initiator.as_mut().poll(&mut context).is_pending());
+        assert!(responder.as_mut().poll(&mut context).is_pending());
+        assert!(agent.response_pending.get());
+        assert_ne!(*agent.received.borrow(), request);
+
+        // Each task gets its own completion. The cancel moved the FD to Idle, so the
+        // initiator rejects the TransferComplete response, as in the test above.
+        let transfer_request = TransferCompleteRequest::decode(&request[1..]).unwrap();
+        let transfer_response_len = {
+            let mut response = agent.response_buffer.borrow_mut();
+            response[0] = 1;
+            TransferCompleteResponse::new(transfer_request.hdr.instance_id(), 0)
+                .encode(&mut response[1..])
+                .unwrap()
+                + 1
+        };
+        agent
+            .share
+            .schedule_upcall(1, (transfer_response_len as u32, 0, 0))
+            .unwrap();
+        fake::Syscalls::yield_no_wait();
+        assert_eq!(
+            initiator.as_mut().poll(&mut context),
+            Poll::Ready(Err(errors::FD_INITIATOR_MODE_ERROR))
+        );
+        agent.share.schedule_upcall(2, (0, 0, 0)).unwrap();
+        fake::Syscalls::yield_no_wait();
+        assert_eq!(
+            responder.as_mut().poll(&mut context),
+            Poll::Ready(Ok(ResponderAction::Complete))
+        );
+        assert_eq!(ops.cancel_reported.get(), Some(Ok(())));
     }
 
     #[test]
