@@ -59,17 +59,16 @@ fn ctx_as_u32(ctx: &[u8; CMB_SHA_CONTEXT_SIZE]) -> &[u32; CTX_DWORDS] {
 /// mailbox payload.
 pub fn cm_sha384(
     soc_manager: &mut CaliptraSoC,
-    data: impl ExactSizeIterator<Item = u32> + Clone,
+    mut data: impl ExactSizeIterator<Item = u32> + Clone,
 ) -> [u8; 48] {
-    let mut offset = data.len().min(CHUNK_DWORDS);
-    let first_chunk = data.clone().take(offset);
-    let mut sha_context = cm_sha_init(soc_manager, first_chunk);
+    let mut sha_context = cm_sha_init(soc_manager, data.clone().take(CHUNK_DWORDS));
 
-    while offset < data.len() {
-        let end = offset.saturating_add(CHUNK_DWORDS).min(data.len());
-        let chunk = data.clone().skip(offset).take(end - offset);
+    while data.len() > CHUNK_DWORDS {
+        // Drop the chunk just sent. `data` may read a word for each one it
+        // skips, so skipping from the start every time would be quadratic.
+        data.nth(CHUNK_DWORDS - 1);
+        let chunk = data.clone().take(CHUNK_DWORDS);
         cm_sha_update(soc_manager, chunk, &mut sha_context);
-        offset = end;
     }
 
     cm_sha_final(soc_manager, &[], sha_context)

@@ -19,7 +19,6 @@ use crate::attestation_manifest::AttestationManifestEntry;
 use crate::errors::{MeasurementApiError, MeasurementApiResult};
 use crate::ImageMetadata;
 
-#[inline(never)]
 pub(super) async fn create_dpe_context<S: Syscalls, A: ScratchAlloc>(
     api: &mut MeasurementApi<'_, S>,
     alloc: &A,

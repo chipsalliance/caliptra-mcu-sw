@@ -212,7 +212,6 @@ async fn compute_tbs_hash<Pal: SpdmPal>(
 /// Sign a transcript hash with either ECDSA P-384 or ML-DSA-87.
 ///
 /// Computes TBS hash for ECDSA or delegates pure message + context to ML-DSA.
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sign_transcript<Pal: SpdmPal>(
     pal: &Pal,
