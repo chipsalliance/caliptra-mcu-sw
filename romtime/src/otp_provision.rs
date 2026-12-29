@@ -10,7 +10,7 @@
 // All OTP access goes through the DAI helpers in caliptra_mcu_romtime::Otp
 // (read_word, write_word, finalize_digest).
 
-use crate::{HexWord, Otp};
+use crate::{HexWord, Otp, OTP_WORD_COUNT};
 use caliptra_mcu_error::McuError;
 pub use caliptra_mcu_otp_fuse::{fuse_read_dai_params, FuseReadParams, PartitionId, PartitionInfo};
 
@@ -49,9 +49,15 @@ pub fn fuse_read_dai(
 /// Bits outside of `mask` are ignored.
 ///
 /// # Errors
-/// - When `word_addr` is not a valid address
+/// - When `word_addr` is not a valid address (`ROM_OTP_FUSE_WRITE_OUT_OF_BOUNDS`)
 /// - When any of the existing data is `1` but is set to `0` in the input data
 pub fn fuse_write_dai(otp: &Otp, word_addr: u32, data: u32, mask: u32) -> Result<(), McuError> {
+    // Reject an address past the OTP before any access: the DAI would alias it
+    // onto another word.
+    if word_addr as usize >= OTP_WORD_COUNT {
+        return Err(McuError::ROM_OTP_FUSE_WRITE_OUT_OF_BOUNDS);
+    }
+
     // Mask the input value with the provided mask (in case the user didn't do so).
     let masked_value = data & mask;
 

@@ -85,6 +85,49 @@ pub const fn vendor_pk_hash_lock_masks(index: u32) -> (u32, u32) {
     }
 }
 
+/// Size in bytes of the OTP address space: the end of the last partition of
+/// the fuse map.
+pub const OTP_BYTE_SIZE: usize = otp_byte_size(fuses::OTP_PARTITIONS);
+
+/// Number of 32-bit words in the OTP address space.
+pub const OTP_WORD_COUNT: usize = OTP_BYTE_SIZE / 4;
+
+// Every OTP byte must be addressable by the DAI, and the OTP is made of whole
+// 64-bit granules.
+const _: () = assert!(
+    OTP_BYTE_SIZE <= otp_ctrl::bits::DirectAccessAddress::Address.mask as usize + 1
+        && OTP_BYTE_SIZE.is_multiple_of(8)
+);
+
+const fn otp_byte_size(partitions: &[OtpPartitionInfo]) -> usize {
+    let mut end = 0;
+    let mut i = 0;
+    while i < partitions.len() {
+        let partition = &partitions[i];
+        if partition.byte_offset + partition.byte_size > end {
+            end = partition.byte_offset + partition.byte_size;
+        }
+        i += 1;
+    }
+    end
+}
+
+/// Returns DAI access unit `index` of `unit_size` bytes (a word, a dword, or
+/// a byte for a partition base address) if the unit lies entirely inside the
+/// OTP, so that its byte address can neither overflow nor alias another word.
+///
+/// The DAI address field only keeps the low bits of an address, so an address
+/// past the OTP would silently access another word. A fuse write cannot be
+/// undone, so such an address is rejected before it reaches the controller.
+fn dai_unit(index: usize, unit_size: usize) -> McuResult<usize> {
+    index
+        .checked_mul(unit_size)
+        .and_then(|addr| addr.checked_add(unit_size))
+        .filter(|end| *end <= OTP_BYTE_SIZE)
+        .map(|_| index)
+        .ok_or(McuError::ROM_OTP_INVALID_DATA_ERROR)
+}
+
 pub struct Otp {
     registers: StaticRef<otp_ctrl::regs::OtpCtrl>,
 }
@@ -206,7 +249,10 @@ impl Otp {
 
     /// Reads a word from the OTP controller.
     /// word_addr is in words
+    ///
+    /// Fails with `ROM_OTP_INVALID_DATA_ERROR` if the word is not inside the OTP.
     pub fn read_word(&self, word_addr: usize) -> McuResult<u32> {
+        let word_addr = dai_unit(word_addr, 4)?;
         // OTP DAI status should be idle
         while !self
             .registers
@@ -235,7 +281,10 @@ impl Otp {
 
     /// Reads a dword (64-bit) from the OTP controller.
     /// dword_addr is in dwords (8-byte units).
+    ///
+    /// Fails with `ROM_OTP_INVALID_DATA_ERROR` if the dword is not inside the OTP.
     pub fn read_dword(&self, dword_addr: usize) -> McuResult<u64> {
+        let dword_addr = dai_unit(dword_addr, 8)?;
         while !self
             .registers
             .otp_status
@@ -262,8 +311,11 @@ impl Otp {
     }
 
     /// Write a dword to the OTP controller.
-    /// word_addr is in words
+    /// dword_addr is in dwords (8-byte units).
+    ///
+    /// Fails with `ROM_OTP_INVALID_DATA_ERROR` if the dword is not inside the OTP.
     pub fn write_dword(&self, dword_addr: usize, data: u64) -> McuResult<u32> {
+        let dword_addr = dai_unit(dword_addr, 8)?;
         // OTP DAI status should be idle
         while !self
             .registers
@@ -300,7 +352,10 @@ impl Otp {
 
     /// Write a word to the OTP controller.
     /// word_addr is in words
+    ///
+    /// Fails with `ROM_OTP_INVALID_DATA_ERROR` if the word is not inside the OTP.
     pub fn write_word(&self, word_addr: usize, data: u32) -> McuResult<u32> {
+        let word_addr = dai_unit(word_addr, 4)?;
         // OTP DAI status should be idle
         while !self
             .registers
@@ -331,8 +386,11 @@ impl Otp {
     }
 
     /// Finalize a partition
-    /// word_addr is in words
+    /// partition_base_addr is the byte address of the partition
+    ///
+    /// Fails with `ROM_OTP_INVALID_DATA_ERROR` if the address is not inside the OTP.
     pub fn finalize_digest(&self, partition_base_addr: usize) -> McuResult<()> {
+        let partition_base_addr = dai_unit(partition_base_addr, 1)?;
         crate::println!(
             "[mcu-rom] Finalizing partition at base address: {}",
             HexWord(partition_base_addr as u32)
@@ -1446,5 +1504,144 @@ mod tests {
             Otp::validate_idevid_manufacturer_serial_number(uuid),
             Ok(uuid)
         );
+    }
+
+    /// OTP controller registers backed by leaked host memory, with the DAI idle
+    /// and no error flagged. Also returns the base of that memory.
+    fn fake_otp() -> (&'static Otp, *mut u32) {
+        use core::mem::{offset_of, size_of};
+        let regs =
+            Box::leak(vec![0u32; size_of::<otp_ctrl::regs::OtpCtrl>() / 4 + 1].into_boxed_slice())
+                .as_mut_ptr();
+        let idle = otp_ctrl::bits::OtpStatus::DaiIdle;
+        // SAFETY: in-bounds word of the leaked register storage.
+        unsafe {
+            regs.add(offset_of!(otp_ctrl::regs::OtpCtrl, otp_status) / 4)
+                .write_volatile(idle.mask << idle.shift)
+        };
+        // SAFETY: leaked, word-aligned storage the size of the register block,
+        // valid for the program duration; every register is a plain integer.
+        let otp = Box::leak(Box::new(Otp::new(unsafe {
+            StaticRef::new(regs.cast::<otp_ctrl::regs::OtpCtrl>())
+        })));
+        (otp, regs)
+    }
+
+    /// The DAI registers a command writes: address, command, and write data.
+    fn dai_registers(regs: *mut u32) -> [u32; 4] {
+        use core::mem::offset_of;
+        use otp_ctrl::regs::OtpCtrl;
+        // SAFETY: in-bounds words of the leaked register storage.
+        let reg = |offset: usize| unsafe { regs.add(offset / 4).read_volatile() };
+        [
+            reg(offset_of!(OtpCtrl, direct_access_address)),
+            reg(offset_of!(OtpCtrl, direct_access_cmd)),
+            reg(offset_of!(OtpCtrl, dai_wdata_rf_direct_access_wdata_0)),
+            reg(offset_of!(OtpCtrl, dai_wdata_rf_direct_access_wdata_1)),
+        ]
+    }
+
+    /// Word addresses that the DAI would alias onto a real word (it keeps only
+    /// the low address bits), or that overflow the byte address computation.
+    fn aliasing_word_addrs(word: usize) -> [usize; 6] {
+        let alias_span = (otp_ctrl::bits::DirectAccessAddress::Address.mask as usize + 1) / 4;
+        [
+            OTP_WORD_COUNT,
+            word + alias_span,
+            word + (1 << 30),
+            u32::MAX as usize,
+            usize::MAX / 4 + 1 + word,
+            usize::MAX,
+        ]
+    }
+
+    #[test]
+    fn otp_size_covers_every_partition() {
+        for partition in fuses::OTP_PARTITIONS {
+            assert!(partition.byte_offset + partition.byte_size <= OTP_BYTE_SIZE);
+        }
+        assert!(fuses::OTP_PARTITIONS
+            .iter()
+            .any(|partition| partition.byte_offset + partition.byte_size == OTP_BYTE_SIZE));
+        assert_eq!(OTP_WORD_COUNT * 4, OTP_BYTE_SIZE);
+    }
+
+    #[test]
+    fn dai_unit_accepts_only_units_inside_the_otp() {
+        assert_eq!(dai_unit(0, 4), Ok(0));
+        assert_eq!(dai_unit(OTP_WORD_COUNT - 1, 4), Ok(OTP_WORD_COUNT - 1));
+        assert_eq!(
+            dai_unit(OTP_BYTE_SIZE / 8 - 1, 8),
+            Ok(OTP_BYTE_SIZE / 8 - 1)
+        );
+        assert_eq!(dai_unit(OTP_BYTE_SIZE - 1, 1), Ok(OTP_BYTE_SIZE - 1));
+        for word in [0, OTP_WORD_COUNT / 2, OTP_WORD_COUNT - 1] {
+            for addr in aliasing_word_addrs(word) {
+                assert_eq!(
+                    dai_unit(addr, 4),
+                    Err(McuError::ROM_OTP_INVALID_DATA_ERROR),
+                    "word {addr:#x}"
+                );
+            }
+        }
+        for (index, unit) in [
+            (OTP_BYTE_SIZE / 8, 8),
+            (usize::MAX / 8 + 1, 8),
+            (OTP_BYTE_SIZE, 1),
+            (usize::MAX, 1),
+        ] {
+            assert_eq!(
+                dai_unit(index, unit),
+                Err(McuError::ROM_OTP_INVALID_DATA_ERROR)
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_range_dai_accesses_never_reach_the_controller() {
+        let (otp, regs) = fake_otp();
+        let word = OTP_WORD_COUNT / 2;
+        for addr in aliasing_word_addrs(word) {
+            assert!(otp.read_word(addr).is_err(), "read {addr:#x}");
+            assert!(otp.write_word(addr, u32::MAX).is_err(), "write {addr:#x}");
+            assert!(otp.read_dword(addr).is_err(), "dword read {addr:#x}");
+            assert!(
+                otp.write_dword(addr, u64::MAX).is_err(),
+                "dword write {addr:#x}"
+            );
+        }
+        for byte_addr in [OTP_BYTE_SIZE, OTP_BYTE_SIZE + 0x48, usize::MAX] {
+            assert!(otp.finalize_digest(byte_addr).is_err());
+        }
+        assert_eq!(
+            dai_registers(regs),
+            [0; 4],
+            "no DAI register may be written"
+        );
+
+        // A valid address still reaches the controller.
+        assert_eq!(otp.read_word(word), Ok(0));
+        assert_eq!(dai_registers(regs), [(word * 4) as u32, 1, 0, 0]);
+    }
+
+    #[test]
+    fn fuse_write_dai_rejects_words_past_the_otp() {
+        let (otp, regs) = fake_otp();
+        for word_addr in [
+            OTP_WORD_COUNT as u32,
+            (OTP_WORD_COUNT as u32) + 1024,
+            1 << 30,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                crate::fuse_write_dai(otp, word_addr, 1, 1),
+                Err(McuError::ROM_OTP_FUSE_WRITE_OUT_OF_BOUNDS),
+                "word {word_addr:#x}"
+            );
+        }
+        assert_eq!(dai_registers(regs), [0; 4]);
+        let last = OTP_WORD_COUNT as u32 - 1;
+        assert_eq!(crate::fuse_write_dai(otp, last, 1, 1), Ok(()));
+        assert_eq!(dai_registers(regs), [last * 4, 2, 1, 0]);
     }
 }

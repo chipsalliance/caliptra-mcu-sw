@@ -78,6 +78,9 @@ impl<S: Syscalls> Otp<S> {
     }
 
     /// Read a word form the otp controller at a specific word address.
+    ///
+    /// # Errors
+    /// - `INVAL` when the word `base_word_addr + offset` is not inside the OTP
     pub fn read_raw(&self, base_word_addr: u32, offset: u32) -> Result<u32, ErrorCode> {
         S::command(self.driver_num, cmd::OTP_READ_RAW, base_word_addr, offset)
             .to_result::<u32, ErrorCode>()
