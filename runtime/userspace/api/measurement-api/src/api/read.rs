@@ -24,6 +24,16 @@ pub(crate) struct MeasurementValue {
     pub current_digest: [u8; DPE_TCI_MEASUREMENT_SIZE],
     pub journey_digest: [u8; DPE_TCI_MEASUREMENT_SIZE],
     pub svn: u64,
+    pub version: Option<u32>,
+}
+
+// Software PCR records mark `MeasurementRecord::version` as valid in `reserved[0]`.
+pub(super) fn soft_pcr_reserved_with_version(
+    mut reserved: [u8; 4],
+    version: Option<u32>,
+) -> [u8; 4] {
+    reserved[0] = u8::from(version.is_some());
+    reserved
 }
 
 pub(super) async fn read_measurement<S: Syscalls, A: ScratchAlloc>(
@@ -185,6 +195,7 @@ fn tcb_measurement_from_record(
         current_digest: tagged_tci.tci_current,
         journey_digest: tagged_tci.tci_cumulative,
         svn: 0,
+        version: record.version,
     }
 }
 
@@ -194,6 +205,7 @@ fn non_tcb_measurement_from_record(record: &MeasurementRecord) -> MeasurementVal
         current_digest: record.current_digest,
         journey_digest: record.journey_digest,
         svn: u64::from(record.svn),
+        version: (record.reserved[0] != 0).then_some(record.version),
     }
 }
 
@@ -410,8 +422,38 @@ mod tests {
                 current_digest: tagged_tci.tci_current,
                 journey_digest: tagged_tci.tci_cumulative,
                 svn: 0,
+                version: None,
             }
         );
+    }
+
+    #[test]
+    fn tcb_measurement_value_reports_stored_version() {
+        let record = DpeHandleRecord {
+            version: Some(0x0102_0003),
+            ..tcb_record(TCB_FW_ID, Some(MCU_RT_FW_ID))
+        };
+        let tagged_tci = DpeTaggedTci {
+            tci_cumulative: [0x11; DPE_TCI_MEASUREMENT_SIZE],
+            tci_current: [0x22; DPE_TCI_MEASUREMENT_SIZE],
+        };
+
+        assert_eq!(
+            tcb_measurement_from_record(&record, tagged_tci).version,
+            Some(0x0102_0003)
+        );
+    }
+
+    #[test]
+    fn non_tcb_measurement_value_omits_version_without_presence_flag() {
+        let record = MeasurementRecord {
+            fw_id: NON_TCB_FW_ID,
+            version: 9,
+            ..MeasurementRecord::default()
+        };
+        let record = MeasurementRecord::deserialize(&record.serialize());
+
+        assert_eq!(non_tcb_measurement_from_record(&record).version, None);
     }
 
     #[test]
@@ -421,17 +463,19 @@ mod tests {
             current_digest: [0x33; crate::IMAGE_MEASUREMENT_DIGEST_SIZE],
             journey_digest: [0x44; crate::IMAGE_MEASUREMENT_DIGEST_SIZE],
             svn: 7,
-            version: 9,
-            reserved: [0xa5; 4],
+            version: 0,
+            reserved: [1, 0, 0, 0],
         };
+        let stored = MeasurementRecord::deserialize(&record.serialize());
 
         assert_eq!(
-            non_tcb_measurement_from_record(&record),
+            non_tcb_measurement_from_record(&stored),
             MeasurementValue {
                 target_env_id: NON_TCB_FW_ID,
                 current_digest: record.current_digest,
                 journey_digest: record.journey_digest,
                 svn: 7,
+                version: Some(0),
             }
         );
     }

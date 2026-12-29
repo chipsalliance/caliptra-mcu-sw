@@ -11,6 +11,7 @@ use caliptra_ocp_eat::ocp_profile::{
 use caliptra_ocp_eat::{
     CborEncodable, CborEncoder, ClassIdTypeChoice, ClassMap, ConciseEvidence, ConciseEvidenceMap,
     DigestEntry, EnvironmentMap, EvTriplesMap, EvidenceTripleRecord, MeasurementValue, TaggedBytes,
+    VersionMap,
 };
 
 const EVIDENCE_DIGEST_SIZE: usize = 48;
@@ -20,11 +21,16 @@ const TEMPLATE_CLASS_ID: &[u8; 10] = b"CLASSID000";
 const TEMPLATE_VENDOR: &str = "CALIPTRA_TEMPLATE_VENDOR";
 const TEMPLATE_MODEL: &str = "CALIPTRA_TEMPLATE_MODEL";
 const TEMPLATE_SVN: u64 = 0x0102_0304_0506_0708;
+const TEMPLATE_VERSION: &str = "CALIPTRA_TEMPLATE_VERSION";
+// RFC 9393 version-scheme `semver`.
+const SEMVER_VERSION_SCHEME: u64 = 16384;
 
 fn main() {
     let current_digest = digest_marker(0x10);
     let journey_digest = digest_marker(0x60);
-    let measurement_map = encode_measurement_map(&current_digest, &journey_digest);
+    let measurement_map = encode_measurement_map(&current_digest, &journey_digest, None);
+    let versioned_measurement_map =
+        encode_measurement_map(&current_digest, &journey_digest, Some(TEMPLATE_VERSION));
     let evidence_triple = encode_evidence_triple(&current_digest, &journey_digest);
     let concise_evidence = encode_empty_concise_evidence();
     let raw_marker = digest_marker(0xb0);
@@ -33,6 +39,7 @@ fn main() {
     let svn_marker = encode_uint(TEMPLATE_SVN);
     let vendor_marker = encode_text(TEMPLATE_VENDOR);
     let model_marker = encode_text(TEMPLATE_MODEL);
+    let version_marker = encode_text(TEMPLATE_VERSION);
     let class_id_marker = encode_bytes(TEMPLATE_CLASS_ID);
     let raw_value_marker = encode_bytes(&raw_marker);
 
@@ -48,6 +55,19 @@ fn main() {
         &journey_digest,
         current_pos + current_digest.len(),
         "journey digest",
+    );
+
+    let version_pos = find_once(&versioned_measurement_map, &version_marker, "version text");
+    let versioned_svn_pos = find_once_from(
+        &versioned_measurement_map,
+        &svn_marker,
+        version_pos + version_marker.len(),
+        "versioned measurement svn",
+    );
+    assert_eq!(
+        &versioned_measurement_map[versioned_svn_pos..],
+        &measurement_map[svn_pos..],
+        "versioned measurement map must share the unversioned tail"
     );
 
     let class_id_pos = find_once(&evidence_triple, &class_id_marker, "class id");
@@ -116,6 +136,16 @@ fn main() {
         &mut generated,
         "MEASUREMENT_VALUE_PREFIX",
         &measurement_map[..svn_pos],
+    );
+    write_bytes_const(
+        &mut generated,
+        "VERSIONED_MEASUREMENT_VALUE_PREFIX",
+        &versioned_measurement_map[..version_pos],
+    );
+    write_bytes_const(
+        &mut generated,
+        "VERSION_SVN_PREFIX",
+        &versioned_measurement_map[version_pos + version_marker.len()..versioned_svn_pos],
     );
     write_bytes_const(
         &mut generated,
@@ -199,13 +229,18 @@ fn encode_evidence_triple(
         encoder.len()
     };
     let mut out = out[..len].to_vec();
-    out.extend_from_slice(&encode_measurement_map(current_digest, journey_digest));
+    out.extend_from_slice(&encode_measurement_map(
+        current_digest,
+        journey_digest,
+        None,
+    ));
     out
 }
 
 fn encode_measurement_map(
     current_digest: &[u8; EVIDENCE_DIGEST_SIZE],
     journey_digest: &[u8; EVIDENCE_DIGEST_SIZE],
+    version: Option<&str>,
 ) -> Vec<u8> {
     let digest = [DigestEntry {
         alg_id: EVIDENCE_SHA384_ALG_ID,
@@ -220,7 +255,10 @@ fn encode_measurement_map(
         digests: &integrity_digest,
     }];
     encode_measurement_value_map(&MeasurementValue {
-        version: None,
+        version: version.map(|version| VersionMap {
+            version,
+            version_scheme: Some(SEMVER_VERSION_SCHEME),
+        }),
         svn: Some(TEMPLATE_SVN),
         digests: Some(&digest),
         integrity_registers: Some(&integrity_registers),

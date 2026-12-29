@@ -350,6 +350,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                     MCU_RT_FW_ID,
                     vendor_auth_key_digest,
                     0,
+                    None,
                     false,
                 )
                 .await?;
@@ -362,6 +363,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                     alloc,
                     V_AUTH_KEY_ID,
                     vendor_auth_key_digest,
+                    None,
                     component_update::DpeUpdateMode::UpdateIfChanged,
                 )
                 .await
@@ -386,6 +388,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                     MCU_RT_FW_ID,
                     preamble_digest,
                     svn,
+                    None,
                     false,
                 )
                 .await
@@ -396,6 +399,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                     alloc,
                     OWSM_FW_ID,
                     preamble_digest,
+                    None,
                     component_update::DpeUpdateMode::UpdateIfChanged,
                 )
                 .await
@@ -419,6 +423,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                     OWSM_FW_ID,
                     policy_digest,
                     0,
+                    None,
                     false,
                 )
                 .await
@@ -429,6 +434,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                     alloc,
                     OWNER_MEASUREMENT_POLICY_IDENTIFIER,
                     policy_digest,
+                    None,
                     component_update::DpeUpdateMode::VerifyUnchanged,
                 )
                 .await
@@ -452,6 +458,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                     OWNER_MEASUREMENT_POLICY_IDENTIFIER,
                     owner_auth_key_digest,
                     0,
+                    None,
                     false,
                 )
                 .await?;
@@ -464,6 +471,7 @@ impl<'a, S: Syscalls> MeasurementApi<'a, S> {
                     alloc,
                     O_AUTH_KEY_ID,
                     owner_auth_key_digest,
+                    None,
                     component_update::DpeUpdateMode::UpdateIfChanged,
                 )
                 .await
@@ -1248,6 +1256,7 @@ mod tests {
                 0x2000 | 0x10001 => u64::from(u32::MAX),
                 _ => 0,
             },
+            version: None,
         })
         .collect()
     }
@@ -1785,31 +1794,27 @@ mod tests {
                 );
             }
             assert_eq!(api.evidence_measurement_count().unwrap(), expected.len());
-            let mut reference = std::vec![0; CONCISE_EVIDENCE_MAX_SIZE];
-            let reference_result = (|| {
+            // Scale the per-entry budget so fixtures larger than the default still encode.
+            let buffer_len = CONCISE_EVIDENCE_MAX_SIZE
+                * expected.len().max(CONCISE_EVIDENCE_MEASUREMENT_COUNT)
+                / CONCISE_EVIDENCE_MEASUREMENT_COUNT;
+            let mut reference = std::vec![0; buffer_len];
+            let reference_len = {
                 let mut encoder = evidence::MeasurementEvidenceEncoder::new(
                     &mut reference,
                     &vendor,
                     &model,
                     expected.len(),
-                )?;
+                )
+                .unwrap();
                 for value in &expected {
-                    encoder.encode_measurement(value)?;
+                    encoder.encode_measurement(value).unwrap();
                 }
-                encoder.finish()
-            })();
-            let mut actual = std::vec![0; CONCISE_EVIDENCE_MAX_SIZE];
-            let actual_result = run(api.encode_measurement_evidence(&TestAlloc, &mut actual, &[]));
-            let reference_len = match reference_result {
-                Ok(len) => len,
-                Err(error) => {
-                    assert_eq!(error, MeasurementApiError::EvidenceBufferTooSmall);
-                    assert!(expected.len() > CONCISE_EVIDENCE_MEASUREMENT_COUNT);
-                    assert_eq!(actual_result, Err(error));
-                    continue;
-                }
+                encoder.finish().unwrap()
             };
-            let actual_len = actual_result.unwrap();
+            let mut actual = std::vec![0; buffer_len];
+            let actual_len =
+                run(api.encode_measurement_evidence(&TestAlloc, &mut actual, &[])).unwrap();
             assert_eq!(&actual[..actual_len], &reference[..reference_len]);
             corim_rs::coev::TaggedConciseEvidence::from_cbor(&actual[..actual_len]).unwrap();
         }

@@ -26,7 +26,8 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use errors::{MeasurementApiError, MeasurementApiResult};
 pub use image_metadata::{
-    ImageMetadata, ImageMetadataFlags, MeasurementOperation, IMAGE_MEASUREMENT_DIGEST_SIZE,
+    ComponentVersion, ImageMetadata, ImageMetadataFlags, ImageVersionReader, MeasurementOperation,
+    IMAGE_MEASUREMENT_DIGEST_SIZE,
 };
 pub use mcu_caliptra_api::{
     DpeProfile, ExportedCdiSigningInput, ImageHashSource, SigningInput,

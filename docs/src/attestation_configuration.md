@@ -252,3 +252,7 @@ enabled. If the query fails, `mval.raw_value` reports Availability `0` with
 The HW class is budgeted separately from `[measurements].measurement_count`
 (or `CALIPTRA_CONCISE_EVIDENCE_MEASUREMENT_COUNT`), and generated token-size
 bounds include enabled HW records.
+
+When unset, `measurement_count` defaults to 4: the vendor authorization key,
+OWSM, the Owner Measurement Policy, and the owner authorization key. Platforms
+that load SoC or owner firmware components add one per component.

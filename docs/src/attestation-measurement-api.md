@@ -170,6 +170,8 @@ sequenceDiagram
 
 For each `fw_id` in the configured load list (`SOC_IMAGE_LOAD_LIST` and, when present, `MOLL`), image loading calls `authorize_and_stash()` with `operation=InitialLoad`.
 
+SoC image versions are integrator-defined. An `ImageVersionReader` implementation reads the version from the loaded image as a `ComponentVersion` (`MAJOR.MINOR.PATCH`, with 8-bit major and minor and 16-bit patch), and the loader attaches it with `ImageMetadata::with_version()` before calling `authorize_and_stash()`. The Measurement API records the version with the component measurement and reports it as the `version` claim (`version-scheme` semver) of that component's measurement values. `ComponentUpdate` replaces the recorded version; components without a version omit the claim. Platforms whose images carry no version do not call the reader.
+
 ```mermaid
 sequenceDiagram
     participant Loader as "image_loading_task"

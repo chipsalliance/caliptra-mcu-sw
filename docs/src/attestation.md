@@ -61,7 +61,7 @@ Across cold boot and hitless update, measurements are stored and conveyed as fol
 
 Both supported Evidence formats are self-contained: each binds to a requester-supplied nonce for freshness and is signed by its respective attestation key (`AK`), which a verifier authenticates through its corresponding certificate chain:
 
-- **Signed OCP EAT (default)**: A `COSE_Sign1`-signed CBOR Web Token (CWT) carrying the OCP EAT profile OID, requester nonce, debug state, and structured `concise-evidence-map` measurements (`svn`, current digest, and journey digest per target environment), signed by the DPE leaf attestation key (`AK`) (see [OCP IETF EAT Profile](https://opencomputeproject.github.io/Security/ietf-eat-profile/HEAD/)).
+- **Signed OCP EAT (default)**: A `COSE_Sign1`-signed CBOR Web Token (CWT) carrying the OCP EAT profile OID, requester nonce, debug state, and structured `concise-evidence-map` measurements (optional `version`, `svn`, current digest, and journey digest per target environment), signed by the DPE leaf attestation key (`AK`) (see [OCP IETF EAT Profile](https://opencomputeproject.github.io/Security/ietf-eat-profile/HEAD/)).
 - **Signed PCR Quote**: Hardware PCR values (`PCR[0..31]`), PCR reset counters, requester nonce, and aggregate digest, signed by the Caliptra `AliasFMC` key (see Caliptra Runtime [`QUOTE_PCRS_ECC384`](https://github.com/chipsalliance/caliptra-sw/blob/main/runtime/README.md#quote_pcrs_ecc384) and [`QUOTE_PCRS_MLDSA87`](https://github.com/chipsalliance/caliptra-sw/blob/main/runtime/README.md#quote_pcrs_mldsa87)).
 
 Platforms can optionally include live FE status as raw HW-configuration
