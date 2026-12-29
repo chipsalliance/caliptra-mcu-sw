@@ -35,6 +35,7 @@ The following table describes the commands defined under this specification. The
 | Field Entropy Status            | O   | MCI Mailbox           | Report field entropy partition status.                                                                                              |
 | Vendor PK Hash Status           | O   | MCI Mailbox           | Report occupied vendor PK hash slots and each slot's PQC key type.                                                                   |
 | HEK Status                      | O   | MCI Mailbox           | Report used HEK slots and the total number of configured HEK slots.                                                                  |
+| LC Status                       | O   | MCI Mailbox           | Report the lifecycle controller status, state and transition count.                                                                  |
 | Authorization-Gated Subcommands | O   | SPDM VDM, MCI Mailbox | Security-sensitive provisioning and fuse subcommands using a manifest-backed hybrid signature and signer-selected nonce form.          |
 
 ### Authorization-Gated Subcommands
@@ -50,6 +51,7 @@ The following subcommands are assigned to the SPDM VDM IANA authorization-gated 
 | Fuse Revoke Vendor Public Key  | SPDM VDM IANA, MCI Mailbox | Revoke vendor public key.                          |
 | Fuse Revoke Vendor PK Hash     | SPDM VDM IANA, MCI Mailbox | Revoke vendor public key hash.                     |
 | Fuse Lock Partition            | SPDM VDM IANA, MCI Mailbox | Lock fuse partition.                               |
+| LC Transition                  | SPDM VDM IANA, MCI Mailbox | Request one lifecycle controller transition.       |
 | OCP LOCK Program HEK           | SPDM VDM IANA, MCI Mailbox | Program an unused HEK slot.                        |
 | OCP LOCK Zero HEK              | SPDM VDM IANA, MCI Mailbox | Permanently sanitize an unused HEK slot.           |
 | Auth Set Cert Chain            | SPDM VDM IANA, MCI Mailbox | Authorize a certificate-chain write or erase for a managed PKI slot. |
@@ -145,7 +147,8 @@ This table defines the bit assignment for every allocated command code. A respon
 | 16         | `OcpLockZeroHek`             | Implemented |
 | 17         | Reserved                     | —           |
 | 18         | `AuthSetCertChain`           | Implemented |
-| 19:31      | Reserved                     | —           |
+| 19         | `LcTransition`               | Implemented |
+| 20:31      | Reserved                     | —           |
 
 The authorized-subcommand assignments are stable capability indexes; they are not transport command IDs. A responder sets a bit only when that subcommand is implemented under `AuthorizedCommand`. Authorization, lifecycle, or policy restrictions do not clear an implementation capability bit; execution can still return `AccessDenied`, `PolicyViolation`, or `InvalidState`.
 
@@ -641,6 +644,22 @@ This command does not require authorization.
 | 0:3     | used_slots_bitmap | u32  | Bitmap of used slots; bits 0 through 7 correspond to HEK slots 0 through 7. |
 | 4:7     | total_slots       | u32  | Number of configured HEK slots                                                                    |
 
+### LC Status
+
+Reports the raw lifecycle controller registers. After a transition attempt the
+controller reports `POST_TRANSITION` and keeps its result bits until the next
+subsystem reset. This command does not require authorization.
+
+**Request Payload**: Empty
+
+**Response Payload**:
+
+| Byte(s) | Name             | Type | Description                                                                                                           |
+| ------- | ---------------- | ---- | --------------------------------------------------------------------------------------------------------------------- |
+| 0:3     | status           | u32  | `STATUS`: bit 0 `INITIALIZED`, 1 `READY`, 2 `EXT_CLOCK_SWITCHED`, 3 `TRANSITION_SUCCESSFUL`, 4-9 attempt errors, 10-11 integrity errors |
+| 4:7     | lc_state         | u32  | `LC_STATE`: the 5-bit state ID repeated six times; also `21` POST_TRANSITION, `22` ESCALATE, `23` INVALID              |
+| 8:11    | transition_count | u32  | `LC_TRANSITION_CNT`: 0-24; `0x1F` after an attempt and in SCRAP, ESCALATE and INVALID                                 |
+
 ### Fuse Revoke Vendor Public Key
 
 Revokes a vendor public key.
@@ -664,6 +683,49 @@ Locks a fuse partition.
 **Request Payload**: `partition:u32 | AuthorizationBlock`
 
 **Response Payload**: Empty
+
+### LC Transition
+
+Requests one lifecycle controller transition to state ID `target`: `0` RAW,
+`2n+1` TEST_UNLOCKEDn (n = 0-7), `2n+2` TEST_LOCKEDn (n = 0-6), `16` DEV,
+`17` PROD, `18` PROD_END, `19` RMA, `20` SCRAP. `token` is the unhashed
+transition token, least significant byte first. It is all zero for the
+unconditional edges: to SCRAP, and from TEST_UNLOCKEDn to TEST_LOCKEDm (m >= n) or RMA.
+The new state takes effect after the next subsystem reset.
+
+The controller spends one of its 24 transition counts before it checks the edge
+or the token, and takes one attempt per reset. MCU Runtime therefore refuses a
+request the controller would reject: an unknown state, an edge it does not
+accept, a zero token where one is needed (or the reverse), an exhausted count
+(SCRAP excepted), or a second attempt. RMA also requires UDS and field entropy
+to read back zeroized. Firmware does not check the rest:
+
+- A wrong non-zero token spends a count and ends in `TOKEN_ERROR`, as does any
+  OTP-held token while the LC token partition is not locked.
+- RMA and SCRAP need the physical-presence strap, set before the subsystem
+  reset. Without it, RMA spends a count and ends in `FLASH_RMA_ERROR`; SCRAP
+  spends none but ends in `STATE_ERROR` with a fatal lifecycle alert. With it,
+  SCRAP is committed before any token check.
+
+The signed request, including a stored Offline one, holds the token in clear, so
+send it only over a protected channel; over SPDM VDM, use a secure session. SCRAP
+needs no token, so do not authorize it Offline or for a Fleet; a Fleet request
+for any other edge spends a count on each device whose token differs. MCU
+Runtime keeps the transition interface claimed once the attempt starts, so the
+LC TAP cannot read the token back before the reset. Other requesters on the
+controller's AXI port can still read it, or release the claim so the TAP can,
+so integrators should restrict that port.
+
+**Request Payload**: `target:u32 | token:u8[16] | AuthorizationBlock`
+
+**Response Payload**: `reset_required:u32` (`1`) over the MCI mailbox; empty over SPDM VDM.
+
+Over SPDM VDM a failure returns `InvalidParameter`, `InvalidState`,
+`ResourceUnavailable`, `OperationFailed` or `Timeout`; over the MCI mailbox it
+is a failed command status. [LC Status](#lc-status), an MCI mailbox command,
+then shows whether the attempt ran: `TRANSITION_SUCCESSFUL` or an attempt error
+bit means it ended. With neither set and `READY` clear it may still be running,
+so wait before resetting; after an SPDM `Timeout`, do the same.
 
 ### OCP LOCK Program HEK
 

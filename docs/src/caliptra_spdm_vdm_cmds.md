@@ -105,6 +105,7 @@ The following subcommands are assigned to the SPDM VDM IANA authorization-gated 
 | `0x4D52_564B` (`MRVK`) | FuseRevokeVendorPubKey     | Supported     | Revoke vendor public key.                           |
 | `0x5256_4B48` (`RVKH`) | FuseRevokeVendorPkHash     | Supported     | Revoke vendor public key hash.                      |
 | `0x4946_504B` (`IFPK`) | FuseLockPartition          | Supported     | Lock fuse partition.                                |
+| `0x4D4C_4354` (`MLCT`) | LcTransition               | Supported     | Request one lifecycle controller transition.        |
 | `0x4D41_5343` (`MASC`) | AuthSetCertChain           | Supported     | Authorize a certificate-chain write or erase for a managed PKI slot. |
 | `0x0000_0011`          | DeviceOwnershipTransfer    | Supported     | Carry authorization-gated DOT subcommands.          |
 | `0x0000_0013`          | OcpLock                    | Supported     | Carry authorization-gated [OCP LOCK subcommands](#ocp-lock-commands). |
@@ -280,6 +281,7 @@ and [OCP LOCK Commands](#ocp-lock-commands).
 | MRVK | `reserved:u32 \|\| slot:u32 \|\| key_type:u32 \|\| key_index:u32`; reserved must be zero | 16 |
 | RVKH | `reserved:u32 \|\| slot:u32`; reserved must be zero | 8 |
 | IFPK | `partition:u32` | 4 |
+| MLCT | `target:u32 \|\| token:u8[16]`; see [LC Transition](caliptra_common_commands.md#lc-transition) | 20 |
 
 ## Device Ownership Transfer Commands
 

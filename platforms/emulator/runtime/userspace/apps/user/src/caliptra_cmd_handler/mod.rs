@@ -187,7 +187,8 @@ fn authorized_subcommand_capabilities() -> AuthorizedSubcommandCapabilities {
             | AuthorizedSubcommandCapabilities::FUSE_REVOKE_VENDOR_PUBLIC_KEY
             | AuthorizedSubcommandCapabilities::FUSE_REVOKE_VENDOR_PK_HASH
             | AuthorizedSubcommandCapabilities::FUSE_LOCK_PARTITION
-            | AuthorizedSubcommandCapabilities::PROVISION_OWNER_PK_HASH;
+            | AuthorizedSubcommandCapabilities::PROVISION_OWNER_PK_HASH
+            | AuthorizedSubcommandCapabilities::LC_TRANSITION;
     }
     if cfg!(feature = "dot-spdm-vdm") || cfg!(feature = "dot-mci-mailbox") {
         capabilities |= AuthorizedSubcommandCapabilities::DOT_ENABLE
@@ -431,6 +432,10 @@ impl CaliptraCmdHandler for CaliptraCmdBackend {
         device_ops::fuse_lock_partition(partition)
     }
 
+    async fn lc_transition(&self, target: u32, token: &[u8; 16]) -> CaliptraCmdResult<()> {
+        device_ops::lc_transition(target, token)
+    }
+
     async fn fuse_read(
         &self,
         partition: u32,
@@ -511,6 +516,10 @@ impl CaliptraCmdHandler for CaliptraCmdBackend {
 
     async fn hek_status(&self) -> CaliptraCmdResult<(u32, u32)> {
         device_ops::hek_status()
+    }
+
+    async fn lc_status(&self) -> CaliptraCmdResult<(u32, u32, u32)> {
+        device_ops::lc_status()
     }
 
     async fn dot_enable(&self) -> CaliptraCmdResult<()> {
@@ -829,6 +838,7 @@ mod tests {
                     | AuthorizedSubcommandCapabilities::FUSE_REVOKE_VENDOR_PK_HASH
                     | AuthorizedSubcommandCapabilities::FUSE_LOCK_PARTITION
                     | AuthorizedSubcommandCapabilities::PROVISION_OWNER_PK_HASH
+                    | AuthorizedSubcommandCapabilities::LC_TRANSITION
             ),
             authorized_transport
         );

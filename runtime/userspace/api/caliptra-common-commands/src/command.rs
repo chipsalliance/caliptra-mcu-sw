@@ -98,6 +98,13 @@ struct FuseLockPartitionPayload {
 
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout)]
+struct LcTransitionPayload {
+    target: U32,
+    token: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout)]
 struct FuseReadPayload {
     partition: U32,
     entry: U32,
@@ -364,6 +371,14 @@ where
                 .await?;
             Ok(CommandResponse::Empty)
         }
+        value if value == CommandId::MC_LC_TRANSITION.0 => {
+            let payload = LcTransitionPayload::ref_from_bytes(parsed.payload)
+                .map_err(|_| CaliptraCompletionCode::InvalidPayloadSize)?;
+            commands
+                .lc_transition(payload.target.get(), &payload.token)
+                .await?;
+            Ok(CommandResponse::ResetRequired)
+        }
         value if value == CommandId::MC_FUSE_READ.0 => {
             execute_fuse_read(commands, parsed.payload, output).await
         }
@@ -547,6 +562,9 @@ fn authorized_payload_len(target_id: u32, request: &[u8]) -> CaliptraCmdResult<u
         }
         value if value == CommandId::MC_FUSE_LOCK_PARTITION.0 => {
             Ok(core::mem::size_of::<FuseLockPartitionPayload>())
+        }
+        value if value == CommandId::MC_LC_TRANSITION.0 => {
+            Ok(core::mem::size_of::<LcTransitionPayload>())
         }
         value if value == CommandId::MC_FUSE_READ.0 => Ok(core::mem::size_of::<FuseReadPayload>()),
         value if value == CommandId::MC_FUSE_WRITE.0 => {

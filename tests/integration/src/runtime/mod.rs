@@ -22,6 +22,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 mod test_fuse_mailbox;
 mod test_increase_caliptra_svn;
+mod test_lc_transition;
 mod test_mcu_mailbox;
 mod test_ocp_lock;
 mod test_revoke_vendor_pub_key;
@@ -65,7 +66,8 @@ pub(crate) fn expected_mcu_mailbox_capabilities(core_capabilities: [u8; 16]) -> 
             | AuthorizedSubcommandCapabilities::DOT_DISABLE
             | AuthorizedSubcommandCapabilities::DOT_ROTATE
             | AuthorizedSubcommandCapabilities::GET_DOT_BACKUP_BLOB
-            | AuthorizedSubcommandCapabilities::AUTH_SET_CERT_CHAIN)
+            | AuthorizedSubcommandCapabilities::AUTH_SET_CERT_CHAIN
+            | AuthorizedSubcommandCapabilities::LC_TRANSITION)
             .bits()
             .to_be_bytes(),
     );

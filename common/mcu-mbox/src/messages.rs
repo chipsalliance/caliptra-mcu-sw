@@ -169,6 +169,10 @@ impl CommandId {
     pub const MC_FUSE_REVOKE_VENDOR_PUB_KEY: Self = Self(0x4D52_564B); // "MRVK"
     pub const MC_FUSE_REVOKE_VENDOR_PK_HASH: Self = Self(0x5256_4b48); // "RVKH"
 
+    // Lifecycle controller commands
+    pub const MC_LC_TRANSITION: Self = Self(0x4D4C_4354); // "MLCT"
+    pub const MC_LC_STATUS: Self = Self(0x4D4C_4353); // "MLCS"
+
     // Certificate commands
     pub const MC_EXPORT_ATTESTED_CSR: Self = Self(0x4D45_4143); // "MEAC"
     pub const MC_DPE_SIGNER_CONTEXT_CERT: Self = Self(0x4D44_5343); // "MDSC"
@@ -276,6 +280,8 @@ pub enum McuMailboxReq {
     FeStatus(McuFeStatusReq),
     VendorPkHashStatus(VendorPkHashStatusReq),
     HekStatus(HekStatusReq),
+    LcTransition(LcTransitionReq),
+    LcStatus(LcStatusReq),
     GetAuthCmdChallenge(GetAuthCmdChallengeReq),
     FuseRevokeVendorPubKey(FuseRevokeVendorPubKeyReq),
     ProvisionVendorPkHash(ProvisionVendorPkHashReq),
@@ -367,6 +373,8 @@ impl McuMailboxReq {
             McuMailboxReq::FeStatus(req) => Ok(req.as_bytes()),
             McuMailboxReq::VendorPkHashStatus(req) => Ok(req.as_bytes()),
             McuMailboxReq::HekStatus(req) => Ok(req.as_bytes()),
+            McuMailboxReq::LcTransition(req) => Ok(req.as_bytes()),
+            McuMailboxReq::LcStatus(req) => Ok(req.as_bytes()),
             McuMailboxReq::GetAuthCmdChallenge(req) => Ok(req.as_bytes()),
             McuMailboxReq::FuseRevokeVendorPubKey(req) => Ok(req.as_bytes()),
             McuMailboxReq::ProvisionVendorPkHash(req) => Ok(req.as_bytes()),
@@ -455,6 +463,8 @@ impl McuMailboxReq {
             McuMailboxReq::FeStatus(req) => Ok(req.as_mut_bytes()),
             McuMailboxReq::VendorPkHashStatus(req) => Ok(req.as_mut_bytes()),
             McuMailboxReq::HekStatus(req) => Ok(req.as_mut_bytes()),
+            McuMailboxReq::LcTransition(req) => Ok(req.as_mut_bytes()),
+            McuMailboxReq::LcStatus(req) => Ok(req.as_mut_bytes()),
             McuMailboxReq::GetAuthCmdChallenge(req) => Ok(req.as_mut_bytes()),
             McuMailboxReq::FuseRevokeVendorPubKey(req) => Ok(req.as_mut_bytes()),
             McuMailboxReq::ProvisionVendorPkHash(req) => Ok(req.as_mut_bytes()),
@@ -543,6 +553,8 @@ impl McuMailboxReq {
             McuMailboxReq::FeStatus(_) => CommandId::MC_FE_STATUS,
             McuMailboxReq::VendorPkHashStatus(_) => CommandId::MC_VENDOR_PK_HASH_STATUS,
             McuMailboxReq::HekStatus(_) => CommandId::MC_HEK_STATUS,
+            McuMailboxReq::LcTransition(_) => CommandId::MC_LC_TRANSITION,
+            McuMailboxReq::LcStatus(_) => CommandId::MC_LC_STATUS,
             McuMailboxReq::GetAuthCmdChallenge(_) => CommandId::MC_GET_AUTH_CMD_CHALLENGE,
             McuMailboxReq::FuseRevokeVendorPubKey(_) => CommandId::MC_FUSE_REVOKE_VENDOR_PUB_KEY,
             McuMailboxReq::ProvisionVendorPkHash(_) => CommandId::MC_PROVISION_VENDOR_PK_HASH,
@@ -654,6 +666,8 @@ pub enum McuMailboxResp {
     FeStatus(McuFeStatusResp),
     VendorPkHashStatus(VendorPkHashStatusResp),
     HekStatus(HekStatusResp),
+    LcTransition(LcTransitionResp),
+    LcStatus(LcStatusResp),
     GetAuthCmdChallenge(GetAuthCmdChallengeResp),
     FuseRevokeVendorPubKey(FuseRevokeVendorPubKeyResp),
     ProvisionVendorPkHash(ProvisionVendorPkHashResp),
@@ -798,6 +812,8 @@ impl McuMailboxResp {
             McuMailboxResp::FeStatus(resp) => Ok(resp.as_bytes()),
             McuMailboxResp::VendorPkHashStatus(resp) => Ok(resp.as_bytes()),
             McuMailboxResp::HekStatus(resp) => Ok(resp.as_bytes()),
+            McuMailboxResp::LcTransition(resp) => Ok(resp.as_bytes()),
+            McuMailboxResp::LcStatus(resp) => Ok(resp.as_bytes()),
             McuMailboxResp::GetAuthCmdChallenge(resp) => Ok(resp.as_bytes()),
             McuMailboxResp::FuseRevokeVendorPubKey(resp) => Ok(resp.as_bytes()),
             McuMailboxResp::ProvisionVendorPkHash(resp) => Ok(resp.as_bytes()),
@@ -879,6 +895,8 @@ impl McuMailboxResp {
             McuMailboxResp::FeStatus(resp) => Ok(resp.as_mut_bytes()),
             McuMailboxResp::VendorPkHashStatus(resp) => Ok(resp.as_mut_bytes()),
             McuMailboxResp::HekStatus(resp) => Ok(resp.as_mut_bytes()),
+            McuMailboxResp::LcTransition(resp) => Ok(resp.as_mut_bytes()),
+            McuMailboxResp::LcStatus(resp) => Ok(resp.as_mut_bytes()),
             McuMailboxResp::GetAuthCmdChallenge(resp) => Ok(resp.as_mut_bytes()),
             McuMailboxResp::FuseRevokeVendorPubKey(resp) => Ok(resp.as_mut_bytes()),
             McuMailboxResp::ProvisionVendorPkHash(resp) => Ok(resp.as_mut_bytes()),
@@ -1878,6 +1896,63 @@ pub struct HekStatusResp {
     pub total_slots: u32,
 }
 impl Response for HekStatusResp {}
+
+/// MC_LC_TRANSITION request: one lifecycle controller transition attempt.
+#[repr(C)]
+#[derive(Default, IntoBytes, FromBytes, KnownLayout, Immutable, PartialEq, Eq)]
+pub struct LcTransitionReq {
+    pub hdr: MailboxReqHeader,
+    /// Target lifecycle state id.
+    pub target: u32,
+    /// Unhashed transition token; all zero for an unconditional transition.
+    pub token: [u8; 16],
+}
+impl Request for LcTransitionReq {
+    const ID: CommandId = CommandId::MC_LC_TRANSITION;
+    type Resp = LcTransitionResp;
+}
+
+impl core::fmt::Debug for LcTransitionReq {
+    // Keeps the token out of logs.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LcTransitionReq")
+            .field("hdr", &self.hdr)
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
+/// MC_LC_TRANSITION response: the new state takes effect after a subsystem reset.
+#[repr(C)]
+#[derive(Debug, Default, IntoBytes, FromBytes, KnownLayout, Immutable, PartialEq, Eq)]
+pub struct LcTransitionResp {
+    pub hdr: MailboxRespHeader,
+    pub reset_required: u32,
+}
+impl Response for LcTransitionResp {}
+
+/// MC_LC_STATUS request.
+#[repr(transparent)]
+#[derive(Debug, Default, IntoBytes, FromBytes, KnownLayout, Immutable, PartialEq, Eq)]
+pub struct LcStatusReq(pub MailboxReqHeader);
+impl Request for LcStatusReq {
+    const ID: CommandId = CommandId::MC_LC_STATUS;
+    type Resp = LcStatusResp;
+}
+
+/// MC_LC_STATUS response: the raw lifecycle controller registers.
+#[repr(C)]
+#[derive(Debug, Default, IntoBytes, FromBytes, KnownLayout, Immutable, PartialEq, Eq)]
+pub struct LcStatusResp {
+    pub hdr: MailboxRespHeader,
+    /// STATUS: readiness and the sticky result bits of this reset's attempt.
+    pub status: u32,
+    /// LC_STATE: the state id replicated six times; POST_TRANSITION after any attempt.
+    pub lc_state: u32,
+    /// LC_TRANSITION_CNT.
+    pub transition_count: u32,
+}
+impl Response for LcStatusResp {}
 
 /// MC_FUSE_REVOKE_VENDOR_PUB_KEY request: Revoke a vendor firmware verification key.
 #[repr(C)]
@@ -3493,6 +3568,20 @@ mod tests {
         assert_eq!(
             core::mem::size_of::<HekStatusResp>(),
             core::mem::size_of::<MailboxRespHeader>() + 2 * core::mem::size_of::<u32>()
+        );
+        assert_eq!(CommandId::MC_LC_TRANSITION.0, 0x4D4C_4354); // "MLCT"
+        assert_eq!(
+            core::mem::size_of::<LcTransitionReq>(),
+            core::mem::size_of::<MailboxReqHeader>() + core::mem::size_of::<u32>() + 16
+        );
+        assert_eq!(
+            core::mem::size_of::<LcTransitionResp>(),
+            core::mem::size_of::<MailboxRespHeader>() + core::mem::size_of::<u32>()
+        );
+        assert_eq!(CommandId::MC_LC_STATUS.0, 0x4D4C_4353); // "MLCS"
+        assert_eq!(
+            core::mem::size_of::<LcStatusResp>(),
+            core::mem::size_of::<MailboxRespHeader>() + 3 * core::mem::size_of::<u32>()
         );
         assert_eq!(CommandId::MC_PROVISION_OWNER_PK_HASH.0, 0x504F_504B); // "POPK"
     }
