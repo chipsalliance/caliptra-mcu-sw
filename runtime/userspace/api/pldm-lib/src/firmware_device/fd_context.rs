@@ -1175,6 +1175,9 @@ mod test {
     use crate::firmware_device::fd_internal::FdReqState;
     use crate::firmware_device::fd_ops::FdOps;
 
+    // The MCTP_PLDM send lock is static, so every pldm-lib test that sends on it takes this lock.
+    static MCTP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Minimal mock FdOps for testing.
     struct MockFdOps {
         outcome: Option<ApplyOutcome>,
@@ -1424,6 +1427,7 @@ mod test {
         use core::task::{Context, Poll, Waker};
         use std::rc::Rc;
 
+        let _guard = MCTP_TEST_LOCK.lock().unwrap();
         let cancel_commands = [
             FwUpdateCmd::CancelUpdateComponent as u8,
             FwUpdateCmd::CancelUpdate as u8,
@@ -1559,6 +1563,7 @@ mod test {
         use core::task::{Context, Poll, Waker};
         use std::rc::Rc;
 
+        let _guard = MCTP_TEST_LOCK.lock().unwrap();
         for (fail_send, fail_receive) in [(false, false), (true, false), (false, true)] {
             let kernel = fake::Kernel::new();
             let agent = Rc::new(FakeUpdateAgent {

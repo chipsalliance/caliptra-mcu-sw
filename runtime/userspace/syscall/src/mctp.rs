@@ -6,6 +6,11 @@ use caliptra_mcu_libtock_platform::{DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
 use core::marker::PhantomData;
 
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
+
+// One send lock per MCTP driver: all sends on a driver share its allow and upcall slots.
+static TX_MUTEX: [Mutex<CriticalSectionRawMutex, ()>; 4] = [const { Mutex::new(()) }; 4];
+
 type EndpointId = u8;
 type Tag = u8;
 
@@ -91,6 +96,9 @@ impl<S: Syscalls> Mctp<S> {
 
     /// Send the MCTP response to an endpoint
     ///
+    /// Waits for other sends on this driver in this app. Dropping the future while the
+    /// send is in flight panics in `TockSubscribe`.
+    ///
     /// # Arguments
     /// * `resp` - The buffer containing the response payload
     /// * `info` - The message information containing the destination EID, message tag which was received in `receive_request` call
@@ -104,6 +112,7 @@ impl<S: Syscalls> Mctp<S> {
         if resp.is_empty() || resp.len() > max_size {
             Err(ErrorCode::Invalid)?;
         }
+        let _tx = self.tx_mutex()?.lock().await;
 
         let ro_sub = share::scope::<(), _, _>(|_handle| {
             let mut ro_sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
@@ -138,6 +147,8 @@ impl<S: Syscalls> Mctp<S> {
     /// Send the MCTP request to the destination EID
     /// The function returns the message tag assigned to the request by the MCTP Capsule.
     /// This tag will be used in the `receive_response` call to receive the corresponding response.
+    /// Waits for other sends on this driver in this app. Dropping the future while the
+    /// send is in flight panics in `TockSubscribe`.
     ///
     /// # Arguments
     /// * `dest_eid` - The destination EID to which the request is to be sent
@@ -152,6 +163,7 @@ impl<S: Syscalls> Mctp<S> {
         if req.is_empty() || req.len() > max_size {
             Err(ErrorCode::Invalid)?;
         }
+        let _tx = self.tx_mutex()?.lock().await;
 
         let (result, _, info) = share::scope::<(), _, _>(|_handle| {
             let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
@@ -242,6 +254,17 @@ impl<S: Syscalls> Mctp<S> {
             _ => Err(ErrorCode::Invalid)?,
         }
     }
+
+    /// This driver's send lock, shared by every `Mctp` handle in the app.
+    fn tx_mutex(&self) -> Result<&'static Mutex<CriticalSectionRawMutex, ()>, ErrorCode> {
+        match self.driver_num {
+            driver_num::MCTP_SPDM => Ok(&TX_MUTEX[0]),
+            driver_num::MCTP_SECURE => Ok(&TX_MUTEX[1]),
+            driver_num::MCTP_PLDM => Ok(&TX_MUTEX[2]),
+            driver_num::MCTP_CALIPTRA => Ok(&TX_MUTEX[3]),
+            _ => Err(ErrorCode::Invalid),
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -289,3 +312,7 @@ mod allow_rw {
     pub const READ_REQUEST: u32 = 0;
     pub const READ_RESPONSE: u32 = 1;
 }
+
+#[cfg(test)]
+#[path = "mctp_tests.rs"]
+mod tests;

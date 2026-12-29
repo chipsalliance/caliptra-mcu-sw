@@ -325,6 +325,7 @@ The following are the list of system calls provided by the MCTP Capsule.
     - Allow number: 0
         - Description: Used to set up the Tx buffer for sending the MCTP Request/Response message payload.
         - Argument: Slice containing the MCTP message payload to be transmitted.
+        - The capsule reads each packet from this buffer, so it must stay allowed and unchanged until the transmit upcall. If the process exits first, the rest of the message is dropped. The userspace `Mctp` API keeps the buffer borrowed and holds a send lock per driver number until the upcall.
 
 3. Subscribe
     - Subscribe number 0:
