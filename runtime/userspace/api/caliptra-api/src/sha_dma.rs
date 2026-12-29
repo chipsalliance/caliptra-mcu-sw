@@ -49,7 +49,6 @@ const _: () = assert!(RESP_HEADER_LEN == 12);
 ///
 /// `axi_addr` is the address as seen by Caliptra's DMA. Caliptra requires a
 /// non-zero length, 4-byte alignment and a range within one 4 GiB block.
-#[inline(never)]
 pub async fn sha_dma<A: ScratchAlloc>(
     alloc: &A,
     algo: HashAlgo,
