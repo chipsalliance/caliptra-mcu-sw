@@ -154,7 +154,6 @@ fn fill_multi_key_conn_rsp_data<Pal: SpdmPal>(
 /// value. The header must be byte-identical to the one emitted by
 /// GET_CERTIFICATE or the requester's recomputed digest will not
 /// match.
-#[inline(never)]
 pub(crate) async fn cert_chain_hash<Pal: SpdmPal>(
     pal: &Pal,
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,

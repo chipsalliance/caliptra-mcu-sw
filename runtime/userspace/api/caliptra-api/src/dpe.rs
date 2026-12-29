@@ -547,7 +547,6 @@ pub struct DpeTaggedTci {
 }
 
 /// Invoke DPE `DeriveContext`, returning the child handle and rotated parent handle.
-#[inline(never)]
 pub async fn dpe_derive_context<A: ScratchAlloc>(
     alloc: &A,
     params: &DpeDeriveContextParams,
@@ -593,7 +592,6 @@ pub const DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN: usize =
 /// `cert_dst` must be 4-byte aligned and at least
 /// `DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN + DPE_MAX_LEAF_CERT_SIZE` (`10,332`) bytes long so
 /// the response can be staged in-place without a secondary scratch allocation.
-#[inline(never)]
 pub async fn dpe_derive_context_exported_cdi<A: ScratchAlloc>(
     alloc: &A,
     params: &DpeDeriveContextParams,
@@ -678,7 +676,6 @@ fn parse_derive_context_exported_cdi_response_in_place(
 }
 
 /// Invoke DPE `UpdateContextMeasurement`, returning the rotated component and parent handles.
-#[inline(never)]
 pub async fn dpe_update_context_measurement<A: ScratchAlloc>(
     alloc: &A,
     params: &DpeUpdateContextMeasurementParams,
@@ -723,7 +720,6 @@ fn parse_update_context_measurement_response(
 /// `1..=DPE_MAX_CHUNK_SIZE`. Returns the number of bytes Caliptra
 /// actually wrote. A short read (`returned < dst.len()`) signals
 /// end-of-chain; callers should stop probing.
-#[inline(never)]
 pub async fn dpe_get_cert_chain_chunk<A: ScratchAlloc>(
     alloc: &A,
     profile: DpeProfile,
@@ -773,7 +769,6 @@ pub async fn dpe_get_cert_chain_chunk<A: ScratchAlloc>(
 ///
 /// This composes the bounded size and slice commands so callers with smaller
 /// certificate buffers do not need to implement chunking themselves.
-#[inline(never)]
 pub async fn dpe_certify_key<A: ScratchAlloc>(
     alloc: &A,
     profile: DpeProfile,
@@ -811,7 +806,6 @@ pub async fn dpe_certify_key<A: ScratchAlloc>(
 
 /// Return the DER leaf certificate length emitted by DPE `CertifyKey`
 /// without fetching the certificate body, along with the rotated context handle.
-#[inline(never)]
 pub async fn dpe_certify_key_cert_size<A: ScratchAlloc>(
     alloc: &A,
     profile: DpeProfile,
@@ -841,7 +835,6 @@ pub async fn dpe_certify_key_cert_size<A: ScratchAlloc>(
 /// `cert_offset` is relative to the certificate DER bytes, not the
 /// enclosing `CertifyKey` response. Returns the rotated context handle plus
 /// the number of bytes copied into `dst`.
-#[inline(never)]
 pub async fn dpe_certify_key_cert_slice<A: ScratchAlloc>(
     alloc: &A,
     profile: DpeProfile,
@@ -882,7 +875,6 @@ pub async fn dpe_certify_key_cert_slice<A: ScratchAlloc>(
 /// This avoids parsing the X.509 cert when only the raw public key
 /// is needed (e.g. to compute an attestation kid). Returns the rotated
 /// context handle.
-#[inline(never)]
 pub async fn dpe_certify_key_pubkey<A: ScratchAlloc>(
     alloc: &A,
     handle: Option<&DpeContextHandle>,
@@ -919,7 +911,6 @@ fn extract_certify_key_mldsa87_pubkey(response: &[u8]) -> McuResult<&[u8]> {
 
 /// Return the ML-DSA-87 public-key hash `tr` emitted by DPE `CertifyKey`,
 /// along with the rotated context handle.
-#[inline(never)]
 pub async fn dpe_certify_key_mldsa87_tr<A: ScratchAlloc>(
     alloc: &A,
     handle: Option<&DpeContextHandle>,
@@ -1232,7 +1223,6 @@ pub async fn walk_dpe_chain<A: ScratchAlloc, S: DpeChainSink>(
 /// Invoke DPE `Sign` for a typed signing input.
 ///
 /// Supports P-384 digests and pure ML-DSA-87 messages with context.
-#[inline(never)]
 pub async fn dpe_sign<A: ScratchAlloc>(
     alloc: &A,
     handle: Option<&DpeContextHandle>,
@@ -1254,7 +1244,6 @@ pub async fn dpe_sign<A: ScratchAlloc>(
 }
 
 /// Sign pure ML-DSA-87 under FIPS 204 `context` over `prefix || hash`.
-#[inline(never)]
 async fn dpe_sign_mldsa87_message<A: ScratchAlloc>(
     alloc: &A,
     handle: Option<&DpeContextHandle>,
@@ -1290,7 +1279,6 @@ async fn dpe_sign_mldsa87_message<A: ScratchAlloc>(
 ///
 /// `signature` must be at least [`DPE_P384_SIGNATURE_SIZE`] (96) bytes. Returns
 /// the rotated context handle plus the signature length.
-#[inline(never)]
 pub async fn dpe_sign_ecc_p384<A: ScratchAlloc>(
     alloc: &A,
     handle: Option<&DpeContextHandle>,
@@ -1344,7 +1332,6 @@ pub async fn dpe_sign_ecc_p384<A: ScratchAlloc>(
 ///
 /// `signature` must provide at least [`DPE_MLDSA87_SIGNATURE_SIZE`] bytes.
 /// Returns the rotated context handle and signature length.
-#[inline(never)]
 pub async fn dpe_sign_mldsa87<A: ScratchAlloc>(
     alloc: &A,
     handle: Option<&DpeContextHandle>,
@@ -1429,7 +1416,6 @@ fn parse_sign_mldsa87_response(
 /// generated, non-default handle and return it. MCU Runtime boot
 /// initialization uses this to obtain a stable MCU-held handle for the
 /// MCU Runtime context.
-#[inline(never)]
 pub async fn dpe_rotate_context_default<A: ScratchAlloc>(
     alloc: &A,
 ) -> McuResult<[u8; DPE_CONTEXT_HANDLE_SIZE]> {
@@ -1469,7 +1455,6 @@ pub async fn dpe_rotate_context_default<A: ScratchAlloc>(
 /// Caliptra mailbox command rather than an `INVOKE_DPE` sub-command.
 /// MCU Runtime boot initialization tags the rotated MCU Runtime
 /// context so its TCI can later be read back by tag.
-#[inline(never)]
 pub async fn dpe_tag_tci<A: ScratchAlloc>(
     alloc: &A,
     handle: &[u8; DPE_CONTEXT_HANDLE_SIZE],
@@ -1494,7 +1479,6 @@ pub async fn dpe_tag_tci<A: ScratchAlloc>(
 }
 
 /// Read cumulative and current TCI values for the DPE context associated with `tag`.
-#[inline(never)]
 pub async fn dpe_get_tagged_tci<A: ScratchAlloc>(alloc: &A, tag: u32) -> McuResult<DpeTaggedTci> {
     let req = build_get_tagged_tci_req(alloc, tag)?;
     let mut rsp = alloc.alloc(GET_TAGGED_TCI_RESP_LEN)?;
@@ -1527,7 +1511,6 @@ fn parse_get_tagged_tci_response(rsp: &[u8], rsp_len: usize) -> McuResult<DpeTag
 
 /// Revoke a previously derived exported CDI handle in Caliptra via the
 /// top-level `REVOKE_EXPORTED_CDI_HANDLE` mailbox command.
-#[inline(never)]
 pub async fn dpe_revoke_exported_cdi_handle<A: ScratchAlloc>(
     alloc: &A,
     exported_cdi: &[u8; EXPORTED_CDI_SIZE],
@@ -1565,7 +1548,6 @@ fn build_revoke_exported_cdi_handle_req<'a, A: ScratchAlloc>(
 /// Dispatches to [`dpe_sign_with_exported_ecdsa`] (`SIGN_WITH_EXPORTED_ECDSA`) or
 /// [`dpe_sign_with_exported_mldsa`] (`SIGN_WITH_EXPORTED_MLDSA`) and returns the
 /// number of signature bytes written to `signature`.
-#[inline(never)]
 pub async fn dpe_sign_with_exported_cdi<A: ScratchAlloc>(
     alloc: &A,
     exported_cdi: &[u8; EXPORTED_CDI_SIZE],
@@ -1584,7 +1566,6 @@ pub async fn dpe_sign_with_exported_cdi<A: ScratchAlloc>(
 
 /// Sign a 48-byte SHA-384 digest using an exported CDI handle via
 /// `SIGN_WITH_EXPORTED_ECDSA`, writing the 96-byte `(r || s)` signature into `signature`.
-#[inline(never)]
 pub async fn dpe_sign_with_exported_ecdsa<A: ScratchAlloc>(
     alloc: &A,
     exported_cdi: &[u8; EXPORTED_CDI_SIZE],
@@ -1643,7 +1624,6 @@ fn parse_sign_with_exported_ecdsa_response(
 
 /// Sign raw TBS bytes (up to [`EXPORTED_CDI_MAX_MLDSA87_TBS_SIZE`]) using an exported CDI
 /// handle via `SIGN_WITH_EXPORTED_MLDSA`, writing the 4,627-byte signature into `signature`.
-#[inline(never)]
 pub async fn dpe_sign_with_exported_mldsa<A: ScratchAlloc>(
     alloc: &A,
     exported_cdi: &[u8; EXPORTED_CDI_SIZE],

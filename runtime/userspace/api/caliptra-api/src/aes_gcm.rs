@@ -503,7 +503,6 @@ pub async fn spdm_aes_gcm_decrypt_final<A: ScratchAlloc>(
 ///
 /// Returns `(bytes_written_to_ciphertext, tag)`.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
 pub async fn spdm_aes_gcm_encrypt<A: ScratchAlloc>(
     alloc: &A,
     cmk: &Cmk,
@@ -529,7 +528,6 @@ pub async fn spdm_aes_gcm_encrypt<A: ScratchAlloc>(
 ///
 /// Returns the number of plaintext bytes written.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
 pub async fn spdm_aes_gcm_decrypt<A: ScratchAlloc>(
     alloc: &A,
     cmk: &Cmk,

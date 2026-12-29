@@ -210,7 +210,6 @@ impl SignedEat {
 
     /// Calculate the Sig_structure digest (P-384) or external `mu` (ML-DSA-87)
     /// into `signing_input`.
-    #[inline(never)]
     pub async fn sig_context_input<A: ScratchAlloc>(
         &self,
         alloc: &A,
