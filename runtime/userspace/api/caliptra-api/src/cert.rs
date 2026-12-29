@@ -78,7 +78,6 @@ const _: () =
 
 /// Populate the signed IDevID ECC-384 certificate into Caliptra via
 /// the `POPULATE_IDEV_ECC384_CERT` mailbox command.
-#[inline(never)]
 pub async fn populate_idev_ecc384_cert<A: ScratchAlloc>(alloc: &A, cert: &[u8]) -> McuResult<()> {
     if cert.is_empty() || cert.len() > POPULATE_IDEV_MAX_CERT_SIZE {
         return Err(INVARIANT);
@@ -148,7 +147,6 @@ pub fn mldsa87_cert_der_len(header_word: u32, partition_size: usize) -> Option<u
 /// from, so streaming out of a slow backing store (e.g. OTP, 4 bytes per
 /// syscall) would hold the Caliptra mailbox with EXECUTE asserted long enough to
 /// starve other mailbox users. The caller stages the certificate first.
-#[inline(never)]
 pub async fn populate_idev_mldsa87_cert<A: ScratchAlloc>(alloc: &A, cert: &[u8]) -> McuResult<()> {
     if cert.is_empty() || cert.len() > POPULATE_IDEV_MLDSA87_MAX_CERT_SIZE {
         return Err(INVARIANT);
@@ -226,7 +224,6 @@ pub const IDEV_MLDSA87_CSR_RSP_BUF_SIZE: usize =
 
 /// Issue `GET_IDEV_ECC384_CSR` and write the returned CSR DER bytes into
 /// `csr_out`. Returns `Ok(None)` when the CSR is not provisioned.
-#[inline(never)]
 pub async fn get_idev_csr_ecc384(csr_out: &mut [u8]) -> McuResult<Option<usize>> {
     get_idev_csr_inner(CMD_GET_IDEV_ECC384_CSR, csr_out).await
 }
@@ -238,7 +235,6 @@ pub async fn get_idev_csr_ecc384(csr_out: &mut [u8]) -> McuResult<Option<usize>>
 /// differs. An ML-DSA-87 CSR runs up to [`IDEV_MLDSA87_CSR_MAX_SIZE`] bytes
 /// versus a few hundred for ECC, so `csr_out` must be sized accordingly —
 /// see that constant for the required buffer size.
-#[inline(never)]
 pub async fn get_idev_csr_mldsa87(csr_out: &mut [u8]) -> McuResult<Option<usize>> {
     get_idev_csr_inner(CMD_GET_IDEV_MLDSA87_CSR, csr_out).await
 }
@@ -289,7 +285,6 @@ const ATTESTED_CSR_REQ_LEN: usize = 40;
 /// the call; on return, only the CSR data occupies its prefix. The caller must
 /// provide a `csr_out` of at least [`VAR_SIZE_RSP_PREFIX_LEN`] bytes plus
 /// the expected CSR size.
-#[inline(never)]
 pub async fn get_attested_csr_ecc384(
     key_id: u32,
     nonce: &[u8; 32],
@@ -301,7 +296,6 @@ pub async fn get_attested_csr_ecc384(
 /// Issue `GET_ATTESTED_MLDSA87_CSR` and write the returned CSR DER or
 /// KeyPairInventory discovery bytes (when `key_id == 0`) into `csr_out`.
 /// See [`get_attested_csr_ecc384`] for buffer semantics.
-#[inline(never)]
 pub async fn get_attested_csr_mldsa87(
     key_id: u32,
     nonce: &[u8; 32],

@@ -12,7 +12,6 @@ const FE_PROG_REQ_LEN: usize = 8;
 
 /// Program field entropy for `partition`. Returns once Caliptra has
 /// completed the operation.
-#[inline(never)]
 pub async fn fe_prog<A: ScratchAlloc>(_alloc: &A, partition: u32) -> McuResult<()> {
     // Fixed 8-byte buffers stay inline; scratch allocation costs more code here.
     let mut req = [0u8; FE_PROG_REQ_LEN];

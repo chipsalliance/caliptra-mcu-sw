@@ -172,7 +172,6 @@ const FINAL_RSP_MAX_LEN: usize = size_of::<ShaFinalRespPrefix>() + 64;
 /// `seed` may be any length; data beyond [`SHA_CHUNK_SIZE`] is fed through
 /// chunked [`sha_update`] calls after the initial `CM_SHA_INIT`, mirroring
 /// how `sha_update` chunks internally.
-#[inline(never)]
 pub async fn sha_init<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
     alloc: &A,
     mut buf: B,
@@ -202,7 +201,6 @@ pub async fn sha_init<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
 
 /// Append `data` to a running hash. `data` may be any length; this
 /// function chunks internally as needed.
-#[inline(never)]
 pub async fn sha_update<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
     alloc: &A,
     state: &mut HashState<B>,
@@ -220,7 +218,6 @@ pub async fn sha_update<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
 /// Finalise the running hash, writing the digest into the prefix of
 /// `out`. After this call, `state` is no longer a valid running
 /// hash.
-#[inline(never)]
 pub async fn sha_finish<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
     alloc: &A,
     state: &mut HashState<B>,
@@ -232,7 +229,6 @@ pub async fn sha_finish<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
 /// Hash all of `data` and write the digest to `out`.
 ///
 /// `out` must match the selected algorithm's digest size exactly.
-#[inline(never)]
 pub async fn hash_all<A: ScratchAlloc>(
     alloc: &A,
     algo: HashAlgo,
@@ -277,7 +273,6 @@ mod staged {
 
     /// Like [`hash_all`], but stages each request prefix and response in `work`
     /// instead of scratch, and sends `data` to the mailbox without copying it.
-    #[inline(never)]
     pub(crate) async fn hash_all_staged(
         algo: HashAlgo,
         data: &[u8],
@@ -409,7 +404,7 @@ async fn sha_call<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
         size_of::<ShaCtxResp>()
     };
     let mut rsp = alloc.alloc(rsp_alloc_len)?;
-    let rsp_len = execute(cmd, &req, &mut rsp).await?;
+    let rsp_len = crate::wire::mbox_execute(cmd, &req, &mut rsp).await?;
 
     if let Some(out) = out {
         parse_final_rsp(&rsp, rsp_len, out)?;
@@ -419,11 +414,6 @@ async fn sha_call<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
         copy_bytes(state.ctx_mut()?, &parsed.context)?;
     }
     Ok(())
-}
-
-#[inline(never)]
-async fn execute(cmd: u32, req: &[u8], rsp: &mut [u8]) -> McuResult<usize> {
-    crate::wire::mbox_execute(cmd, req, rsp).await
 }
 
 #[inline]

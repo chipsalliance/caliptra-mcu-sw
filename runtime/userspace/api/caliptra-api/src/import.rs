@@ -57,7 +57,6 @@ const DELETE_RSP_SIZE: usize = MBOX_RESP_HEADER_SIZE;
 /// Import raw key material into an encrypted CMK blob.
 ///
 /// `data` must be ≤ 64 bytes (512-bit max key).
-#[inline(never)]
 pub async fn cm_import<A: ScratchAlloc>(
     alloc: &A,
     usage: CmKeyUsage,
@@ -91,7 +90,6 @@ pub async fn cm_import<A: ScratchAlloc>(
 }
 
 /// Delete a CMK blob.
-#[inline(never)]
 pub async fn cm_delete<A: ScratchAlloc>(alloc: &A, cmk: &Cmk) -> McuResult<()> {
     let wire_len = size_of::<DeleteReq>();
 
