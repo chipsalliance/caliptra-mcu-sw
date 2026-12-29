@@ -64,11 +64,27 @@ impl<S: Syscalls> Mci<S> {
             .to_result::<(), ErrorCode>()
     }
 
+    /// Same as [`Self::lc_transition`] with target RMA.
     pub fn enter_rma(&self, token: &[u8; 16]) -> Result<(), ErrorCode> {
-        share::scope::<AllowRo<S, MCI_DRIVER_NUM, { ro_allow::RMA_TOKEN }>, _, _>(|allow_ro| {
-            S::allow_ro::<DefaultConfig, MCI_DRIVER_NUM, { ro_allow::RMA_TOKEN }>(allow_ro, token)?;
+        share::scope::<AllowRo<S, MCI_DRIVER_NUM, { ro_allow::LC_TOKEN }>, _, _>(|allow_ro| {
+            S::allow_ro::<DefaultConfig, MCI_DRIVER_NUM, { ro_allow::LC_TOKEN }>(allow_ro, token)?;
             S::command(self.driver_num, cmd::MCI_ENTER_RMA, 0, 0).to_result::<(), ErrorCode>()
         })
+    }
+
+    /// Asks the lifecycle controller to move to `target` (a state id) with the unhashed `token`.
+    pub fn lc_transition(&self, target: u32, token: &[u8; 16]) -> Result<(), ErrorCode> {
+        share::scope::<AllowRo<S, MCI_DRIVER_NUM, { ro_allow::LC_TOKEN }>, _, _>(|allow_ro| {
+            S::allow_ro::<DefaultConfig, MCI_DRIVER_NUM, { ro_allow::LC_TOKEN }>(allow_ro, token)?;
+            S::command(self.driver_num, cmd::MCI_LC_TRANSITION, target, 0)
+                .to_result::<(), ErrorCode>()
+        })
+    }
+
+    /// Returns the raw lc_ctrl STATUS, LC_STATE and LC_TRANSITION_CNT registers.
+    pub fn lc_status(&self) -> Result<(u32, u32, u32), ErrorCode> {
+        S::command(self.driver_num, cmd::MCI_LC_STATUS, 0, 0)
+            .to_result::<(u32, u32, u32), ErrorCode>()
     }
 
     /// Signal (via the `FIRMWARE_PLDM_READY` boot milestone) that the PLDM
@@ -95,10 +111,12 @@ pub mod cmd {
     pub const MCI_SET_SPDM_DOE_RESPONDER_READY: u32 = 7;
     pub const MCI_ENTER_RMA: u32 = 8;
     pub const MCI_SET_PLDM_READY: u32 = 9;
+    pub const MCI_LC_TRANSITION: u32 = 10;
+    pub const MCI_LC_STATUS: u32 = 11;
 }
 
 mod ro_allow {
-    pub const RMA_TOKEN: u32 = 0;
+    pub const LC_TOKEN: u32 = 0;
 }
 
 pub mod mci_reg {
