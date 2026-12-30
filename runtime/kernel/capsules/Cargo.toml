@@ -16,6 +16,7 @@ caliptra-mcu-external-otp-driver.workspace = true
 caliptra-mcu-error.workspace = true
 caliptra-mcu-flash-driver.workspace = true
 caliptra-mcu-i3c-driver.workspace = true
+caliptra-mcu-usb-driver.workspace = true
 caliptra-mcu-mbox-comm.workspace = true
 caliptra-mcu-otp-digest = { workspace = true, optional = true }
 kernel.workspace = true
