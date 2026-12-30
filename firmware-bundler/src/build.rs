@@ -269,6 +269,9 @@ fn report_unpinned(elf: &Path, unpinned: &[String], list: &Path) -> Result<()> {
 /// only (as caliptra-sw does for its firmware).
 const NO_META_RUSTC_WRAPPER: &str = "no_meta_rustc_wrapper.sh";
 
+/// Passes the caller's RUSTC_WRAPPER on to the ROM's rustc wrapper, which runs rustc through it.
+const INNER_RUSTC_WRAPPER_ENV: &str = "NO_META_INNER_RUSTC_WRAPPER";
+
 /// The ROM's target directory, under the target directory.
 const ROM_TARGET_SUBDIR: &str = "rom";
 
@@ -551,6 +554,10 @@ impl<'a> BuildPass<'a> {
         let mut cmd = Command::new("cargo");
         cmd.env(caliptra_mcu_hw_revision::ENV, revision.as_str());
         if self.is_rom(app) {
+            // A wrapper the caller already uses (sccache in CI) still runs, behind this one.
+            if let Some(inner) = std::env::var_os("RUSTC_WRAPPER").filter(|w| !w.is_empty()) {
+                cmd.env(INNER_RUSTC_WRAPPER_ENV, inner);
+            }
             cmd.env("RUSTC_WRAPPER", self.no_meta_rustc_wrapper());
         }
         cmd.arg("rustc")
