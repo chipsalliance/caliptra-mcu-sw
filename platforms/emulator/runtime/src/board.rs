@@ -175,9 +175,10 @@ const FAULT_RESPONSE: capsules_system::process_policies::PanicFaultPolicy =
     capsules_system::process_policies::PanicFaultPolicy {};
 
 /// Dummy buffer that causes the linker to reserve enough space for the stack.
+/// This sets the kernel stack size; the manifest's `[kernel] stack` does not.
 #[no_mangle]
 #[link_section = ".stack_buffer"]
-pub static mut STACK_MEMORY: [u8; 0x2000] = [0; 0x2000];
+pub static mut STACK_MEMORY: [u8; 0x1000] = [0; 0x1000];
 
 #[no_mangle]
 pub static mut PIC: Pic = Pic::new(MCU_MEMORY_MAP.pic_offset);
@@ -446,6 +447,15 @@ impl caliptra_mcu_romtime::Exit for EmulatorExiter {
 /// # Safety
 /// Accesses memory, memory-mapped registers and CSRs.
 pub unsafe fn main() {
+    let main_loop_cap = create_capability!(capabilities::MainLoopCapability);
+    let (board_kernel, veer, chip) = start();
+    board_kernel.kernel_loop(veer, chip, None::<&kernel::ipc::IPC<0>>, &main_loop_cap);
+}
+
+/// Board setup, kept out of `main` so its stack frame is freed before the kernel loop.
+/// `STACK_MEMORY` relies on this: inlining setup into `main` needs a larger stack.
+#[inline(never)]
+unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip) {
     if cfg!(feature = "test-do-nothing") {
         loop {}
     }
@@ -640,7 +650,6 @@ pub unsafe fn main() {
     let process_mgmt_cap = create_capability!(capabilities::ProcessManagementCapability);
     let memory_allocation_cap = create_capability!(capabilities::MemoryAllocationCapability);
 
-    let main_loop_cap = create_capability!(capabilities::MainLoopCapability);
     let board_kernel = static_init!(kernel::Kernel, kernel::Kernel::new(&*addr_of!(PROCESSES)));
 
     // Configure kernel debug gpios as early as possible
@@ -1385,7 +1394,7 @@ pub unsafe fn main() {
     mci_wdt.disable_wdt();
 
     mci_wdt.set_flow_milestone(McuBootMilestones::FIRMWARE_OS_INITIALIZED.into());
-    board_kernel.kernel_loop(veer, chip, None::<&kernel::ipc::IPC<0>>, &main_loop_cap);
+    (board_kernel, veer, chip)
 }
 
 #[allow(unused)]
