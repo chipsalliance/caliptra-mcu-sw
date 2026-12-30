@@ -28,6 +28,9 @@ pub(crate) const CALIPTRA_EXTENDED_ERROR_SIZE: usize = 4;
 /// error data field used by errors such as `UnsupportedRequest`, plus
 /// fixed-size extended data used by errors such as `ResponseTooLarge`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+// Word alignment and a fixed field order let the compiler copy the
+// 7-byte error as two words instead of byte by byte.
+#[repr(C, align(4))]
 pub struct SpdmError {
     spec_byte: u8,
     error_data: u8,
