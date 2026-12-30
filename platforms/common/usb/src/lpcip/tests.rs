@@ -3,13 +3,25 @@
 extern crate std;
 
 use super::*;
+use ep0::{needs_zlp, Stage};
+use hw::{encode_descriptor, ACTIVE, EP0_OUT_OFFSET, SETUP_OFFSET};
 use std::boxed::Box;
+use tock_registers::interfaces::Writeable;
+use usb_combo::bits::Control;
+
+const KEEP_CLOCK: u32 = DevcmdstatT::ForceNeedclk::SET.value;
 
 pub(super) fn params() -> UsbParams {
+    #[repr(C, align(256))]
+    struct AlignedPacketMemory(usb_dev0_mem::regs::UsbDev0Mem);
+
     // Generated blocks contain only MMIO words, padding and PhantomData.
     // Pure descriptor/validation tests never depend on hardware side effects.
     let registers = Box::leak(Box::new(unsafe { core::mem::zeroed() }));
-    let memory = Box::leak(Box::new(unsafe { core::mem::zeroed() }));
+    let memory = &Box::leak(Box::new(unsafe {
+        core::mem::zeroed::<AlignedPacketMemory>()
+    }))
+    .0;
     UsbParams {
         shared_phy_owner: true,
         enable_hub: false,
@@ -41,7 +53,7 @@ fn hub_is_selected_with_lpm_without_forcing_vbus() {
     registers.hub_descriptor_high[2].set(250);
     registers.hub_descriptor_high[49].set(0x8000_0000);
     registers.hub_descriptor_high[50].set(250);
-    driver.configure_hub(false).unwrap();
+    driver.hw.configure_hub(false).unwrap();
     assert!(registers.hub_control.is_set(Control::Enable));
     assert!(!registers.hub_control.is_set(Control::Dcon));
     assert!(!registers.hub_control.is_set(Control::ForceVbus));
@@ -51,7 +63,7 @@ fn hub_is_selected_with_lpm_without_forcing_vbus() {
         assert_eq!(registers.hub_descriptor_high[power].get() & 0xff, 5);
     }
     let before = registers.hub_descriptor_high[1].get();
-    driver.configure_hub(true).unwrap();
+    driver.hw.configure_hub(true).unwrap();
     assert!(registers.hub_control.is_set(Control::Dcon));
     assert!(registers.hub_control.is_set(Control::LpmSup));
     assert_eq!(registers.hub_descriptor_high[1].get(), before);
@@ -136,7 +148,7 @@ fn descriptor_lengths_are_truncated_to_wlength() {
         assert_eq!(actual, usize::from(length).min(18));
     }
     assert!(matches!(
-        Reply::read(&[0; PACKET_SIZE + 1], 255),
+        Reply::read(&[0; EP0_PACKET_SIZE + 1], 255),
         Err(UsbError::InvalidDescriptor)
     ));
 }
@@ -200,14 +212,14 @@ fn address_configuration_and_interface_actions_are_deferred_to_status_ack() {
     let address = setup([0, 5, 7, 0, 0, 0, 0, 0]);
     assert!(matches!(
         request(&params, &address, 0, 0).unwrap().action,
-        Some(Action::Address(7))
+        Some(ep0::Action::Address(7))
     ));
     assert!(request(&params, &address, 7, 1).is_err());
     let configure = setup([0, 9, 1, 0, 0, 0, 0, 0]);
     assert!(request(&params, &configure, 0, 0).is_err());
     assert!(matches!(
         request(&params, &configure, 7, 0).unwrap().action,
-        Some(Action::Configuration(1))
+        Some(ep0::Action::Configuration(1))
     ));
     let interface = setup([0x81, 10, 0, 0, 0, 0, 1, 0]);
     assert!(request(&params, &interface, 7, 0).is_err());
@@ -216,15 +228,18 @@ fn address_configuration_and_interface_actions_are_deferred_to_status_ack() {
 
 #[test]
 fn packet_offsets_and_length_encoding_are_bounded_and_aligned() {
-    assert_eq!(encode_descriptor(SETUP_OFFSET, 0), Ok(4));
-    assert_eq!(encode_descriptor(OUT_OFFSET, 64), Ok(5 | (64 << 11)));
+    assert_eq!(encode_descriptor(SETUP_OFFSET, 0, EP0_PACKET_SIZE), Ok(4));
     assert_eq!(
-        encode_descriptor(0x10000 + IN_OFFSET, 18),
+        encode_descriptor(EP0_OUT_OFFSET, 64, EP0_PACKET_SIZE),
+        Ok(5 | (64 << 11))
+    );
+    assert_eq!(
+        encode_descriptor(0x10000 + EP0_IN_OFFSET, 18, EP0_PACKET_SIZE),
         Ok(0x406 | (18 << 11))
     );
-    for (offset, length) in [(1, 0), (0x20000, 0), (IN_OFFSET, 65)] {
+    for (offset, length) in [(1, 0), (0x20000, 0), (EP0_IN_OFFSET, 65)] {
         assert_eq!(
-            encode_descriptor(offset, length),
+            encode_descriptor(offset, length, EP0_PACKET_SIZE),
             Err(UsbError::InvalidPacketMemory)
         );
     }
@@ -236,25 +251,25 @@ fn hardware_owned_setup_does_not_touch_ep0_or_commit_software_status() {
         (Stage::Idle, 0),
         (Stage::Read { zlp: true }, 2),
         (Stage::StatusOut, 1 << 31),
-        (Stage::StatusIn(Action::Configuration(1)), 2),
+        (Stage::StatusIn(ep0::Action::Configuration(1)), 2),
     ] {
         let mut driver = LpcipUsbDriver::new(params());
         driver.initialized = true;
         driver.connected = true;
         driver.address = 7;
         let pending_configuration = matches!(stage, Stage::StatusIn(_));
-        driver.stage = stage;
-        let regs = driver.params.registers;
+        driver.ep0.stage.set(stage);
+        let regs = driver.hw.params.registers;
         let command =
             KEEP_CLOCK | DevcmdstatT::VbusDebounced::SET.value | DevcmdstatT::Setup::SET.value | 7;
         regs.dev0_csr_devcmdstat.set(command);
         regs.dev0_csr_intstat.set(interrupt);
         regs.dev0_csr_epskip.set(0x10);
-        driver.write_word(0, 0).unwrap();
-        driver.write_word(2, 0).unwrap();
+        driver.hw.write_word(0, 0).unwrap();
+        driver.hw.write_word(2, 0).unwrap();
         // OCP class/interface SETUP: previously entered setup() and cancelled EP0.
-        driver.write_word(SETUP_OFFSET / 4, 0x002f_0021).unwrap();
-        let before: std::vec::Vec<u32> = driver.params.packet_memory.usb_dev0_mem[..128]
+        driver.hw.write_word(SETUP_OFFSET / 4, 0x002f_0021).unwrap();
+        let before: std::vec::Vec<u32> = driver.hw.params.packet_memory.usb_dev0_mem[..128]
             .iter()
             .map(Readable::get)
             .collect();
@@ -265,7 +280,7 @@ fn hardware_owned_setup_does_not_touch_ep0_or_commit_software_status() {
         assert_eq!(regs.dev0_csr_intstat.get(), interrupt);
         assert_eq!(regs.dev0_csr_epskip.get(), 0x10);
         assert_eq!(
-            driver.params.packet_memory.usb_dev0_mem[..128]
+            driver.hw.params.packet_memory.usb_dev0_mem[..128]
                 .iter()
                 .map(Readable::get)
                 .collect::<std::vec::Vec<_>>(),
@@ -273,8 +288,8 @@ fn hardware_owned_setup_does_not_touch_ep0_or_commit_software_status() {
         );
         if pending_configuration {
             assert!(matches!(
-                driver.stage,
-                Stage::StatusIn(Action::Configuration(1))
+                driver.ep0.stage.get(),
+                Stage::StatusIn(ep0::Action::Configuration(1))
             ));
         }
     }
@@ -292,7 +307,7 @@ fn software_setup_requires_setup_flag_and_ep0_out_interrupt_not_in_completion() 
         let mut driver = LpcipUsbDriver::new(params());
         driver.initialized = true;
         driver.connected = true;
-        driver.params.registers.dev0_csr_devcmdstat.set(
+        driver.hw.params.registers.dev0_csr_devcmdstat.set(
             KEEP_CLOCK
                 | DevcmdstatT::VbusDebounced::SET.value
                 | if setup_pending {
@@ -301,7 +316,7 @@ fn software_setup_requires_setup_flag_and_ep0_out_interrupt_not_in_completion() 
                     0
                 },
         );
-        driver.params.registers.dev0_csr_intstat.set(interrupt);
+        driver.hw.params.registers.dev0_csr_intstat.set(interrupt);
         // Fake MMIO cannot retire EPSKIP: reaching cancellation proves dispatch,
         // while hardware-owned SETUP must never attempt cancellation at all.
         assert_eq!(
@@ -313,7 +328,7 @@ fn software_setup_requires_setup_flag_and_ep0_out_interrupt_not_in_completion() 
             }
         );
         assert_eq!(
-            driver.params.registers.dev0_csr_epskip.get(),
+            driver.hw.params.registers.dev0_csr_epskip.get(),
             if process { 3 } else { 0 }
         );
     }
@@ -323,8 +338,8 @@ fn software_setup_requires_setup_flag_and_ep0_out_interrupt_not_in_completion() 
 fn ep0_arming_leaves_setup_initialized_toggles_under_hardware_control() {
     let driver = LpcipUsbDriver::new(params());
     for input in [false, true] {
-        driver.arm(input, 18).unwrap();
-        let word = driver.read_word(if input { 2 } else { 0 }).unwrap();
+        driver.hw.arm_ep0(input, 18).unwrap();
+        let word = driver.hw.read_word(if input { 2 } else { 0 }).unwrap();
         assert_ne!(word & ACTIVE, 0);
         assert_eq!(word & ((1 << 27) | (1 << 28)), 0);
     }
@@ -342,16 +357,16 @@ fn zlp_only_terminates_short_full_packet_transfers() {
 #[test]
 fn unsupported_power_features_and_zero_wait_budgets_are_explicit_errors() {
     let mut driver = LpcipUsbDriver::new(params());
-    driver.params.remote_wakeup = true;
-    assert_eq!(driver.validate(), Err(UsbError::UnsupportedRemoteWakeup));
-    driver.params.remote_wakeup = false;
-    driver.params.force_full_speed = true;
-    assert_eq!(driver.validate(), Err(UsbError::UnsupportedPhyInterface));
-    driver.params.force_full_speed = false;
-    driver.params.max_power_2ma = 251;
-    assert_eq!(driver.validate(), Err(UsbError::InvalidParameters));
-    driver.params.max_power_2ma = 0;
-    driver.params.poll_limit = 0;
-    assert_eq!(driver.validate(), Err(UsbError::InvalidParameters));
+    driver.hw.params.remote_wakeup = true;
+    assert_eq!(driver.hw.validate(), Err(UsbError::UnsupportedRemoteWakeup));
+    driver.hw.params.remote_wakeup = false;
+    driver.hw.params.force_full_speed = true;
+    assert_eq!(driver.hw.validate(), Err(UsbError::UnsupportedPhyInterface));
+    driver.hw.params.force_full_speed = false;
+    driver.hw.params.max_power_2ma = 251;
+    assert_eq!(driver.hw.validate(), Err(UsbError::InvalidParameters));
+    driver.hw.params.max_power_2ma = 0;
+    driver.hw.params.poll_limit = 0;
+    assert_eq!(driver.hw.validate(), Err(UsbError::InvalidParameters));
     assert_eq!(driver.poll(), Err(UsbError::NotInitialized));
 }
