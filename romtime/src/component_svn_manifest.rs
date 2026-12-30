@@ -67,8 +67,9 @@ pub struct McuComponentSvnManifest {
     pub caliptra_runtime_min_svn: u8,
     /// Requested new floor for `CPTRA_CORE_SOC_MANIFEST_SVN` (0 = no
     /// update) — the shared SoC manifest / MCU Runtime SVN floor.
-    /// `FW_INFO` exposes neither running value, so this floor is trusted
-    /// from the (authenticated) header.
+    /// Burned only when it does not exceed
+    /// `FW_INFO.soc_manifest_current_svn` or
+    /// `CPTRA_CORE_SOC_MANIFEST_MAX_SVN`.
     pub soc_manifest_min_svn: u8,
     /// Reserved; pads the header to 16 bytes so the structure is exactly
     /// 1024 bytes. Ignored on parse.

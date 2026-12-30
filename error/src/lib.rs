@@ -493,6 +493,11 @@ impl McuError {
             "Caliptra runtime SVN fuse burn failed"
         ),
         (
+            ROM_SOC_MANIFEST_SVN_BURN_ERROR,
+            0x1_001f,
+            "SoC manifest SVN floor exceeds the running SoC manifest SVN or maximum"
+        ),
+        (
             GENERIC_EXCEPTION,
             0xF_0000,
             "Machine level exception was encountered during ROM execution"

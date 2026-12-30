@@ -146,6 +146,10 @@ mod test {
         /// Caliptra FW) so the reported `FW_INFO.fw_svn` is known. Only
         /// honored on the `firmware_prefix` build path.
         pub caliptra_svn: Option<u16>,
+        /// Override the SoC manifest SVN reported by
+        /// `FW_INFO.soc_manifest_current_svn`. Only honored on the
+        /// from-source build path (e.g. with `firmware_prefix`).
+        pub soc_manifest_svn: Option<u32>,
         /// If true, leave external OTP partitions 0x01/0x02 erased (`0xFF`) at boot
         /// instead of pre-seeding `ECC_DEVID_CERT_DER` and `MLDSA_IDEVID_CERT`.
         pub unprovisioned_idevid_otp: bool,
@@ -180,6 +184,7 @@ mod test {
                 example_app: false,
                 profile: None,
                 caliptra_svn: None,
+                soc_manifest_svn: None,
                 unprovisioned_idevid_otp: false,
             }
         }
@@ -568,6 +573,7 @@ mod test {
             caliptra_firmware: prebuilt_caliptra_fw,
             vendor_pk_hash: prebuilt_vendor_pk_hash,
             svn: params.caliptra_svn,
+            soc_manifest_svn: params.soc_manifest_svn,
             ..Default::default()
         });
         let caliptra_rom = std::fs::read(

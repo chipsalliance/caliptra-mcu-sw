@@ -493,6 +493,160 @@ mod tests {
         assert_eq!(pool.live_slots(), 0);
     }
 
+    #[derive(Default)]
+    struct SocManifestSvnOtp {
+        words: Cell<[u32; 4]>,
+        max_svn: Cell<u32>,
+        register: Cell<u32>,
+        index: Cell<usize>,
+        accesses: Cell<usize>,
+        writes: RefCell<Vec<(usize, u32)>>,
+    }
+
+    impl fake::SyscallDriver for SocManifestSvnOtp {
+        fn info(&self) -> DriverInfo {
+            DriverInfo::new(otp::OTP_DRIVER_NUM)
+        }
+
+        fn command(&self, command: u32, arg0: u32, arg1: u32) -> CommandReturn {
+            self.accesses.set(self.accesses.get() + 1);
+            match command {
+                otp::cmd::OTP_SET_REGISTER => {
+                    match arg0 {
+                        otp::reg::SOC_MANIFEST_SVN => assert!(arg1 < 4),
+                        otp::reg::SOC_MANIFEST_MAX_SVN => assert_eq!(arg1, 0),
+                        _ => panic!("Unexpected OTP register {arg0}"),
+                    }
+                    self.register.set(arg0);
+                    self.index.set(arg1 as usize);
+                    command_return::success()
+                }
+                otp::cmd::OTP_READ => {
+                    assert_eq!(arg0, self.register.get());
+                    assert_eq!(arg1 as usize, self.index.get());
+                    let value = match arg0 {
+                        otp::reg::SOC_MANIFEST_SVN => self.words.get()[self.index.get()],
+                        _ => self.max_svn.get(),
+                    };
+                    command_return::success_u32(value)
+                }
+                otp::cmd::OTP_WRITE => {
+                    assert_eq!(self.register.get(), otp::reg::SOC_MANIFEST_SVN);
+                    let index = self.index.get();
+                    self.writes.borrow_mut().push((index, arg0));
+                    let mut words = self.words.get();
+                    assert_eq!(arg0 & words[index], words[index]);
+                    words[index] = arg0;
+                    self.words.set(words);
+                    command_return::success()
+                }
+                _ => panic!("Unexpected OTP command {command}"),
+            }
+        }
+    }
+
+    #[test]
+    fn soc_manifest_svn_floor_is_bounded_by_the_running_manifest_svn() {
+        let _test_guard = SVN_TEST_LOCK.lock().unwrap();
+        let kernel = crate::kernel();
+        let mailbox = Rc::new(fake::FakeMailboxDriver::new());
+        let otp = Rc::new(SocManifestSvnOtp::default());
+        otp.max_svn.set(6);
+        kernel.add_driver(&mailbox);
+        kernel.add_driver(&otp);
+
+        #[repr(align(64))]
+        struct Scratch([u8; 1024]);
+        let mut scratch = Scratch([0; 1024]);
+        // SAFETY: The aligned storage is exclusive to the pool and outlives every request.
+        let pool = unsafe {
+            BitmapAllocator::new(
+                NonNull::new(scratch.0.as_mut_ptr()).unwrap(),
+                scratch.0.len(),
+            )
+        };
+        let advance_with_response_len = |svn, running_svn, response_len| {
+            let mut response = FwInfoResp {
+                soc_manifest_current_svn: running_svn,
+                ..FwInfoResp::new_zeroed()
+            };
+            response.hdr.chksum =
+                caliptra_api::calc_checksum(0, &response.as_bytes()[4..response_len]);
+            mailbox.add_ready_response(
+                caliptra_api::mailbox::CommandId::FW_INFO.into(),
+                &response.as_bytes()[..response_len],
+            );
+            let result = fake::wait_for_future_ready(Box::pin(increase_min_svn(
+                &pool,
+                SvnTarget::SocManifest,
+                svn,
+            )));
+            DefaultSyscalls::unallow_ro(MAILBOX_DRIVER_NUM, 0);
+            DefaultSyscalls::unallow_rw(MAILBOX_DRIVER_NUM, 0);
+            result
+        };
+        let advance = |svn, running_svn| {
+            advance_with_response_len(svn, running_svn, core::mem::size_of::<FwInfoResp>())
+        };
+        let floor = || {
+            let words = otp.words.get();
+            128 - u128::from_le_bytes(words.as_bytes().try_into().unwrap()).leading_zeros()
+        };
+
+        // A floor above the running SoC manifest SVN would brick the next cold
+        // boot, so it is rejected before any OTP access.
+        for (svn, running_svn) in [(5, 0), (1, 0), (5, 4), (6, 5)] {
+            assert_eq!(
+                advance(svn, running_svn),
+                Err(CaliptraCompletionCode::InvalidParameter),
+                "SVN {svn}, running SVN {running_svn}"
+            );
+        }
+        assert_eq!(otp.accesses.get(), 0);
+
+        // A truncated FW_INFO response cannot prove the running SVN.
+        assert_eq!(
+            advance_with_response_len(
+                1,
+                6,
+                core::mem::offset_of!(FwInfoResp, soc_manifest_current_svn)
+            ),
+            Err(CaliptraCompletionCode::OperationFailed)
+        );
+        assert_eq!(otp.accesses.get(), 0);
+
+        // Floors below or equal to the running SVN are accepted.
+        assert_eq!(advance(3, 5), Ok(()));
+        assert_eq!(floor(), 3);
+        assert_eq!(advance(5, 5), Ok(()));
+        assert_eq!(floor(), 5);
+
+        // The existing bounds still apply: no decrease below the current floor
+        // and no floor above `CPTRA_CORE_SOC_MANIFEST_MAX_SVN`.
+        let writes = otp.writes.borrow().len();
+        assert_eq!(advance(4, 6), Err(CaliptraCompletionCode::InvalidParameter));
+        assert_eq!(advance(7, 7), Err(CaliptraCompletionCode::InvalidParameter));
+        assert_eq!(otp.writes.borrow().len(), writes);
+        assert_eq!(floor(), 5);
+
+        assert_eq!(advance(6, 6), Ok(()));
+        assert_eq!(floor(), 6);
+        assert_eq!(otp.words.get(), [0b11_1111, 0, 0, 0]);
+
+        for svn in [0, 129, u32::MAX] {
+            assert_eq!(
+                fake::wait_for_future_ready(Box::pin(increase_min_svn(
+                    &pool,
+                    SvnTarget::SocManifest,
+                    svn,
+                ))),
+                Err(CaliptraCompletionCode::InvalidParameter)
+            );
+        }
+        assert_eq!(floor(), 6);
+        assert_eq!(pool.live_slots(), 0);
+    }
+
     #[test]
     fn segmented_payload_preserves_wire_order_and_checksum() {
         let command = 0x4d4c_4453;
@@ -1292,6 +1446,12 @@ pub async fn increase_min_svn<A: ScratchAlloc>(
             otp::reg::CALIPTRA_FW_SVN
         }
         SvnTarget::SocManifest => {
+            let caliptra_fw_info = fw_info(alloc)
+                .await
+                .map_err(|_| CaliptraCompletionCode::OperationFailed)?;
+            if svn > caliptra_fw_info.soc_manifest_current_svn {
+                return Err(CaliptraCompletionCode::InvalidParameter);
+            }
             let max_svn = Otp::<DefaultSyscalls>::new()
                 .read(otp::reg::SOC_MANIFEST_MAX_SVN, 0)
                 .map_err(|_| CaliptraCompletionCode::OperationFailed)?;
