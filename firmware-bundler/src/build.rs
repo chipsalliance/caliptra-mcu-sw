@@ -22,7 +22,7 @@ use crate::{
     ld::{BuildDefinition, LinkerScript},
     manifest::{Manifest, Memory},
     rom_patching::{self, elf::RomElf},
-    utils::objcopy,
+    utils::{find_workspace_directory, objcopy},
 };
 
 // The OBJCOPY flags to produce smaller binaries when translating to binary format.
@@ -265,6 +265,13 @@ fn report_unpinned(elf: &Path, unpinned: &[String], list: &Path) -> Result<()> {
     Ok(())
 }
 
+/// rustc wrapper for the ROM: it drops Cargo's `-C metadata`, so the ROM layout depends on its code
+/// only (as caliptra-sw does for its firmware).
+const NO_META_RUSTC_WRAPPER: &str = "no_meta_rustc_wrapper.sh";
+
+/// The ROM's target directory, under the target directory.
+const ROM_TARGET_SUBDIR: &str = "rom";
+
 /// A helper struct containing the context required to do a build run.
 struct BuildPass<'a> {
     manifest: &'a Manifest,
@@ -361,6 +368,27 @@ impl<'a> BuildPass<'a> {
         Ok(BuildOutput { rom, runtime, apps })
     }
 
+    /// Returns true if `app` is the manifest's ROM.
+    fn is_rom(&self, app: &LinkerScript) -> bool {
+        self.manifest
+            .rom
+            .as_ref()
+            .is_some_and(|rom| rom.name == app.name)
+    }
+
+    /// Returns the ROM's rustc wrapper from the workspace being built, so that a prebuilt bundler
+    /// works in another checkout, or else from this crate's sources.
+    fn no_meta_rustc_wrapper(&self) -> PathBuf {
+        let workspace = self
+            .workspace_dir
+            .clone()
+            .or_else(|| find_workspace_directory().ok());
+        workspace
+            .map(|dir| dir.join("firmware-bundler").join(NO_META_RUSTC_WRAPPER))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(NO_META_RUSTC_WRAPPER))
+    }
+
     /// Execute the build step for a single binary.
     ///
     /// A ROM built for ROM patching ([`rom_patching::enabled`]) gets the ROM patching flags, and
@@ -374,11 +402,7 @@ impl<'a> BuildPass<'a> {
         binary_output: Option<&Path>,
     ) -> Result<BuiltBinary> {
         let revision = HardwareRevision::from_env().map_err(anyhow::Error::msg)?;
-        let is_rom = self
-            .manifest
-            .rom
-            .as_ref()
-            .is_some_and(|rom| rom.name == app.name);
+        let is_rom = self.is_rom(app);
         let patching = is_rom && rom_patching::enabled(revision, &self.manifest.platform);
         let elf = self.binary_dir.join(&app.name);
         let binary = binary_output.map_or_else(|| elf.with_extension("bin"), Path::to_path_buf);
@@ -417,7 +441,22 @@ impl<'a> BuildPass<'a> {
             remove_if_exists(&unpinned_list)?;
             remove_if_exists(&ir)?;
         }
-        self.cargo_rustc(app, features, revision, &rustflags, &self.target_dir)?;
+        // Cargo does not track RUSTC_WRAPPER, so the ROM's crates (no -C metadata) get their own
+        // target directory and are never reused by the other binaries, nor theirs by the ROM.
+        let target_dir = if is_rom {
+            self.target_dir.join(ROM_TARGET_SUBDIR)
+        } else {
+            self.target_dir.clone()
+        };
+        let built = target_dir
+            .join(&self.manifest.platform.tuple)
+            .join(&self.profile)
+            .join(&app.name);
+        self.cargo_rustc(app, features, revision, &rustflags, &target_dir)?;
+        if built != elf {
+            std::fs::create_dir_all(&self.binary_dir)?;
+            std::fs::copy(&built, &elf)?;
+        }
 
         if patching {
             let rom = RomElf::read(&elf)?;
@@ -428,7 +467,7 @@ impl<'a> BuildPass<'a> {
                 if let Some(dir) = pin_list.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                save_rom_ir(&elf, &app.name.replace('-', "_"), &ir)?;
+                save_rom_ir(&built, &app.name.replace('-', "_"), &ir)?;
                 let unpinned = rom_patching::unpinned_functions(&rom, pins);
                 report_unpinned(&elf, &unpinned, &unpinned_list)?;
                 let list: String = pins.iter().map(|pin| format!("{pin}\n")).collect();
@@ -511,6 +550,9 @@ impl<'a> BuildPass<'a> {
         // Instantiate the rustc command
         let mut cmd = Command::new("cargo");
         cmd.env(caliptra_mcu_hw_revision::ENV, revision.as_str());
+        if self.is_rom(app) {
+            cmd.env("RUSTC_WRAPPER", self.no_meta_rustc_wrapper());
+        }
         cmd.arg("rustc")
             .arg("--package")
             .arg(&app.name)
