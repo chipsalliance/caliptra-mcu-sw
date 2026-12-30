@@ -141,7 +141,7 @@ fn build_chunk_send_ack<'a, Pal: SpdmPal>(
         head + SpdmMsgHdrPdu::SIZE + ChunkSendAckBodyV14::SIZE + response_to_large_request.len()
     };
     let mut rsp = alloc_padded(pal, io, raw_len)?;
-    let mut w = WireWriter::new(&mut rsp[head..]);
+    let mut w = WireWriter::new(rsp.get_mut(head..).ok_or(SPDM_UNSPECIFIED)?);
     w.write(&SpdmMsgHdrPdu::new(version, ReqRespCode::CHUNK_SEND_ACK))?;
     if version <= SpdmVersion::V13 {
         w.write(&ChunkSendAckBodyV13 {
@@ -301,11 +301,10 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     session_id: Option<u32>,
     set_certificate_allowed: bool,
 ) -> Result<(), ()> {
-    let Some(size_bytes) = rest.first_chunk::<4>() else {
+    let Some((size_bytes, chunk_data)) = rest.split_first_chunk::<4>() else {
         return Err(());
     };
     let large_msg_size = u32::from_le_bytes(*size_bytes) as usize;
-    let chunk_data = &rest[4..];
 
     // `chunk_size` is authoritative for the SPDM message length; anything past it
     // is transport framing, not SPDM. Taking the slice first also proves
@@ -342,7 +341,11 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
                 data: [0; super::STREAM_PREFIX_CAPACITY],
                 len: chunk.len(),
             };
-            prefix.data[..chunk.len()].copy_from_slice(chunk);
+            prefix
+                .data
+                .get_mut(..chunk.len())
+                .ok_or(())?
+                .copy_from_slice(chunk);
             if required_len > prefix.data.len() {
                 return Err(());
             }
@@ -454,7 +457,7 @@ async fn process_next_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
             let consumed = continue_setcert_prefix(state, pal, io, handle, chunk)
                 .await
                 .map_err(|_| ())?;
-            let remaining = &chunk[consumed..];
+            let remaining = chunk.get(consumed..).ok_or(())?;
             if !remaining.is_empty() {
                 let active = state.large_msg_ctx.active_request_mut().ok_or(())?;
                 match active {
@@ -521,7 +524,7 @@ async fn continue_setcert_prefix<Pal: SpdmPal>(
     chunk: &[u8],
 ) -> SpdmResult<usize> {
     let large_msg_size = state.large_msg_ctx.state.large_msg_size as usize;
-    let mut prefix_data = [0u8; super::STREAM_PREFIX_CAPACITY];
+    let prefix_data: [u8; super::STREAM_PREFIX_CAPACITY];
     let (prefix_len, consumed, complete) = {
         let Some(ActiveLargeRequest::Prefix(prefix)) = state.large_msg_ctx.active_request_mut()
         else {
@@ -534,9 +537,14 @@ async fn continue_setcert_prefix<Pal: SpdmPal>(
         if prefix.len + consumed > prefix.data.len() {
             return Err(SPDM_INVALID_REQUEST);
         }
-        prefix.data[prefix.len..prefix.len + consumed].copy_from_slice(&chunk[..consumed]);
-        prefix.len += consumed;
-        prefix_data[..prefix.len].copy_from_slice(&prefix.data[..prefix.len]);
+        let end = prefix.len + consumed;
+        prefix
+            .data
+            .get_mut(prefix.len..end)
+            .ok_or(SPDM_INVALID_REQUEST)?
+            .copy_from_slice(chunk.get(..consumed).ok_or(SPDM_INVALID_REQUEST)?);
+        prefix.len = end;
+        prefix_data = prefix.data;
         (
             prefix.len,
             consumed,
@@ -549,7 +557,7 @@ async fn continue_setcert_prefix<Pal: SpdmPal>(
             pal,
             io,
             large_msg_size,
-            &prefix_data[..prefix_len],
+            prefix_data.get(..prefix_len).ok_or(SPDM_INVALID_REQUEST)?,
         )
         .await?;
         state
@@ -808,7 +816,9 @@ async fn build_final_chunk_send_ack<
         handle,
         chunk_seq_num,
         early_error,
-        &response_to_large_request[..response_len],
+        response_to_large_request
+            .get(..response_len)
+            .ok_or(SPDM_UNSPECIFIED)?,
     )
 }
 
@@ -850,7 +860,7 @@ async fn finish_streamed_request<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     len: usize,
     response_to_large_request: &mut [u8],
 ) -> SpdmResult<(usize, bool)> {
-    Ok(match active {
+    let result: SpdmResult<usize> = match active {
         #[cfg(feature = "set-certificate")]
         Some(ActiveLargeRequest::SetCertificate(stream)) => {
             match set_certificate::finish_set_certificate_stream(state, pal, io, &stream).await {
@@ -861,20 +871,17 @@ async fn finish_streamed_request<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
                         slot_id,
                         0,
                     ];
-                    response_to_large_request[..bytes.len()].copy_from_slice(&bytes);
-                    (bytes.len(), false)
+                    match response_to_large_request.get_mut(..bytes.len()) {
+                        Some(dst) => {
+                            dst.copy_from_slice(&bytes);
+                            Ok(bytes.len())
+                        }
+                        None => Err(SPDM_UNSPECIFIED),
+                    }
                 }
                 Err(spdm) => {
                     set_certificate::abort_set_certificate_stream(state, pal, io, &stream).await;
-                    (
-                        encode_error_response(
-                            &mut response_to_large_request[..],
-                            state.version,
-                            spdm,
-                        )?
-                        .len(),
-                        false,
-                    )
+                    Err(spdm)
                 }
             }
         }
@@ -892,95 +899,50 @@ async fn finish_streamed_request<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
                 RSP_ENVELOPE_OVERHEAD
             };
             let envelope_len = SpdmMsgHdrPdu::SIZE + envelope_overhead + vendor_id.len();
-            if envelope_len > response_to_large_request.len() {
-                (
-                    encode_error_response(
-                        &mut response_to_large_request[..],
-                        state.version,
-                        SPDM_UNSPECIFIED,
-                    )?
-                    .len(),
-                    false,
-                )
-            } else {
+            if let Some((envelope, inline)) =
+                response_to_large_request.split_at_mut_checked(envelope_len)
+            {
                 let mut empty_large = [];
                 let outcome = vdm
                     .finish_authorize_debug_unlock_token_stream(VdmResponseBuffer {
-                        inline: &mut response_to_large_request[envelope_len..],
+                        inline,
                         large: &mut empty_large,
                         alloc: pal,
                         io,
                     })
                     .await;
                 match outcome {
-                    Ok(VdmResponse::Inline(payload_len)) => {
-                        let invalid_response = envelope_len + payload_len
-                            > response_to_large_request.len()
-                            || vendor_defined::write_vendor_defined_envelope(
+                    Ok(VdmResponse::Inline(payload_len))
+                        if payload_len <= inline.len()
+                            && vendor_defined::write_vendor_defined_envelope(
                                 state.version,
                                 DEBUG_UNLOCK_STANDARD_ID,
                                 vendor_id,
                                 payload_len,
                                 is_large,
-                                &mut response_to_large_request[..envelope_len],
+                                envelope,
                             )
-                            .is_err();
-                        if invalid_response {
-                            (
-                                encode_error_response(
-                                    &mut response_to_large_request[..],
-                                    state.version,
-                                    SPDM_UNSPECIFIED,
-                                )?
-                                .len(),
-                                false,
-                            )
-                        } else {
-                            (envelope_len + payload_len, false)
-                        }
+                            .is_ok() =>
+                    {
+                        Ok(envelope_len + payload_len)
                     }
-                    _ => (
-                        encode_error_response(
-                            &mut response_to_large_request[..],
-                            state.version,
-                            SPDM_UNSPECIFIED,
-                        )?
-                        .len(),
-                        false,
-                    ),
+                    _ => Err(SPDM_UNSPECIFIED),
                 }
+            } else {
+                Err(SPDM_UNSPECIFIED)
             }
         }
-        _ if len < SpdmMsgHdrPdu::SIZE => (
-            encode_error_response(
-                &mut response_to_large_request[..],
-                state.version,
-                SPDM_INVALID_REQUEST,
-            )?
-            .len(),
-            false,
-        ),
+        _ if len < SpdmMsgHdrPdu::SIZE => Err(SPDM_INVALID_REQUEST),
         #[cfg(any(test, feature = "generic-large-request"))]
-        _ => (
-            encode_error_response(
-                &mut response_to_large_request[..],
-                state.version,
-                SPDM_INVALID_REQUEST,
-            )?
-            .len(),
-            false,
-        ),
+        _ => Err(SPDM_INVALID_REQUEST),
         #[cfg(not(any(test, feature = "generic-large-request")))]
-        _ => (
-            encode_error_response(
-                &mut response_to_large_request[..],
-                state.version,
-                SPDM_UNSUPPORTED_REQUEST,
-            )?
-            .len(),
-            false,
-        ),
-    })
+        _ => Err(SPDM_UNSUPPORTED_REQUEST),
+    };
+    let response_len = match result {
+        Ok(response_len) => response_len,
+        Err(err) => encode_error_response(response_to_large_request, state.version, err)?.len(),
+    };
+    Ok((response_len, false))
 }
 
 fn deliver_final_chunk_response<'a, Pal: SpdmPal>(

@@ -387,29 +387,19 @@ pub(crate) async fn provision_idevid_cert<A: ScratchAlloc>(
         return Err(CaliptraCompletionCode::InvalidState);
     }
 
-    if CERT_STORE.is_idevid_populated(algo) {
-        if !write_otp {
-            return Err(CaliptraCompletionCode::InvalidState);
-        }
-        // If reset occurred after saving word 0 to OTP but before locking the
-        // partition, the next boot loads the cert into Core (`is_idevid_populated == true`)
-        // while the partition remains unlocked. Verify that the stored OTP
-        // certificate matches `data` and allow completing the lock.
-        for (word_idx, chunk) in data.chunks(4).enumerate() {
-            let offset = (word_idx * 4) as u32;
-            let actual = otp
-                .read(partition_id, offset)
-                .await
-                .map_err(|_| CaliptraCompletionCode::OperationFailed)?;
-            if actual.to_le_bytes().get(..chunk.len()) != Some(chunk) {
-                return Err(CaliptraCompletionCode::InvalidState);
-            }
-        }
-        otp.lock_partition(partition_id)
-            .await
-            .map_err(|_| CaliptraCompletionCode::OperationFailed)?;
-        return Ok(());
+    // If reset occurred after saving word 0 to OTP but before locking the
+    // partition, the next boot loads the cert into Core (`is_idevid_populated
+    // == true`) while the partition remains unlocked. In that case only verify
+    // that the stored OTP certificate matches `data` and complete the lock.
+    let verify_only = CERT_STORE.is_idevid_populated(algo);
+    if verify_only && !write_otp {
+        return Err(CaliptraCompletionCode::InvalidState);
     }
+    let mismatch = if verify_only {
+        CaliptraCompletionCode::InvalidState
+    } else {
+        CaliptraCompletionCode::OperationFailed
+    };
 
     if write_otp {
         // Write and verify all body words (`offset = 4, 8, ...`) before
@@ -423,24 +413,29 @@ pub(crate) async fn provision_idevid_cert<A: ScratchAlloc>(
             .chain(core::iter::once((0, first_word.as_slice())))
         {
             let offset = (word_idx * 4) as u32;
-            let mut word_bytes = [0xFFu8; 4];
-            for (dst, &src) in word_bytes.iter_mut().zip(chunk) {
-                *dst = src;
+            if !verify_only {
+                let mut word_bytes = [0xFFu8; 4];
+                for (dst, &src) in word_bytes.iter_mut().zip(chunk) {
+                    *dst = src;
+                }
+                otp.write(partition_id, offset, u32::from_le_bytes(word_bytes))
+                    .await
+                    .map_err(|_| CaliptraCompletionCode::OperationFailed)?;
             }
-            otp.write(partition_id, offset, u32::from_le_bytes(word_bytes))
-                .await
-                .map_err(|_| CaliptraCompletionCode::OperationFailed)?;
             let actual = otp
                 .read(partition_id, offset)
                 .await
                 .map_err(|_| CaliptraCompletionCode::OperationFailed)?;
             if actual.to_le_bytes().get(..chunk.len()) != Some(chunk) {
-                return Err(CaliptraCompletionCode::OperationFailed);
+                return Err(mismatch);
             }
         }
         otp.lock_partition(partition_id)
             .await
             .map_err(|_| CaliptraCompletionCode::OperationFailed)?;
+    }
+    if verify_only {
+        return Ok(());
     }
 
     populate_idev_cert(alloc, algo, data)

@@ -883,13 +883,7 @@ impl<S: EndorsementStorage> ManagedEndorsementChain<S> {
         cert_info: u8,
         data_len: usize,
     ) -> McuResult<Self> {
-        self.validate_metadata(key_pair_id, cert_info)?;
-        if !self.capacity.is_multiple_of(MANAGED_REGION_COUNT)
-            || data_len == 0
-            || data_len > self.der_capacity()
-        {
-            return Err(cert_errors::INVALID_ENDORSEMENT);
-        }
+        self.validate_update(key_pair_id, cert_info, data_len)?;
         let target_region = self.inactive_region();
         self.storage
             .erase(self.region_base(target_region), self.region_capacity())
@@ -942,13 +936,7 @@ impl<S: EndorsementStorage> ManagedEndorsementChain<S> {
         root_hash: &[u8; 48],
         data_len: usize,
     ) -> McuResult<Self> {
-        self.validate_metadata(key_pair_id, cert_info)?;
-        if !self.capacity.is_multiple_of(MANAGED_REGION_COUNT)
-            || data_len == 0
-            || data_len > self.der_capacity()
-        {
-            return Err(cert_errors::INVALID_ENDORSEMENT);
-        }
+        self.validate_update(key_pair_id, cert_info, data_len)?;
         let staging = self.staging.ok_or(mcu_error::codes::INVARIANT)?;
         let region = staging.region;
         let data_checksum = self.stored_checksum(region, data_len).await?;
@@ -986,13 +974,7 @@ impl<S: EndorsementStorage> ManagedEndorsementChain<S> {
         root_hash: &[u8; 48],
         data: &[u8],
     ) -> McuResult<Self> {
-        self.validate_metadata(key_pair_id, cert_info)?;
-        if !self.capacity.is_multiple_of(MANAGED_REGION_COUNT)
-            || data.is_empty()
-            || data.len() > self.der_capacity()
-        {
-            return Err(cert_errors::INVALID_ENDORSEMENT);
-        }
+        self.validate_update(key_pair_id, cert_info, data.len())?;
 
         let region = self.inactive_region();
         let expected_checksum = checksum(data);
@@ -1029,6 +1011,17 @@ impl<S: EndorsementStorage> ManagedEndorsementChain<S> {
         self.root_hash = *root_hash;
         self.key_pair_id = key_pair_id;
         Ok(self)
+    }
+
+    fn validate_update(&self, key_pair_id: u8, cert_info: u8, data_len: usize) -> McuResult<()> {
+        self.validate_metadata(key_pair_id, cert_info)?;
+        if !self.capacity.is_multiple_of(MANAGED_REGION_COUNT)
+            || data_len == 0
+            || data_len > self.der_capacity()
+        {
+            return Err(cert_errors::INVALID_ENDORSEMENT);
+        }
+        Ok(())
     }
 
     pub(crate) async fn erase_updated(mut self) -> McuResult<Self> {

@@ -186,16 +186,6 @@ pub(crate) fn build_spdm_signing_context(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn spdm_signing_context(
-    version: SpdmVersion,
-    op: &[u8],
-) -> SpdmResult<[u8; SPDM_SIGNING_CONTEXT_LEN]> {
-    let mut ctx = [0u8; SPDM_SIGNING_CONTEXT_LEN];
-    build_spdm_signing_context(version, op, &mut ctx)?;
-    Ok(ctx)
-}
-
 async fn compute_tbs_hash<Pal: SpdmPal>(
     pal: &Pal,
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,
@@ -247,4 +237,14 @@ pub(crate) async fn sign_transcript<Pal: SpdmPal>(
         return Err(SPDM_UNSPECIFIED);
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn spdm_signing_context(
+    version: SpdmVersion,
+    op: &[u8],
+) -> SpdmResult<[u8; SPDM_SIGNING_CONTEXT_LEN]> {
+    let mut ctx = [0u8; SPDM_SIGNING_CONTEXT_LEN];
+    build_spdm_signing_context(version, op, &mut ctx)?;
+    Ok(ctx)
 }

@@ -218,7 +218,6 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
     /// * On [`BootKind::HitlessUpdate`], validates the existing header in
     ///   SRAM; if the header is missing, corrupt, or has a mismatched
     ///   `record_capacity`, reinitializes the subregion to an empty store.
-    #[inline(never)]
     pub fn init(boot_kind: BootKind, min_sessions: usize) -> McuResult<Self> {
         if min_sessions == 0 || min_sessions > u8::MAX as usize {
             return Err(INVARIANT);
@@ -292,7 +291,6 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
         Self::store().clear(offset, len).map_err(|_| INVARIANT)
     }
 
-    #[inline(never)]
     fn read_valid_header(&self, hdr: &mut SessionStoreHeader) -> McuResult<()> {
         self.read_at(0, hdr.as_mut_bytes())?;
         if !self.is_header_valid(hdr) {
@@ -305,7 +303,6 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
         self.write_at(0, hdr.as_bytes())
     }
 
-    #[inline(never)]
     fn reset_store(&self) -> McuResult<()> {
         self.clear_at(0, 0)?;
         let hdr = self.fresh_header(0);
@@ -325,7 +322,6 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
 
     /// Persists an established session record and its connection negotiation metadata,
     /// returning the assigned persistent slot index.
-    #[inline(never)]
     pub fn save_session(&self, session: &PersistedSession<Cmk>) -> McuResult<u16> {
         let mut hdr = SessionStoreHeader::default();
         self.read_valid_header(&mut hdr)?;
@@ -394,7 +390,6 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
     }
 
     /// Persists the connection's 200-byte running `VCA` SHA-384 context in the store header.
-    #[inline(never)]
     pub fn save_vca(&self, vca_context: &[u8]) -> McuResult<()> {
         if vca_context.len() != SHA_CONTEXT_SIZE {
             return Err(INVARIANT);
@@ -415,7 +410,6 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
     }
 
     /// Reads the persisted 200-byte `VCA` SHA-384 context into `out` if present and non-zero.
-    #[inline(never)]
     pub fn restore_vca(&self, out: &mut [u8]) -> McuResult<bool> {
         if out.len() != SHA_CONTEXT_SIZE {
             return Err(INVARIANT);
@@ -451,7 +445,6 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
     }
 
     /// Removes and zeroizes a retained session slot at `slot` after verifying `session_id`.
-    #[inline(never)]
     pub fn remove_session(&self, slot: u16, session_id: u32) -> McuResult<()> {
         if slot >= self.record_capacity() {
             return Err(INVARIANT);
@@ -478,7 +471,6 @@ impl<S: Syscalls> McuSpdmSessionStore<S> {
     }
 
     /// Restores valid retained sessions into `out` and clears any invalid slots.
-    #[inline(never)]
     pub fn restore_sessions(&self, out: &mut [Option<PersistedSession<Cmk>>]) -> McuResult<usize> {
         let mut hdr = SessionStoreHeader::default();
         if self.read_valid_header(&mut hdr).is_err() || (hdr.flags & HEADER_FLAG_CONN_VALID == 0) {

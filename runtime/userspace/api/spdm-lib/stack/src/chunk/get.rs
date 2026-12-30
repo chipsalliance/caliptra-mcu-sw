@@ -83,7 +83,7 @@ pub(crate) async fn handle_chunk_get<'a, Pal: SpdmPal>(
     let mut rsp = alloc_padded(pal, io, raw_len)?;
 
     {
-        let mut w = WireWriter::new(&mut rsp[head..]);
+        let mut w = WireWriter::new(rsp.get_mut(head..).ok_or(crate::error::SPDM_UNSPECIFIED)?);
         w.write(&SpdmMsgHdrPdu::new(
             state.version,
             ReqRespCode::CHUNK_RESPONSE,

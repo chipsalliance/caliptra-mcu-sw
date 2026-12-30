@@ -13,30 +13,22 @@ const IPV6_LINK_LOCAL: &str = "fe80::1/64";
 pub fn setup(interface: &str, ipv4: &str, enable_ipv6: bool) -> Result<()> {
     println!("Setting up TAP interface: {}", interface);
 
-    // Check if interface already exists
     if interface_exists(interface) {
         println!(
             "  Interface {} already exists, skipping creation",
             interface
         );
     } else {
-        // Create TAP interface
-        println!("  Creating TAP interface...");
-        run_sudo("ip", &["tuntap", "add", "dev", interface, "mode", "tap"])?;
+        // A second `ip tuntap add` cannot change the owner of an existing TAP.
+        let user = get_current_user();
+        println!("  Creating TAP interface for user: {}", user);
+        run_sudo(
+            "ip",
+            &[
+                "tuntap", "add", "dev", interface, "mode", "tap", "user", &user,
+            ],
+        )?;
     }
-
-    // Get current user for ownership
-    let user = get_current_user();
-
-    // Set ownership so non-root user can use it
-    println!("  Setting ownership to user: {}", user);
-    run_sudo(
-        "ip",
-        &[
-            "tuntap", "add", "dev", interface, "mode", "tap", "user", &user,
-        ],
-    )
-    .ok(); // Ignore error if already created
 
     // Bring up interface
     println!("  Bringing up interface...");

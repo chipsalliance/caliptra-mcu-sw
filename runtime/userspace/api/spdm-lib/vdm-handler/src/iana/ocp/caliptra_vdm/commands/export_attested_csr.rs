@@ -25,32 +25,41 @@ fn finish_staged_csr_response(
     large: &mut [u8],
     data_len: usize,
 ) -> CaliptraVdmCmdResult {
-    if data_len > large.len().saturating_sub(CSR_PAYLOAD_HEADER_LEN) {
+    let Some((header, staged)) = large.split_first_chunk_mut::<CSR_PAYLOAD_HEADER_LEN>() else {
         return CaliptraVdmCmdResult::Error(CaliptraCompletionCode::InsufficientResources);
-    }
+    };
+    let Some(csr) = staged.get(..data_len) else {
+        return CaliptraVdmCmdResult::Error(CaliptraCompletionCode::InsufficientResources);
+    };
 
-    if INLINE_PREFIX_LEN + data_len <= inline_payload.len() {
-        inline_payload[0] = CaliptraCompletionCode::Success as u8;
-        inline_payload[1..INLINE_PREFIX_LEN].copy_from_slice(&(data_len as u32).to_le_bytes());
-        inline_payload[INLINE_PREFIX_LEN..INLINE_PREFIX_LEN + data_len]
-            .copy_from_slice(&large[CSR_PAYLOAD_HEADER_LEN..CSR_PAYLOAD_HEADER_LEN + data_len]);
-        CaliptraVdmCmdResult::Response(INLINE_PREFIX_LEN + data_len)
+    if let Some(dst) = inline_payload.get_mut(INLINE_PREFIX_LEN..INLINE_PREFIX_LEN + data_len) {
+        dst.copy_from_slice(csr);
+        finish_inline_csr_response(inline_payload, data_len)
     } else {
-        large[0] = CALIPTRA_VDM_COMMAND_VERSION;
-        large[1] = command_code;
-        large[2] = CaliptraCompletionCode::Success as u8;
-        large[3..CSR_PAYLOAD_HEADER_LEN].copy_from_slice(&(data_len as u32).to_le_bytes());
+        let [version, code, status, len @ ..] = header;
+        *version = CALIPTRA_VDM_COMMAND_VERSION;
+        *code = command_code;
+        *status = CaliptraCompletionCode::Success as u8;
+        *len = (data_len as u32).to_le_bytes();
         CaliptraVdmCmdResult::Large(CSR_PAYLOAD_HEADER_LEN + data_len)
     }
 }
 
 fn finish_inline_csr_response(inline_payload: &mut [u8], data_len: usize) -> CaliptraVdmCmdResult {
-    if INLINE_PREFIX_LEN + data_len > inline_payload.len() {
+    let Some(total) = INLINE_PREFIX_LEN
+        .checked_add(data_len)
+        .filter(|&total| total <= inline_payload.len())
+    else {
         return CaliptraVdmCmdResult::Error(CaliptraCompletionCode::InsufficientResources);
-    }
-    inline_payload[0] = CaliptraCompletionCode::Success as u8;
-    inline_payload[1..INLINE_PREFIX_LEN].copy_from_slice(&(data_len as u32).to_le_bytes());
-    CaliptraVdmCmdResult::Response(INLINE_PREFIX_LEN + data_len)
+    };
+    // Cannot fail: `total` covers the prefix and fits in `inline_payload`.
+    let Some(([status, len @ ..], _)) = inline_payload.split_first_chunk_mut::<INLINE_PREFIX_LEN>()
+    else {
+        return CaliptraVdmCmdResult::Error(CaliptraCompletionCode::InsufficientResources);
+    };
+    *status = CaliptraCompletionCode::Success as u8;
+    *len = (data_len as u32).to_le_bytes();
+    CaliptraVdmCmdResult::Response(total)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,15 +85,12 @@ where
         Err(_) => return CaliptraVdmCmdResult::Error(CaliptraCompletionCode::InvalidPayloadSize),
     };
 
-    if large.len() > CSR_PAYLOAD_HEADER_LEN {
+    if let Some(staged) = large
+        .get_mut(CSR_PAYLOAD_HEADER_LEN..)
+        .filter(|staged| !staged.is_empty())
+    {
         let data_len = match cmds
-            .export_attested_csr(
-                scratch.allocator(),
-                device_key_id,
-                algorithm,
-                nonce,
-                &mut large[CSR_PAYLOAD_HEADER_LEN..],
-            )
+            .export_attested_csr(scratch.allocator(), device_key_id, algorithm, nonce, staged)
             .await
         {
             Ok(n) => n,
@@ -94,17 +100,11 @@ where
         };
         finish_staged_csr_response(command_code, inline_payload, large, data_len)
     } else {
-        if inline_payload.len() < INLINE_PREFIX_LEN {
+        let Some(out) = inline_payload.get_mut(INLINE_PREFIX_LEN..) else {
             return CaliptraVdmCmdResult::Error(CaliptraCompletionCode::InsufficientResources);
-        }
+        };
         let data_len = match cmds
-            .export_attested_csr(
-                scratch.allocator(),
-                device_key_id,
-                algorithm,
-                nonce,
-                &mut inline_payload[INLINE_PREFIX_LEN..],
-            )
+            .export_attested_csr(scratch.allocator(), device_key_id, algorithm, nonce, out)
             .await
         {
             Ok(n) => n,
@@ -113,5 +113,19 @@ where
             }
         };
         finish_inline_csr_response(inline_payload, data_len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_csr_length_overflow_returns_insufficient_resources() {
+        let mut inline_payload = [0u8; 16];
+        assert!(matches!(
+            finish_inline_csr_response(&mut inline_payload, usize::MAX),
+            CaliptraVdmCmdResult::Error(CaliptraCompletionCode::InsufficientResources)
+        ));
     }
 }

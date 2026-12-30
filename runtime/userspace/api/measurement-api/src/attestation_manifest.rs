@@ -650,9 +650,9 @@ impl<'a> OwnerMeasurementPolicy<'a> {
         self.raw_bytes
     }
 
-    pub fn manifest(&self) -> AttestationManifest<'a> {
+    pub fn manifest(&self) -> Result<AttestationManifest<'a>, AttestationManifestError> {
         let manifest_bytes = self.raw_bytes.get(..self.manifest_size).unwrap_or(&[]);
-        parse_and_validate_owner(manifest_bytes).expect("validated during construction")
+        parse_and_validate_owner(manifest_bytes)
     }
 
     pub fn load_list(&self) -> OwnerFwLoadList<'a> {
@@ -1349,6 +1349,16 @@ mod tests {
     }
 
     #[test]
+    fn owner_policy_manifest_returns_error_for_invalid_bytes() {
+        let bytes = [0u8; OWNER_ATTESTATION_MANIFEST_FIXED_HEADER_SIZE];
+        let policy = OwnerMeasurementPolicy {
+            raw_bytes: &bytes,
+            manifest_size: bytes.len(),
+        };
+        assert!(policy.manifest().is_err());
+    }
+
+    #[test]
     fn valid_owner_measurement_policy_container() {
         let mut policy_bytes = owner_manifest(&[
             entry(
@@ -1363,7 +1373,7 @@ mod tests {
         policy_bytes.extend_from_slice(&load_list_bytes);
 
         let policy = parse_and_validate_owner_measurement_policy(&policy_bytes).unwrap();
-        assert!(policy.manifest().is_owner());
+        assert!(policy.manifest().unwrap().is_owner());
         assert_eq!(policy.load_list().entry_count(), 2);
         assert_eq!(policy.raw_bytes().len(), policy_bytes.len());
 
