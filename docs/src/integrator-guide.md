@@ -187,7 +187,7 @@ request floors for:
 |---|---|---|
 | `min_svn` | `MCU_COMPONENT_SVN_MANIFEST_MIN_SVN` | Anti-rollback for the manifest header itself. |
 | `caliptra_runtime_min_svn` | `CPTRA_CORE_RUNTIME_SVN` | Caliptra Runtime floor. ROM checks this against `FW_INFO.fw_svn` before burning. |
-| `soc_manifest_min_svn` | `CPTRA_CORE_SOC_MANIFEST_SVN` | SoC manifest / MCU Runtime floor. |
+| `soc_manifest_min_svn` | `CPTRA_CORE_SOC_MANIFEST_SVN` | SoC manifest / MCU Runtime floor. ROM checks this against `FW_INFO.soc_manifest_current_svn` and `CPTRA_CORE_SOC_MANIFEST_MAX_SVN` before burning. |
 | Per-entry `min_svn` | `SOC_IMAGE_MIN_SVN[i]` | Optional per-component SoC image floor. |
 
 ROM performs all anti-rollback and range checks described in the SVN
@@ -274,11 +274,9 @@ or Owner SoC Manifest floor. The reference runtime exposes this command through
 both the in-band MCI mailbox and OOB SPDM VDM paths and requires the runtime
 authorization flow. Caliptra Runtime requests that are zero, above 128, lower than the
 current fuse floor, or higher than the currently running Caliptra firmware SVN
-reported by `FW_INFO` are rejected. Because `FW_INFO` does not expose the running
-SoC Manifest SVN, the SoC Manifest target can enforce range, monotonicity, and
-the `CPTRA_CORE_SOC_MANIFEST_MAX_SVN` ceiling, but cannot reject a requested
-floor above the currently running image. Platforms should prefer the
-authenticated SVN-header workflow when that assurance is required.
+reported by `FW_INFO` are rejected. The SoC Manifest target enforces range,
+monotonicity, the `CPTRA_CORE_SOC_MANIFEST_MAX_SVN` ceiling, and the running
+SoC manifest SVN reported by `FW_INFO.soc_manifest_current_svn`.
 
 For Owner SoC Manifest storage, customization, and activation, see
 [Owner SoC Manifest SVN](svn.md#owner-soc-manifest-svn).

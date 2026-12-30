@@ -210,8 +210,8 @@ Per-entry constraints (validated; entry is rejected on violation):
 
 ### Caliptra runtime and SoC manifest SVN floors
 
-`FW_INFO` reports the **running** Caliptra runtime SVN (`fw_svn`) but
-not a new floor, and never exposes the SoC manifest SVN at all. So the
+`FW_INFO` reports the **running** Caliptra runtime SVN (`fw_svn`) and
+SoC manifest SVN (`soc_manifest_current_svn`) but not a new floor. So the
 authenticated header carries the requested new floors directly. The
 header does **not** carry a separate "current" SVN for these — the
 running value is taken from `FW_INFO` where available:
@@ -223,11 +223,12 @@ running value is taken from `FW_INFO` where available:
 - **SoC manifest / MCU Runtime** — these share one SVN and one fuse
   floor (`CPTRA_CORE_SOC_MANIFEST_SVN`); the MCU Runtime image is
   delivered in the SoC manifest and authenticated with its SVN.
-  `FW_INFO` exposes neither, so `soc_manifest_min_svn` is burned into
-  `CPTRA_CORE_SOC_MANIFEST_SVN` on trust. The header is authenticated as
-  part of the MCU runtime image, so the integrator is responsible for
-  not requesting a floor the running SoC manifest / MCU Runtime can't
-  satisfy.
+  MCU ROM reads `FW_INFO.soc_manifest_current_svn` (the SVN of the SoC
+  manifest that Core accepted for this boot) and
+  `CPTRA_CORE_SOC_MANIFEST_MAX_SVN`, and requires
+  `soc_manifest_min_svn` to be at most both, then burns it into
+  `CPTRA_CORE_SOC_MANIFEST_SVN`. A floor above either bound is a fatal
+  error (`ROM_SOC_MANIFEST_SVN_BURN_ERROR`) and nothing is burned.
 
 Both burns only occur when anti-rollback is enabled and the requested
 floor strictly exceeds the current fuse value.
@@ -317,7 +318,8 @@ SVN header (see
 not from `FW_INFO` — `FW_INFO` reports only the *running* SVNs, which
 cannot express a new minimum. After the runtime image is in SRAM and
 decrypted, MCU ROM processes the SVN header (in `FwBoot`), reads
-`FW_INFO` to corroborate the Caliptra runtime SVN, and burns the
+`FW_INFO` to corroborate the Caliptra runtime and SoC manifest SVNs,
+and burns the
 requested floors when anti-rollback is enabled and each floor strictly
 exceeds the current fuse value. The burned floors take effect on the
 next cold boot; this boot continues with the already-loaded fuse values
@@ -338,8 +340,9 @@ Caliptra's `update_reset` deliberately clamps its *internal* floor
 (`fw_min_svn = min(old, new_fw_svn)`) to preserve rollback, so it never
 asks for a higher floor on its own. The new floor must instead be
 declared by the (authenticated) header. MCU ROM still requires
-`caliptra_runtime_min_svn ≤ FW_INFO.fw_svn` so a header can't raise the
-floor above what the running firmware actually satisfies.
+`caliptra_runtime_min_svn ≤ FW_INFO.fw_svn` and
+`soc_manifest_min_svn ≤ FW_INFO.soc_manifest_current_svn` so a header
+can't raise a floor above what the running images actually satisfy.
 
 Note: Caliptra fuse registers are latched at cold-boot fuse-write time
 and cannot be re-written during a warm/update reset. Any OTP burn that
@@ -498,15 +501,16 @@ requested floor strictly exceeds the current fuse value.
 
 The Caliptra runtime floor gets an extra guard: MCU ROM reads `FW_INFO`
 and requires `caliptra_runtime_min_svn ≤ FW_INFO.fw_svn` before burning
-`CPTRA_CORE_RUNTIME_SVN`. The SoC manifest SVN is not exposed by
-`FW_INFO`, so `soc_manifest_min_svn` is burned on trust from the
-authenticated header. A deployer can also advance the Caliptra Runtime or SoC
+`CPTRA_CORE_RUNTIME_SVN`. Likewise, MCU ROM requires
+`soc_manifest_min_svn ≤ FW_INFO.soc_manifest_current_svn` (the SoC
+manifest that Core accepted for this boot) and
+`soc_manifest_min_svn ≤ CPTRA_CORE_SOC_MANIFEST_MAX_SVN` before burning
+`CPTRA_CORE_SOC_MANIFEST_SVN`, and fails the boot with
+`ROM_SOC_MANIFEST_SVN_BURN_ERROR` otherwise. A deployer can also advance the Caliptra Runtime or SoC
 Manifest floor independently of any header via the runtime
-`FuseIncreaseMinSvn` command. Because `FW_INFO` does not expose the running SoC
-Manifest SVN, that
-target checks `CPTRA_CORE_SOC_MANIFEST_MAX_SVN` but has no running-image
-upper-bound check; the authenticated-header flow remains preferred when such
-assurance is required.
+`FuseIncreaseMinSvn` command. That command bounds the SoC Manifest floor by
+both `CPTRA_CORE_SOC_MANIFEST_MAX_SVN` and the running SoC manifest SVN
+reported by `FW_INFO.soc_manifest_current_svn`.
 
 **Validate before burn.** Because OTP burns are irreversible, MCU ROM
 runs *all* fatal-able checks across every floor (manifest-self,

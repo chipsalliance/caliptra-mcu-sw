@@ -413,24 +413,19 @@ fn test_increase_soc_manifest_svn() -> Result<()> {
     };
     let _resp = execute_authorized_req(&mut hw, max_svn)?;
 
-    let cmd = FuseIncreaseMinSvnReq {
-        target: SvnTarget::SocManifest as u32,
-        svn: 5,
-        ..Default::default()
-    };
-    let _resp = execute_authorized_req(&mut hw, cmd)?;
-
-    let otp = hw.read_otp_memory();
-    assert_eq!(
-        linear_or_svn_from_otp(&otp, OTP_CPTRA_CORE_SOC_MANIFEST_SVN),
-        5
-    );
-    assert_eq!(linear_or_svn_from_otp(&otp, OTP_CPTRA_CORE_RUNTIME_SVN), 0);
-
+    // The default SoC manifest has SVN 0. A floor above the running SoC
+    // manifest SVN would make Core reject that manifest on the next cold
+    // boot, so every increase is rejected even though it is within the
+    // provisioned maximum.
     for cmd in [
         FuseIncreaseMinSvnReq {
             target: SvnTarget::SocManifest as u32,
-            svn: 4,
+            svn: 5,
+            ..Default::default()
+        },
+        FuseIncreaseMinSvnReq {
+            target: SvnTarget::SocManifest as u32,
+            svn: 1,
             ..Default::default()
         },
         FuseIncreaseMinSvnReq {
@@ -461,7 +456,7 @@ fn test_increase_soc_manifest_svn() -> Result<()> {
     let otp = hw.read_otp_memory();
     assert_eq!(
         linear_or_svn_from_otp(&otp, OTP_CPTRA_CORE_SOC_MANIFEST_SVN),
-        5
+        0
     );
     assert_eq!(linear_or_svn_from_otp(&otp, OTP_CPTRA_CORE_RUNTIME_SVN), 0);
 

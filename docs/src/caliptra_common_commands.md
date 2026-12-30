@@ -560,9 +560,11 @@ Increases a selected minimum SVN using command code `0x4D43_4D53` (`MCMS`).
 Unknown targets, zero, values outside the target's range, and decreases below
 the current fuse floor are invalid. The Caliptra Runtime target is additionally
 bounded by the running SVN reported by `FW_INFO`. The SoC Manifest target is
-bounded by `CPTRA_CORE_SOC_MANIFEST_MAX_SVN`. No trusted running SoC Manifest SVN is
-currently exposed, so that target cannot verify the requested floor against the
-currently running image.
+bounded by `CPTRA_CORE_SOC_MANIFEST_MAX_SVN` and by
+`FW_INFO.soc_manifest_current_svn`, the SVN of the SoC manifest accepted by
+Core, so the new floor cannot reject the running manifest on the next cold
+boot. If `FW_INFO` cannot be read in full, the request fails instead of
+skipping that check.
 
 The Owner SoC Manifest target is additionally bounded by
 `FW_INFO.owner_auth_manifest_current_svn`, the SVN accepted by Core.
