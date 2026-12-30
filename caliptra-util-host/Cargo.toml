@@ -72,6 +72,7 @@ fips204 = "0.4.6"
 hex = "0.4.3"
 getrandom = "0.2"
 hmac = "0.12"
+minicbor = { version = "0.24", features = ["std", "alloc"] }
 caliptra-mcu-mctp-vdm-common = { path = "../common/mctp-vdm" }
 caliptra-mcu-testing-common = { path = "../common/testing" }
 p384 = "0.13.0"

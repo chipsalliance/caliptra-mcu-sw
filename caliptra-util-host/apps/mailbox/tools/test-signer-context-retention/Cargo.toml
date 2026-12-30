@@ -12,7 +12,7 @@ caliptra-mcu-mbox-common.workspace = true
 caliptra-mcu-testing-common.workspace = true
 clap.workspace = true
 fips204.workspace = true
-minicbor = { version = "0.24", features = ["std", "alloc"] }
+minicbor.workspace = true
 p384.workspace = true
 sha2.workspace = true
 x509-parser.workspace = true
