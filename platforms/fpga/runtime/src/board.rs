@@ -10,6 +10,7 @@ use crate::MCU_MEMORY_MAP;
     feature = "test-mctp-capsule-loopback",
     feature = "test-mctp-capsule-loopback-warm-reset"
 ))]
+#[cfg(not(feature = "mctp-usb"))]
 use crate::MCU_STRAPS;
 use arrayvec::ArrayVec;
 #[cfg(any(feature = "flash-boot", feature = "firmware-update"))]
@@ -43,6 +44,7 @@ use caliptra_mcu_components::mctp_driver_component_static;
     feature = "test-mctp-capsule-loopback",
     feature = "test-mctp-capsule-loopback-warm-reset"
 ))]
+#[cfg(not(feature = "mctp-usb"))]
 use caliptra_mcu_components::mctp_mux_component_static;
 #[cfg(feature = "mcu-mbox-service")]
 use caliptra_mcu_components::mcu_mbox_component_static;
@@ -81,6 +83,7 @@ use capsules_core::virtualizers::virtual_flash;
 use core::ptr::addr_of;
 #[cfg(not(any(
     feature = "test-mctp-capsule-loopback",
+    feature = "test-mctp-usb-loopback",
     feature = "test-usb-stress-dev0"
 )))]
 use core::ptr::addr_of_mut;
@@ -177,6 +180,7 @@ static mut MAIN_CAP: Option<&dyn kernel::capabilities::MainLoopCapability> = Non
 // How should the kernel respond when a process faults.
 #[cfg(not(any(
     feature = "test-mctp-capsule-loopback",
+    feature = "test-mctp-usb-loopback",
     feature = "test-usb-stress-dev0"
 )))]
 const FAULT_RESPONSE: capsules_system::process_policies::PanicFaultPolicy =
@@ -579,8 +583,8 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
     });
 
     // Create PMP configuration
-    #[cfg(feature = "test-usb-stress-dev0")]
-    for (address, size) in [(0xa420_0000u32, 0x2000), (0xa430_0000u32, 0x40000)] {
+    #[cfg(any(feature = "mctp-usb", feature = "test-usb-stress-dev0"))]
+    for (address, size) in crate::usb::MMIO_REGIONS {
         platform_regions.push(PlatformRegion {
             start_addr: address as *const u8,
             size,
@@ -610,6 +614,7 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
     // initialize capabilities
     #[cfg(not(any(
         feature = "test-mctp-capsule-loopback",
+        feature = "test-mctp-usb-loopback",
         feature = "test-usb-stress-dev0"
     )))]
     let process_mgmt_cap = create_capability!(capabilities::ProcessManagementCapability);
@@ -705,7 +710,8 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         feature = "firmware-update",
         feature = "mctp-vdm-service",
         feature = "test-mctp-capsule-loopback",
-        feature = "test-mctp-capsule-loopback-warm-reset"
+        feature = "test-mctp-capsule-loopback-warm-reset",
+        feature = "test-mctp-usb-loopback"
     ))]
     // Read directly from OTP so endpoint identity does not depend on the ROM ABI.
     let mctp_endpoint_uuid = match peripherals.otp.read_idevid_manufacturer_serial_number() {
@@ -796,46 +802,87 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         feature = "firmware-update",
         feature = "mctp-vdm-service",
         feature = "test-mctp-capsule-loopback",
-        feature = "test-mctp-capsule-loopback-warm-reset"
+        feature = "test-mctp-capsule-loopback-warm-reset",
+        feature = "test-mctp-usb-loopback"
     ))]
     let mux_mctp = {
-        if MCU_STRAPS.active_i3c > 1 {
+        #[cfg(feature = "mctp-usb")]
+        {
+            caliptra_mcu_romtime::println!("[mcu-runtime] Active transport for MCTP: USB");
+            caliptra_mcu_components::mux_mctp::MCTPUsbMuxComponent::new(
+                &fpga_peripherals.usb,
+                mux_alarm,
+            )
+            .with_uuid(mctp_endpoint_uuid)
+            .finalize(caliptra_mcu_components::mctp_usb_mux_component_static!(
+                InternalTimers
+            ))
+        }
+        #[cfg(not(feature = "mctp-usb"))]
+        {
+            if MCU_STRAPS.active_i3c > 1 {
+                caliptra_mcu_romtime::println!(
+                    "[mcu-runtime] WARNING: invalid active_i3c value {}, falling back to 0",
+                    MCU_STRAPS.active_i3c
+                );
+            }
+            let active_i3c_core = if MCU_STRAPS.active_i3c == 1 {
+                &peripherals.i3c1
+            } else {
+                &peripherals.i3c
+            };
             caliptra_mcu_romtime::println!(
-                "[mcu-runtime] WARNING: invalid active_i3c value {}, falling back to 0",
+                "[mcu-runtime] Active I3C core for MCTP: {}",
                 MCU_STRAPS.active_i3c
             );
+            // MDB-only IBI as DSP0233 defines (e.g. Linux `mctp-i3c`).
+            const PENDING_READ_IBI_LEN_BYTES_MDB_ONLY: usize = 0;
+            // MDB followed by the 2-byte big-endian private-read length, for
+            // controllers that need the length in advance (e.g. Xilinx CI).
+            const PENDING_READ_IBI_LEN_BYTES_BE16: usize = 2;
+            let pending_read_ibi_len_bytes = if cfg!(feature = "i3c-mctp-mdb-only") {
+                PENDING_READ_IBI_LEN_BYTES_MDB_ONLY
+            } else {
+                PENDING_READ_IBI_LEN_BYTES_BE16
+            };
+            caliptra_mcu_components::mux_mctp::MCTPMuxComponent::new(active_i3c_core, mux_alarm)
+                .with_uuid(mctp_endpoint_uuid)
+                .with_pending_read_ibi_len_bytes(pending_read_ibi_len_bytes)
+                .finalize(mctp_mux_component_static!(InternalTimers, MCTPI3CBinding))
         }
-        let active_i3c_core = if MCU_STRAPS.active_i3c == 1 {
-            &peripherals.i3c1
-        } else {
-            &peripherals.i3c
-        };
-        caliptra_mcu_romtime::println!(
-            "[mcu-runtime] Active I3C core for MCTP: {}",
-            MCU_STRAPS.active_i3c
-        );
-        // MDB-only IBI as DSP0233 defines (e.g. Linux `mctp-i3c`).
-        const PENDING_READ_IBI_LEN_BYTES_MDB_ONLY: usize = 0;
-        // MDB followed by the 2-byte big-endian private-read length, for
-        // controllers that need the length in advance (e.g. Xilinx CI).
-        const PENDING_READ_IBI_LEN_BYTES_BE16: usize = 2;
-        let pending_read_ibi_len_bytes = if cfg!(feature = "i3c-mctp-mdb-only") {
-            PENDING_READ_IBI_LEN_BYTES_MDB_ONLY
-        } else {
-            PENDING_READ_IBI_LEN_BYTES_BE16
-        };
-        caliptra_mcu_components::mux_mctp::MCTPMuxComponent::new(active_i3c_core, mux_alarm)
-            .with_uuid(mctp_endpoint_uuid)
-            .with_pending_read_ibi_len_bytes(pending_read_ibi_len_bytes)
-            .finalize(mctp_mux_component_static!(InternalTimers, MCTPI3CBinding))
     };
+
+    #[cfg(all(
+        feature = "mctp-usb",
+        any(
+            feature = "spdm",
+            feature = "streaming-boot",
+            feature = "firmware-update",
+            feature = "mctp-vdm-service"
+        )
+    ))]
+    type ActiveMctpBinding =
+        caliptra_mcu_capsules_runtime::mctp::usb_binding::MCTPUsbBinding<'static>;
+    #[cfg(all(
+        not(feature = "mctp-usb"),
+        any(
+            feature = "spdm",
+            feature = "streaming-boot",
+            feature = "firmware-update",
+            feature = "mctp-vdm-service"
+        )
+    ))]
+    type ActiveMctpBinding =
+        caliptra_mcu_capsules_runtime::mctp::transport_binding::MCTPI3CBinding<'static>;
+
     #[cfg(any(
         feature = "spdm",
         feature = "streaming-boot",
         feature = "firmware-update",
         feature = "mctp-vdm-service",
         feature = "test-mctp-capsule-loopback",
-        feature = "test-mctp-capsule-loopback-warm-reset"
+        feature = "test-mctp-capsule-loopback-warm-reset",
+        feature = "test-mctp-usb-loopback"
     ))]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP mux initialized");
 
@@ -846,7 +893,10 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         mux_mctp,
         MessageType::Spdm,
     )
-    .finalize(mctp_driver_component_static!(InternalTimers));
+    .finalize(mctp_driver_component_static!(
+        InternalTimers,
+        ActiveMctpBinding
+    ));
     #[cfg(feature = "spdm")]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP SPDM driver component initialized");
 
@@ -857,7 +907,10 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         mux_mctp,
         MessageType::SecureSpdm,
     )
-    .finalize(mctp_driver_component_static!(InternalTimers));
+    .finalize(mctp_driver_component_static!(
+        InternalTimers,
+        ActiveMctpBinding
+    ));
     #[cfg(feature = "spdm")]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP Secure SPDM driver component initialized");
 
@@ -868,7 +921,10 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         mux_mctp,
         MessageType::Pldm,
     )
-    .finalize(mctp_driver_component_static!(InternalTimers));
+    .finalize(mctp_driver_component_static!(
+        InternalTimers,
+        ActiveMctpBinding
+    ));
     #[cfg(any(feature = "streaming-boot", feature = "firmware-update"))]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP PLDM driver component initialized");
 
@@ -879,7 +935,10 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         mux_mctp,
         MessageType::Caliptra,
     )
-    .finalize(mctp_driver_component_static!(InternalTimers));
+    .finalize(mctp_driver_component_static!(
+        InternalTimers,
+        ActiveMctpBinding
+    ));
     #[cfg(feature = "mctp-vdm-service")]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP Caliptra driver component initialized");
 
@@ -1151,11 +1210,16 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
         feature = "firmware-update",
         feature = "mctp-vdm-service",
         feature = "test-mctp-capsule-loopback",
-        feature = "test-mctp-capsule-loopback-warm-reset"
+        feature = "test-mctp-capsule-loopback-warm-reset",
+        feature = "test-mctp-usb-loopback"
     ))]
     {
+        #[cfg(feature = "test-mctp-usb-loopback")]
+        caliptra_mcu_platforms_common::tests::mctp_usb_test::test_mctp_usb_loopback(mux_mctp);
         caliptra_mcu_romtime::println!("MUX MCTP enable");
         mux_mctp.enable();
+        #[cfg(feature = "mctp-usb")]
+        caliptra_mcu_romtime::println!("MCTP over USB enabled");
     }
 
     caliptra_mcu_romtime::println!("MCU initialization complete.");
@@ -1211,6 +1275,7 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
 
     #[cfg(not(any(
         feature = "test-mctp-capsule-loopback",
+        feature = "test-mctp-usb-loopback",
         feature = "test-usb-stress-dev0"
     )))]
     kernel::process::load_processes(

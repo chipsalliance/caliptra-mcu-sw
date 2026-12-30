@@ -70,6 +70,7 @@ default-filter = """
     - test(model_emulated::test::test_new_unbooted)) |
 (package(caliptra-mcu-tests-integration) and test(test_axi_bypass)) |
 (package(caliptra-mcu-tests-integration) and test(test_fpga_usb_arch_b)) |
+(package(caliptra-mcu-tests-integration) and test(test_fpga_usb_mctp_loopback)) |
 (package(caliptra-mcu-tests-integration) and test(test_fpga_usb_stress_dev0)) |
 (package(caliptra-mcu-tests-integration) and test(test_jtag_taps)) |
 (package(caliptra-mcu-tests-integration) and test(test_bare_metal_jtag_sideload)) |
@@ -185,6 +186,21 @@ filter = "package(caliptra-mcu-tests-integration) and test(test_mctp_spdm_respon
 # validator, generating pure ML-DSA signatures and chunked transfers over I3C
 # on FPGA hardware exceeds the default 30-minute slow-timeout.
 slow-timeout = { period = "5m", terminate-after = 12 }
+
+[profile.nightly-ci-spdm-usb]
+inherits = "nightly"
+# Repeated from `nightly` for nextest releases that ignore `inherits`.
+failure-output = "immediate-final"
+fail-fast = false
+slow-timeout = { period = "5m", terminate-after = 6 }
+default-filter = """
+package(caliptra-mcu-tests-integration) and test(test_fpga_usb_mctp_spdm_responder_conformance)
+"""
+
+[profile.nightly-ci-spdm-usb.junit]
+path = "/tmp/junit-spdm-usb.xml"
+store-success-output = false
+store-failure-output = true
 
 [profile.pr-emulator]
 inherits = "emulator"
