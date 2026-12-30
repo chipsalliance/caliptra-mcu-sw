@@ -563,25 +563,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "caliptra-cfi-derive"
-version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-cfi.git?rev=767d4ef59a106aea683b883c07bd65456fb3ba#767d4ef59a106aea683b883c07bd65456fb3ba6b"
-dependencies = [
- "paste",
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "caliptra-cfi-lib"
 version = "0.1.0"
 source = "git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958#72c75dc70cde4120a9ce149d4f5cb21621399958"
-
-[[package]]
-name = "caliptra-cfi-lib"
-version = "0.1.0"
-source = "git+https://github.com/chipsalliance/caliptra-cfi.git?rev=767d4ef59a106aea683b883c07bd65456fb3ba#767d4ef59a106aea683b883c07bd65456fb3ba6b"
 
 [[package]]
 name = "caliptra-common"
@@ -590,8 +574,8 @@ dependencies = [
  "bitfield",
  "bitflags 2.13.0",
  "caliptra-api",
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-cpu",
  "caliptra-drivers",
  "caliptra-error",
@@ -640,8 +624,8 @@ dependencies = [
  "arrayvec",
  "asn1 0.13.0",
  "bitflags 2.13.0",
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-dpe-crypto",
  "caliptra-dpe-platform",
  "caliptra-dpe-response-buffer",
@@ -658,8 +642,8 @@ version = "0.1.0"
 source = "git+https://github.com/chipsalliance/caliptra-dpe?rev=f2b7121b69aa2bd05e69cee57f7a6993a07e5fef#f2b7121b69aa2bd05e69cee57f7a6993a07e5fef"
 dependencies = [
  "arrayvec",
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-dpe-response-buffer",
  "constant_time_eq 0.3.1",
  "zerocopy",
@@ -691,8 +675,8 @@ dependencies = [
  "bitflags 2.13.0",
  "caliptra-api",
  "caliptra-auth-man-types",
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-dpe",
  "caliptra-dpe-crypto",
  "caliptra-error",
@@ -905,8 +889,8 @@ dependencies = [
 name = "caliptra-image-types"
 version = "0.1.0"
 dependencies = [
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-error",
  "caliptra-lms-types",
  "memoffset 0.8.0",
@@ -921,8 +905,8 @@ name = "caliptra-image-verify"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.0",
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-drivers",
  "caliptra-image-types",
  "caliptra-registers",
@@ -945,8 +929,8 @@ dependencies = [
 name = "caliptra-lms-types"
 version = "0.1.0"
 dependencies = [
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "serde",
  "serde_derive",
  "zerocopy",
@@ -2235,8 +2219,8 @@ dependencies = [
  "boot-source-protocol",
  "caliptra-api",
  "caliptra-api-types",
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=767d4ef59a106aea683b883c07bd65456fb3ba)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=767d4ef59a106aea683b883c07bd65456fb3ba)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-drivers",
  "caliptra-mcu-config",
  "caliptra-mcu-error",
@@ -2320,8 +2304,8 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.13.0",
  "caliptra-api",
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=767d4ef59a106aea683b883c07bd65456fb3ba)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=767d4ef59a106aea683b883c07bd65456fb3ba)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-mcu-error",
  "caliptra-mcu-hw-revision",
  "caliptra-mcu-mbox-common",
@@ -2924,8 +2908,8 @@ dependencies = [
  "bitflags 2.13.0",
  "caliptra-api",
  "caliptra-auth-man-types",
- "caliptra-cfi-derive 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
- "caliptra-cfi-lib 0.1.0 (git+https://github.com/chipsalliance/caliptra-cfi.git?rev=72c75dc70cde4120a9ce149d4f5cb21621399958)",
+ "caliptra-cfi-derive",
+ "caliptra-cfi-lib",
  "caliptra-common",
  "caliptra-cpu",
  "caliptra-dpe",
