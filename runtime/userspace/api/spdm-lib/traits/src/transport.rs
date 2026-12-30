@@ -57,7 +57,7 @@ pub trait SpdmPalTransport {
     /// The response builder pads allocations to this multiple so the
     /// transport receives a correctly-sized buffer. Defaults to 1
     /// (no padding). DOE overrides to 4 (DWORD).
-    fn send_len_alignment(&self) -> usize {
+    fn frame_len_alignment(&self) -> usize {
         1
     }
 

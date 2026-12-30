@@ -112,7 +112,7 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalIoTransport for McuSp
     }
 
     fn send_len_alignment(&self) -> usize {
-        self.transport_send_len_alignment()
+        self.transport_frame_len_alignment()
     }
 
     /// Maximum SPDM payload the transport will carry in a single

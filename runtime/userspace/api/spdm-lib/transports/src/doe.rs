@@ -136,7 +136,7 @@ impl SpdmPalTransport for McuSpdmDoeTransport {
         DOE_HEADER_SIZE
     }
 
-    fn send_len_alignment(&self) -> usize {
+    fn frame_len_alignment(&self) -> usize {
         4 // DOE data objects must be DWORD-aligned
     }
 
@@ -241,7 +241,7 @@ mod tests {
         let transport = McuSpdmDoeTransport::default();
         assert!(transport.secure_message_supported());
         assert_eq!(transport.header_size(), 8);
-        assert_eq!(transport.send_len_alignment(), 4);
+        assert_eq!(transport.frame_len_alignment(), 4);
 
         for object_type in [DOE_TYPE_SPDM, DOE_TYPE_SECURE_SPDM] {
             for payload_len in [1usize, 2, 3, 4, 1019, 1020, 1021, 1023, 1024] {

@@ -152,8 +152,8 @@ impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
         unsafe { (*self.transport.get()).header_size() }
     }
 
-    pub(crate) fn transport_send_len_alignment(&self) -> usize {
-        unsafe { (*self.transport.get()).send_len_alignment() }
+    pub(crate) fn transport_frame_len_alignment(&self) -> usize {
+        unsafe { (*self.transport.get()).frame_len_alignment() }
     }
 }
 
