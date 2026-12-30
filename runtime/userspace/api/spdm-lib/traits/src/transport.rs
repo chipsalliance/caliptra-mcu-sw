@@ -52,11 +52,22 @@ pub trait SpdmPalTransport {
     /// Typical values: MCTP = 1 byte, PCIe DOE = 8 bytes.
     fn header_size(&self) -> usize;
 
-    /// Required length-alignment for outbound messages.
+    /// Bytes an SPDM Secured Message adds around a full-size SPDM message
+    /// on this transport, as defined by its DSP0277 transport binding
+    /// (excluding Random Data).
     ///
-    /// The response builder pads allocations to this multiple so the
-    /// transport receives a correctly-sized buffer. Defaults to 1
-    /// (no padding). DOE overrides to 4 (DWORD).
+    /// `DataTransferSize` excludes encryption headers and the MAC
+    /// (DSP0274), so the receive buffer reserves this on top of
+    /// [`mtu`](Self::mtu). Returns 0 if the transport does not carry
+    /// Secured Messages.
+    fn secured_message_overhead(&self) -> usize;
+
+    /// Length granularity of transport frames, in both directions.
+    ///
+    /// Outbound buffers are padded to this multiple, and the receive
+    /// buffer is rounded up to it so a padded frame is never truncated.
+    /// Defaults to 1 (no padding). DOE overrides to 4 (DWORD). Must be a
+    /// power of two.
     fn frame_len_alignment(&self) -> usize {
         1
     }

@@ -179,6 +179,11 @@ impl SpdmPalTransport for McuSpdmMctpTransport {
         MCTP_MSG_HEADER_SIZE
     }
 
+    /// Secured Messages over MCTP are not supported.
+    fn secured_message_overhead(&self) -> usize {
+        0
+    }
+
     /// Receives the next MCTP-framed SPDM request. After this call
     /// `buf[0]` is the MCTP transport header byte and
     /// `buf[1..len]` is the SPDM payload — no shifting performed.

@@ -147,6 +147,11 @@ impl<M: MeasurementProvider, S: EndorsementStorage> McuSpdmPal<M, S> {
         unsafe { (*self.transport.get()).secure_message_supported() }
     }
 
+    /// Secured Message overhead reported by the transport.
+    pub(crate) fn transport_sec_msg_overhead(&self) -> usize {
+        unsafe { (*self.transport.get()).secured_message_overhead() }
+    }
+
     /// Number of transport-framing header bytes.
     pub(crate) fn transport_header_size(&self) -> usize {
         unsafe { (*self.transport.get()).header_size() }
