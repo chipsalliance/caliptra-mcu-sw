@@ -336,7 +336,7 @@ fn handshake_session_chunked_set_certificate_is_rejected() {
             0,
             SpdmVersion::V12.to_u8(),
             ReqRespCode::ERROR.0,
-            SPDM_INVALID_REQUEST.spec_byte(),
+            SPDM_UNEXPECTED_REQUEST.spec_byte(),
             0,
         ]
     );
