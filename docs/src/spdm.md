@@ -466,8 +466,8 @@ yet, for these reasons:
   ([`codec/src/secured_message.rs`](../../runtime/userspace/api/spdm-lib/codec/src/secured_message.rs))
   implements the DOE framing, which sends no sequence number on the wire.
   The DSP0276 framing for MCTP is not implemented.
-- The emulator platform does not register the MCTP secured-SPDM kernel
-  driver (`MCTP_SECURE_SPDM_DRIVER_NUM`).
+- The emulator and FPGA platforms do not register the MCTP secured-SPDM
+  kernel driver (`MCTP_SECURE_SPDM_DRIVER_NUM`).
 
 Because of this, the MCTP responder only uses message type 0x05, and
 features that need a session are only available over DOE.

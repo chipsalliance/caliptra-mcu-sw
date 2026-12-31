@@ -142,8 +142,6 @@ pub struct MCTPDriver<'a> {
     kernel_rx_buf: TakeCell<'static, [u8]>,
     buffered_message: OptionalCell<BufferedMessage>,
     deferred_call: DeferredCall,
-    /// Driver that gets the second message type of this driver's rx state.
-    secondary: OptionalCell<&'a MCTPDriver<'a>>,
 }
 
 impl<'a> MCTPDriver<'a> {
@@ -169,12 +167,7 @@ impl<'a> MCTPDriver<'a> {
             kernel_rx_buf: TakeCell::new(rx_buf),
             buffered_message: OptionalCell::empty(),
             deferred_call: DeferredCall::new(),
-            secondary: OptionalCell::empty(),
         }
-    }
-
-    pub fn set_secondary(&self, secondary: &'a MCTPDriver<'a>) {
-        self.secondary.set(secondary);
     }
 
     fn parse_args(
@@ -648,11 +641,8 @@ impl MCTPRxClient for MCTPDriver<'_> {
         msg_len: usize,
         recv_time: u32,
     ) {
-        // A shared rx state hands its second message type to the secondary driver.
+        // The rx state only reassembles this driver's message type.
         if self.msg_type as u8 != msg_type {
-            self.secondary.map(|secondary| {
-                secondary.receive(src_eid, msg_type, msg_tag, msg_payload, msg_len, recv_time)
-            });
             return;
         }
 

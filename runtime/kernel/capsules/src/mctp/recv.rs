@@ -1,7 +1,6 @@
 // Licensed under the Apache-2.0 license
 
 use crate::mctp::base_protocol::{MCTPHeader, MessageType, MCTP_TAG_MASK, MCTP_TAG_OWNER};
-use core::cell::Cell;
 use kernel::collections::list::{ListLink, ListNode};
 use kernel::utilities::cells::{MapCell, OptionalCell, TakeCell};
 
@@ -23,10 +22,8 @@ pub trait MCTPRxClient {
 pub struct MCTPRxState<'a> {
     /// Message assembly context
     msg_terminus: MapCell<MsgTerminus>,
-    /// Message type of the client driver
+    /// Expected message types
     msg_type: MessageType,
-    /// Second message type reassembled in the same buffer, for the client's secondary driver
-    secondary_msg_type: Cell<Option<MessageType>>,
     /// Client (implements the MCTPRxClient trait)
     client: OptionalCell<&'a dyn MCTPRxClient>,
     /// Message buffer
@@ -56,7 +53,6 @@ impl<'a> MCTPRxState<'a> {
         MCTPRxState {
             msg_terminus: MapCell::empty(),
             msg_type,
-            secondary_msg_type: Cell::new(None),
             client: OptionalCell::empty(),
             msg_payload: TakeCell::new(rx_msg_buf),
             next: ListLink::empty(),
@@ -398,11 +394,6 @@ impl<'a> MCTPRxState<'a> {
         self.client.set(client);
     }
 
-    /// Also reassembles `msg_type`, which the client hands to its secondary driver.
-    pub fn set_secondary_msg_type(&self, msg_type: MessageType) {
-        self.secondary_msg_type.set(Some(msg_type));
-    }
-
     /// Checks if a message of the given type is expected to be received.
     ///
     /// # Arguments
@@ -411,7 +402,7 @@ impl<'a> MCTPRxState<'a> {
     /// # Returns
     /// True if the message type is expected, false otherwise.
     pub fn is_receive_expected(&self, msg_type: MessageType) -> bool {
-        self.msg_type == msg_type || self.secondary_msg_type.get() == Some(msg_type)
+        self.msg_type == msg_type
     }
 
     /// Checks from the received MCTP header if the next packet belongs to
