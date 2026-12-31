@@ -123,6 +123,13 @@ mod tests {
         let kernel = fake::Kernel::new();
         let alarm = fake::Alarm::new(1_000_000);
         kernel.add_driver(&alarm);
+        kernel.add_expected_syscall(ExpectedSyscall::Command {
+            driver_id: DRIVER_NUM,
+            command_id: command::TIME,
+            argument0: 0,
+            argument1: 0,
+            override_return: Some(command_return::failure(ErrorCode::NoSupport)),
+        });
 
         assert_eq!(
             AsyncAlarm::<fake::Syscalls>::get_milliseconds(),
