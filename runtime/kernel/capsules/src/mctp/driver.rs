@@ -6,7 +6,6 @@ use crate::mctp::base_protocol::{
 use crate::mctp::recv::MCTPRxClient;
 use crate::mctp::send::{MCTPSender, MCTPTxClient};
 use caliptra_mcu_romtime::println;
-use core::cell::Cell;
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
 
 use kernel::grant::{AllowRoCount, AllowRwCount, Grant, GrantKernelData, UpcallCount};
@@ -125,6 +124,13 @@ pub struct App {
     pending_tx: Option<OpContext>,
 }
 
+/// The send in flight: its app and the address of the read-only allow buffer being sent.
+#[derive(Clone, Copy)]
+struct TxSource {
+    process_id: ProcessId,
+    buffer_addr: usize,
+}
+
 pub struct MCTPDriver<'a> {
     sender: &'a dyn MCTPSender<'a>,
     apps: Grant<
@@ -133,11 +139,9 @@ pub struct MCTPDriver<'a> {
         AllowRoCount<{ ro_allow::COUNT }>,
         AllowRwCount<{ rw_allow::COUNT }>,
     >,
-    current_app: Cell<Option<ProcessId>>,
+    active_tx: OptionalCell<TxSource>,
     msg_type: MessageType,
     max_msg_size: usize,
-    /// Address of the read-only allow buffer being sent.
-    tx_src: Cell<usize>,
     kernel_rx_buf: TakeCell<'static, [u8]>,
     buffered_message: OptionalCell<BufferedMessage>,
     deferred_call: DeferredCall,
@@ -159,10 +163,9 @@ impl<'a> MCTPDriver<'a> {
         MCTPDriver {
             sender,
             apps: grant,
-            current_app: Cell::new(None),
+            active_tx: OptionalCell::empty(),
             msg_type,
             max_msg_size,
-            tx_src: Cell::new(0),
             kernel_rx_buf: TakeCell::new(rx_buf),
             buffered_message: OptionalCell::empty(),
             deferred_call: DeferredCall::new(),
@@ -212,7 +215,7 @@ impl<'a> MCTPDriver<'a> {
     ///
     /// # Returns
     /// Returns Ok(()) if the message is successfully submitted to be sent to the peer EID.
-    /// Returns NOMEM if another message of this driver is being sent.
+    /// Returns BUSY if another message of this driver is being sent.
     /// Returns SIZE if the message payload is larger than `max_msg_size`.
     fn send_msg_payload(
         &self,
@@ -223,20 +226,22 @@ impl<'a> MCTPDriver<'a> {
         msg_tag: u8,
     ) -> Result<(), ErrorCode> {
         let wpayload = kernel_data.get_readonly_processbuffer(ro_allow::MESSAGE_WRITE)?;
-        if self.current_app.get().is_some() {
-            return Err(ErrorCode::NOMEM);
+        if self.active_tx.is_some() {
+            return Err(ErrorCode::BUSY);
         }
         if wpayload.len() > self.max_msg_size {
             return Err(ErrorCode::SIZE);
         }
 
-        self.tx_src.set(wpayload.ptr() as usize);
         app.pending_tx = Some(OpContext {
             msg_tag,
             peer_eid: dest_eid,
             op_type: OpType::Tx,
         });
-        self.current_app.set(Some(process_id));
+        self.active_tx.set(TxSource {
+            process_id,
+            buffer_addr: wpayload.ptr() as usize,
+        });
         self.sender
             .send_msg(self.msg_type as u8, dest_eid, msg_tag, wpayload.len());
         Ok(())
@@ -572,8 +577,8 @@ impl SyscallDriver for MCTPDriver<'_> {
 
 impl MCTPTxClient for MCTPDriver<'_> {
     fn send_done(&self, dest_eid: u8, msg_type: u8, msg_tag: u8, result: Result<(), ErrorCode>) {
-        let process_id = match self.current_app.get() {
-            Some(process_id) => process_id,
+        let process_id = match self.active_tx.take() {
+            Some(tx) => tx.process_id,
             None => {
                 capsule_debug!("MCTP", "send_done no app waiting for send_done");
                 return;
@@ -600,17 +605,16 @@ impl MCTPTxClient for MCTPDriver<'_> {
                 )
                 .ok();
         });
-        self.current_app.set(None);
     }
 
     fn read_tx(&self, offset: usize, dst: &mut [u8]) -> Result<(), ErrorCode> {
-        let process_id = self.current_app.get().ok_or(ErrorCode::FAIL)?;
+        let tx = self.active_tx.get().ok_or(ErrorCode::FAIL)?;
         self.apps
-            .enter(process_id, |_, kernel_data| {
+            .enter(tx.process_id, |_, kernel_data| {
                 let src = kernel_data.get_readonly_processbuffer(ro_allow::MESSAGE_WRITE)?;
                 // Stop if the app allowed a different buffer mid-send. Bytes changed in
                 // place in the same buffer are not detected and go out as changed.
-                if src.ptr() as usize != self.tx_src.get() {
+                if src.ptr() as usize != tx.buffer_addr {
                     return Err(ErrorCode::FAIL);
                 }
                 src.enter(|src| {
