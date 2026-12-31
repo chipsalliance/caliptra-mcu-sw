@@ -298,6 +298,7 @@ mod test {
 
     fn run_ekp_report_test(
         set_perma: bool,
+        ekp_allowed: bool,
         algo: EndorsementAlgorithm,
     ) -> (Vec<u8>, [u8; 32], Vec<u8>) {
         let _lock = TEST_LOCK.lock().unwrap();
@@ -335,6 +336,7 @@ mod test {
         let req = GetOcpLockEpochKeyReportReq {
             nonce,
             sek_state: sek_state as u16,
+            ekp_allowed: ekp_allowed as u8,
             algorithm: algo,
             ..Default::default()
         };
@@ -353,12 +355,12 @@ mod test {
             EndorsementAlgorithm::ECDSA_384,
             EndorsementAlgorithm::MLDSA_87,
         ] {
-            let (data, nonce, dpe_cert_der) = run_ekp_report_test(true, algo);
+            let (data, nonce, dpe_cert_der) = run_ekp_report_test(true, true, algo);
             let report = parse_ekp_report(&data);
             verify_ekp_report(
                 &report,
                 &nonce,
-                false,
+                true,
                 8,
                 0,
                 4,
@@ -376,7 +378,7 @@ mod test {
             EndorsementAlgorithm::ECDSA_384,
             EndorsementAlgorithm::MLDSA_87,
         ] {
-            let (data, nonce, dpe_cert_der) = run_ekp_report_test(false, algo);
+            let (data, nonce, dpe_cert_der) = run_ekp_report_test(false, false, algo);
             let report = parse_ekp_report(&data);
             verify_ekp_report(
                 &report,
@@ -390,6 +392,52 @@ mod test {
                 algo,
                 &dpe_cert_der,
             );
+        }
+    }
+
+    /// `ekp_allowed` is 0 or 1; any other value is a malformed request and no report is built.
+    #[test]
+    fn test_ekp_attested_report_rejects_invalid_ekp_allowed() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let otp = setup_ekp_test_otp(false);
+
+        let mut hw = start_runtime_hw_model(TestParams {
+            otp_memory: Some(otp),
+            rom_only: false,
+            ocp_lock_en: true,
+            feature: Some("test-ekp"),
+            rom_feature: Some("ocp-lock"),
+            ..Default::default()
+        });
+        hw.step_until(|hw| {
+            hw.mci_boot_milestones()
+                .contains(McuBootMilestones::FIRMWARE_MAILBOX_READY)
+        });
+
+        let algorithm = EndorsementAlgorithm::ECDSA_384;
+        hw.mailbox_execute_req(DpeSignerContextCertReq {
+            algorithm,
+            ..Default::default()
+        })
+        .expect("DPE signer context cert request failed");
+
+        let request = |ekp_allowed: u8| GetOcpLockEpochKeyReportReq {
+            nonce: [0xAAu8; 32],
+            sek_state: SekState::Programmed as u16,
+            ekp_allowed,
+            algorithm,
+            ..Default::default()
+        };
+        for invalid in [2u8, 0x7F, 0xFF] {
+            assert!(
+                hw.mailbox_execute_req(request(invalid)).is_err(),
+                "ekp_allowed = {invalid} should be rejected"
+            );
+        }
+        // The same request is answered once the value is valid, so it was the value that failed.
+        for valid in [0u8, 1] {
+            hw.mailbox_execute_req(request(valid))
+                .unwrap_or_else(|e| panic!("ekp_allowed = {valid} should be accepted: {e}"));
         }
     }
 }

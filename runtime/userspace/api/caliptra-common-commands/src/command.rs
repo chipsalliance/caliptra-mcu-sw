@@ -126,7 +126,8 @@ struct WireAuthSetCertChainPayload {
 struct OcpLockEpochKeyReportPayload {
     nonce: [u8; 32],
     sek_state: U16,
-    _reserved: U16,
+    ekp_allowed: u8,
+    _reserved: u8,
     algorithm: U32,
 }
 
@@ -515,9 +516,21 @@ where
                 .map_err(|_| CaliptraCompletionCode::InvalidPayloadSize)?;
             let sek_state = SekState::try_from(payload.sek_state.get())
                 .map_err(|_| CaliptraCompletionCode::InvalidParameter)?;
+            let ekp_allowed = match payload.ekp_allowed {
+                0 => false,
+                1 => true,
+                _ => return Err(CaliptraCompletionCode::InvalidParameter),
+            };
             let algorithm = EndorsementAlgorithm(payload.algorithm.get());
             let len = commands
-                .get_ocp_lock_epoch_key_report(alloc, &payload.nonce, sek_state, algorithm, output)
+                .get_ocp_lock_epoch_key_report(
+                    alloc,
+                    &payload.nonce,
+                    sek_state,
+                    ekp_allowed,
+                    algorithm,
+                    output,
+                )
                 .await?;
             Ok(CommandResponse::Data(len))
         }

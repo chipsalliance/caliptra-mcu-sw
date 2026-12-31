@@ -90,10 +90,6 @@ impl HekSeedState {
 
 pub trait RuntimeConfig: Send + Sync {
     fn endorsement_cert_serial_number(&self) -> &[u8; 20];
-
-    fn ekp_mode_active(&self) -> bool {
-        false
-    }
 }
 
 async fn execute_mailbox_cmd(
@@ -607,6 +603,7 @@ impl<'a> OcpLock<'a> {
         &self,
         nonce: &[u8; 32],
         sek_state: SekState,
+        ekp_allowed: bool,
         signer: &S,
         report_buf: &mut [u8],
     ) -> CaliptraApiResult<usize> {
@@ -630,8 +627,6 @@ impl<'a> OcpLock<'a> {
             .iter()
             .filter(|&state| matches!(state, HekSeedState::Programmed | HekSeedState::Unused))
             .count();
-
-        let ekp_allowed = self.config.ekp_mode_active();
 
         let evidence = EkpEvidence {
             nonce,

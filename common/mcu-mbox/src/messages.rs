@@ -2804,7 +2804,10 @@ pub struct GetOcpLockEpochKeyReportReq {
     pub nonce: [u8; 32],
     /// SEK state (0=Unused, 1=Programmed, 2=Sanitized)
     pub sek_state: u16,
-    pub reserved: u16,
+    /// Value of the Epoch Key Purge table `ekp_allowed` column, owned by the
+    /// storage firmware (0=false, 1=true; any other value is rejected).
+    pub ekp_allowed: u8,
+    pub reserved: u8,
     pub algorithm: EndorsementAlgorithm,
 }
 impl Default for GetOcpLockEpochKeyReportReq {
@@ -2814,6 +2817,7 @@ impl Default for GetOcpLockEpochKeyReportReq {
             subcommand: CommandId::MC_GET_OCP_LOCK_EPOCH_KEY_REPORT.0,
             nonce: [0u8; 32],
             sek_state: 0,
+            ekp_allowed: 0,
             reserved: 0,
             algorithm: EndorsementAlgorithm::default(),
         }
@@ -3542,6 +3546,28 @@ mod tests {
         assert_eq!(u32::from(HekSeedSlot::LockHekProd0), 0);
         assert_eq!(u32::from(HekSeedSlot::LockHekProd7), 7);
         assert!(HekSeedSlot::try_from(8).is_err());
+    }
+
+    /// `ekp_allowed` takes the first byte of what was a reserved u16, so the request keeps its size
+    /// and every other field keeps its offset.
+    #[test]
+    fn test_get_ocp_lock_epoch_key_report_req_layout() {
+        use core::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<GetOcpLockEpochKeyReportReq>(), 48);
+        assert_eq!(offset_of!(GetOcpLockEpochKeyReportReq, nonce), 8);
+        assert_eq!(offset_of!(GetOcpLockEpochKeyReportReq, sek_state), 40);
+        assert_eq!(offset_of!(GetOcpLockEpochKeyReportReq, ekp_allowed), 42);
+        assert_eq!(offset_of!(GetOcpLockEpochKeyReportReq, reserved), 43);
+        assert_eq!(offset_of!(GetOcpLockEpochKeyReportReq, algorithm), 44);
+
+        // A caller that leaves the two bytes zero, as before, asks for `ekp_allowed` = false.
+        assert_eq!(GetOcpLockEpochKeyReportReq::default().ekp_allowed, 0);
+        let req = GetOcpLockEpochKeyReportReq {
+            ekp_allowed: 1,
+            ..Default::default()
+        };
+        assert_eq!(req.as_bytes()[42..44], [1, 0]);
     }
 
     #[test]
