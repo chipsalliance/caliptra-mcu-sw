@@ -15,7 +15,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::vec::Vec;
 
-// TX_MUTEX is shared by every test in this binary.
+// The send locks are shared by every test in this binary.
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const REQUEST: [u8; 6] = [0x01, 0x80, 0x05, 0x15, 0xaa, 0xaa];

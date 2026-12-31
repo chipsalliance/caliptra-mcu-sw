@@ -9,7 +9,11 @@ use core::marker::PhantomData;
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 
 // One send lock per MCTP driver: all sends on a driver share its allow and upcall slots.
-static TX_MUTEX: [Mutex<CriticalSectionRawMutex, ()>; 4] = [const { Mutex::new(()) }; 4];
+type TxMutex = Mutex<CriticalSectionRawMutex, ()>;
+static SPDM_TX_MUTEX: TxMutex = Mutex::new(());
+static SECURE_SPDM_TX_MUTEX: TxMutex = Mutex::new(());
+static PLDM_TX_MUTEX: TxMutex = Mutex::new(());
+static CALIPTRA_TX_MUTEX: TxMutex = Mutex::new(());
 
 type EndpointId = u8;
 type Tag = u8;
@@ -112,7 +116,7 @@ impl<S: Syscalls> Mctp<S> {
         if resp.is_empty() || resp.len() > max_size {
             Err(ErrorCode::Invalid)?;
         }
-        let _tx = self.tx_mutex()?.lock().await;
+        let _tx_guard = self.tx_mutex()?.lock().await;
 
         let ro_sub = share::scope::<(), _, _>(|_handle| {
             let mut ro_sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
@@ -163,7 +167,7 @@ impl<S: Syscalls> Mctp<S> {
         if req.is_empty() || req.len() > max_size {
             Err(ErrorCode::Invalid)?;
         }
-        let _tx = self.tx_mutex()?.lock().await;
+        let _tx_guard = self.tx_mutex()?.lock().await;
 
         let (result, _, info) = share::scope::<(), _, _>(|_handle| {
             let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
@@ -256,12 +260,12 @@ impl<S: Syscalls> Mctp<S> {
     }
 
     /// This driver's send lock, shared by every `Mctp` handle in the app.
-    fn tx_mutex(&self) -> Result<&'static Mutex<CriticalSectionRawMutex, ()>, ErrorCode> {
+    fn tx_mutex(&self) -> Result<&'static TxMutex, ErrorCode> {
         match self.driver_num {
-            driver_num::MCTP_SPDM => Ok(&TX_MUTEX[0]),
-            driver_num::MCTP_SECURE => Ok(&TX_MUTEX[1]),
-            driver_num::MCTP_PLDM => Ok(&TX_MUTEX[2]),
-            driver_num::MCTP_CALIPTRA => Ok(&TX_MUTEX[3]),
+            driver_num::MCTP_SPDM => Ok(&SPDM_TX_MUTEX),
+            driver_num::MCTP_SECURE => Ok(&SECURE_SPDM_TX_MUTEX),
+            driver_num::MCTP_PLDM => Ok(&PLDM_TX_MUTEX),
+            driver_num::MCTP_CALIPTRA => Ok(&CALIPTRA_TX_MUTEX),
             _ => Err(ErrorCode::Invalid),
         }
     }
