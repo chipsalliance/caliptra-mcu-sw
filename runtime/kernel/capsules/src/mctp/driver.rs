@@ -13,7 +13,6 @@ use kernel::grant::{AllowRoCount, AllowRwCount, Grant, GrantKernelData, UpcallCo
 use kernel::processbuffer::{ReadableProcessBuffer, WriteableProcessBuffer};
 use kernel::syscall::{CommandReturn, SyscallDriver};
 use kernel::utilities::cells::{OptionalCell, TakeCell};
-use kernel::utilities::leasable_buffer::SubSliceMut;
 use kernel::{ErrorCode, ProcessId};
 
 pub const MCTP_MAX_MESSAGE_SIZE: usize = 1024;
@@ -239,7 +238,7 @@ impl<'a> MCTPDriver<'a> {
         });
         self.current_app.set(Some(process_id));
         self.sender
-            .send_msg_from_client(self.msg_type as u8, dest_eid, msg_tag, wpayload.len());
+            .send_msg(self.msg_type as u8, dest_eid, msg_tag, wpayload.len());
         Ok(())
     }
 
@@ -572,14 +571,7 @@ impl SyscallDriver for MCTPDriver<'_> {
 }
 
 impl MCTPTxClient for MCTPDriver<'_> {
-    fn send_done(
-        &self,
-        dest_eid: u8,
-        msg_type: u8,
-        msg_tag: u8,
-        result: Result<(), ErrorCode>,
-        _msg_payload: SubSliceMut<'static, u8>,
-    ) {
+    fn send_done(&self, dest_eid: u8, msg_type: u8, msg_tag: u8, result: Result<(), ErrorCode>) {
         let process_id = match self.current_app.get() {
             Some(process_id) => process_id,
             None => {

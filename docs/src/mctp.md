@@ -385,7 +385,6 @@ pub struct VirtualMCTPDriver {
     apps : Grant<App, 2 /*upcalls*/, 1 /*allowro*/, 1/*allow_rw*/>,
     app_id: Cell<Option<ProcessID>>,
     msg_types: [u8],
-    kernel_msg_buffer: MapCell<SubSliceMut<'static, u8>>,
 }
 ```
 ### MCTP Send state
@@ -397,8 +396,8 @@ pub trait MCTPSender {
     /// In this case it is MCTPTxState which is instantiated at the time of
     fn set_client(&self, client: &dyn MCTPTxClient);
 
-    /// Sends the message to the MCTP kernel stack.
-    fn send_msg(&self, dest_eid: u8, msg_tag: u8, msg_payload: SubSliceMut<'static, u8>) -> Result<(), SubSliceMut<'static, u8>>;
+    /// Sends a `len`-byte message that the client copies in packet by packet with `read_tx`.
+    fn send_msg(&self, msg_type: u8, dest_eid: u8, msg_tag: u8, len: usize);
 }
 
 /// This is the trait implemented by VirtualMCTPDriver instance to get notified after
@@ -406,7 +405,10 @@ pub trait MCTPSender {
 /// The 'send_done' function in this trait is invoked after the MCTPSender
 /// has completed sending the requested message.
 pub trait MCTPTxClient {
-    fn send_done(&self, msg_tag: Option<u8>, result: Result<(), ErrorCode>, msg_payload: SubSliceMut<'static, u8> )
+    fn send_done(&self, dest_eid: u8, msg_type: u8, msg_tag: u8, result: Result<(), ErrorCode>);
+
+    /// Copies bytes `offset..offset + dst.len()` of the message being sent into `dst`.
+    fn read_tx(&self, offset: usize, dst: &mut [u8]) -> Result<(), ErrorCode>;
 }
 
 pub struct MCTPTxState<M:MCTPTransportBinding> {
@@ -416,8 +418,6 @@ pub struct MCTPTxState<M:MCTPTransportBinding> {
     client: OptionalCell<&dyn MCTPTxClient>,
     /// next MCTPTxState node in the list
     next: ListLink<MCTPTxState<M: MCTPTransportBinding>>,
-    /// The message buffer is set by the virtual MCTP driver when it issues the Tx request.
-    msg_payload: MapCell<SubSliceMut<'static, u8>>,
 }
 ```
 

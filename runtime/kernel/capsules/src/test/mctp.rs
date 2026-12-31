@@ -51,25 +51,21 @@ impl<'a> MockMctp<'a> {
     fn prepare_send_data(&self, msg_len: usize) {
         assert!(self.mctp_msg_buf.map(|buf| buf.len()).unwrap() >= msg_len);
         self.mctp_msg_buf.map(|buf| {
-            buf.reset();
             buf[0] = MCTP_TEST_MSG_TYPE;
             for i in 1..msg_len {
                 buf[i] = i as u8;
             }
-            buf.slice(0..msg_len)
         });
     }
 
     pub fn run_send_loopback_test(&self) {
         self.prepare_send_data(TEST_MSG_LEN_ARR[self.cur_idx.get()]);
-        self.mctp_sender
-            .send_msg(
-                self.msg_type as u8,
-                MCTP_TEST_REMOTE_EID,
-                MCTP_TAG_OWNER,
-                self.mctp_msg_buf.take().unwrap(),
-            )
-            .unwrap();
+        self.mctp_sender.send_msg(
+            self.msg_type as u8,
+            MCTP_TEST_REMOTE_EID,
+            MCTP_TAG_OWNER,
+            TEST_MSG_LEN_ARR[self.cur_idx.get()],
+        );
     }
 }
 
@@ -117,32 +113,32 @@ impl MCTPRxClient for MockMctp<'_> {
         } else {
             self.cur_idx.set(self.cur_idx.get() + 1);
             self.prepare_send_data(TEST_MSG_LEN_ARR[self.cur_idx.get()]);
-            self.mctp_sender
-                .send_msg(
-                    self.msg_type as u8,
-                    MCTP_TEST_REMOTE_EID,
-                    MCTP_TAG_OWNER,
-                    self.mctp_msg_buf.take().unwrap(),
-                )
-                .unwrap();
+            self.mctp_sender.send_msg(
+                self.msg_type as u8,
+                MCTP_TEST_REMOTE_EID,
+                MCTP_TAG_OWNER,
+                TEST_MSG_LEN_ARR[self.cur_idx.get()],
+            );
         }
     }
 }
 
 impl MCTPTxClient for MockMctp<'_> {
-    fn send_done(
-        &self,
-        dest_eid: u8,
-        msg_type: u8,
-        msg_tag: u8,
-        result: Result<(), ErrorCode>,
-        mut msg_payload: SubSliceMut<'static, u8>,
-    ) {
+    fn send_done(&self, dest_eid: u8, msg_type: u8, msg_tag: u8, result: Result<(), ErrorCode>) {
         assert!(result == Ok(()));
         assert!(dest_eid == MCTP_TEST_REMOTE_EID);
         assert!(msg_type == self.msg_type as u8);
         self.msg_tag.set(msg_tag & MCTP_TAG_MASK);
-        msg_payload.reset();
-        self.mctp_msg_buf.replace(msg_payload);
+    }
+
+    fn read_tx(&self, offset: usize, dst: &mut [u8]) -> Result<(), ErrorCode> {
+        self.mctp_msg_buf.map_or(Err(ErrorCode::FAIL), |buf| {
+            let src = buf
+                .as_slice()
+                .get(offset..offset + dst.len())
+                .ok_or(ErrorCode::FAIL)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        })
     }
 }
