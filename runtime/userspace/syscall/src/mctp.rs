@@ -151,6 +151,7 @@ impl<S: Syscalls> Mctp<S> {
     /// Send the MCTP request to the destination EID
     /// The function returns the message tag assigned to the request by the MCTP Capsule.
     /// This tag will be used in the `receive_response` call to receive the corresponding response.
+    ///
     /// Waits for other sends on this driver in this app. Dropping the future while the
     /// send is in flight panics in `TockSubscribe`.
     ///

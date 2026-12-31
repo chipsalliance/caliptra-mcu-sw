@@ -1175,7 +1175,7 @@ mod test {
     use crate::firmware_device::fd_internal::FdReqState;
     use crate::firmware_device::fd_ops::FdOps;
 
-    // The MCTP_PLDM send lock is static, so every pldm-lib test that sends on it takes this lock.
+    // The MCTP_PLDM send lock is static, so each test with a fake MCTP_PLDM driver takes this lock.
     static MCTP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Minimal mock FdOps for testing.
