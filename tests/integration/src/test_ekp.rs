@@ -300,8 +300,31 @@ mod test {
         set_perma: bool,
         algo: EndorsementAlgorithm,
     ) -> (Vec<u8>, [u8; 32], Vec<u8>) {
+        run_ekp_report_test_with_otp(setup_ekp_test_otp(set_perma), algo)
+    }
+
+    /// OTP with the given HEK slots, `(slot, sanitized)`; the other slots stay unused.
+    fn otp_with_hek_slots(slots: &[(usize, bool)]) -> Vec<u8> {
+        let slots: Vec<(usize, bool, bool)> =
+            slots.iter().map(|&(s, san)| (s, san, false)).collect();
+        otp_with_corrupted_hek_slots(&slots)
+    }
+
+    /// OTP with the given HEK slots, `(slot, sanitized, corrupted)`; the other slots stay unused.
+    /// A corrupted slot has a digest that does not match its content.
+    fn otp_with_corrupted_hek_slots(slots: &[(usize, bool, bool)]) -> Vec<u8> {
+        let mut otp = vec![0u8; 4096];
+        for &(slot, sanitized, corrupted) in slots {
+            crate::test_hek::test::setup_otp_hek(&mut otp, slot, sanitized, corrupted);
+        }
+        otp
+    }
+
+    fn run_ekp_report_test_with_otp(
+        otp: Vec<u8>,
+        algo: EndorsementAlgorithm,
+    ) -> (Vec<u8>, [u8; 32], Vec<u8>) {
         let _lock = TEST_LOCK.lock().unwrap();
-        let otp = setup_ekp_test_otp(set_perma);
 
         let mut hw = start_runtime_hw_model(TestParams {
             otp_memory: Some(otp),
@@ -363,7 +386,7 @@ mod test {
                 0,
                 4,
                 1,
-                &[4, 4, 4, 4, 4, 4, 4, 4],
+                &[3, 1, 0, 3, 1, 0, 0, 1],
                 algo,
                 &dpe_cert_der,
             );
@@ -383,13 +406,131 @@ mod test {
                 &nonce,
                 false,
                 8,
-                6,
+                3,
                 1,
                 1,
-                &[5, 1, 0, 5, 1, 0, 0, 1],
+                &[3, 1, 0, 3, 1, 0, 0, 1],
                 algo,
                 &dpe_cert_der,
             );
         }
+    }
+
+    /// The report is available in every HEK state, including before any HEK is programmed.
+    #[test]
+    fn test_ekp_attested_report_without_a_programmed_hek() {
+        for algo in [
+            EndorsementAlgorithm::ECDSA_384,
+            EndorsementAlgorithm::MLDSA_87,
+        ] {
+            let (data, nonce, dpe_cert_der) =
+                run_ekp_report_test_with_otp(otp_with_hek_slots(&[]), algo);
+            let report = parse_ekp_report(&data);
+            // max 8, remaining 8 (nothing programmed), HEK_UNUSED, every slot UNUSED.
+            verify_ekp_report(
+                &report,
+                &nonce,
+                false,
+                8,
+                8,
+                0,
+                1,
+                &[0; 8],
+                algo,
+                &dpe_cert_der,
+            );
+        }
+    }
+
+    #[test]
+    fn test_ekp_attested_report_with_all_hek_slots_sanitized() {
+        let all: Vec<(usize, bool)> = (0..8).map(|slot| (slot, true)).collect();
+        let (data, nonce, dpe_cert_der) =
+            run_ekp_report_test_with_otp(otp_with_hek_slots(&all), EndorsementAlgorithm::ECDSA_384);
+        let report = parse_ekp_report(&data);
+        // No slot left, HEK_SANITIZED, every slot SANITIZED.
+        verify_ekp_report(
+            &report,
+            &nonce,
+            false,
+            8,
+            0,
+            5,
+            1,
+            &[3; 8],
+            EndorsementAlgorithm::ECDSA_384,
+            &dpe_cert_der,
+        );
+    }
+
+    #[test]
+    fn test_ekp_attested_report_with_one_programmed_hek() {
+        let (data, nonce, dpe_cert_der) = run_ekp_report_test_with_otp(
+            otp_with_hek_slots(&[(0, false)]),
+            EndorsementAlgorithm::ECDSA_384,
+        );
+        let report = parse_ekp_report(&data);
+        // The first slot is in use, so the maximum minus one remains.
+        verify_ekp_report(
+            &report,
+            &nonce,
+            false,
+            8,
+            7,
+            1,
+            1,
+            &[1, 0, 0, 0, 0, 0, 0, 0],
+            EndorsementAlgorithm::ECDSA_384,
+            &dpe_cert_der,
+        );
+    }
+
+    /// A programmed slot whose digest does not match is PROGRAMMED_CORRUPTED (2) in the list, and it
+    /// is not a slot that is still available.
+    #[test]
+    fn test_ekp_attested_report_with_a_corrupted_programmed_slot() {
+        let (data, nonce, dpe_cert_der) = run_ekp_report_test_with_otp(
+            otp_with_corrupted_hek_slots(&[(0, false, false), (1, false, true)]),
+            EndorsementAlgorithm::ECDSA_384,
+        );
+        let report = parse_ekp_report(&data);
+        // Slot 0 is the HEK in use; slot 1 is damaged and not unused, so 6 remain.
+        verify_ekp_report(
+            &report,
+            &nonce,
+            false,
+            8,
+            6,
+            1,
+            1,
+            &[1, 2, 0, 0, 0, 0, 0, 0],
+            EndorsementAlgorithm::ECDSA_384,
+            &dpe_cert_der,
+        );
+    }
+
+    /// A sanitized slot with a corrupted digest is SANITIZED_CORRUPTED (4) in the list, and the last
+    /// such slot is the state of the HEK.
+    #[test]
+    fn test_ekp_attested_report_with_a_corrupted_sanitized_slot() {
+        let all: Vec<(usize, bool, bool)> = (0..8).map(|slot| (slot, true, slot == 7)).collect();
+        let (data, nonce, dpe_cert_der) = run_ekp_report_test_with_otp(
+            otp_with_corrupted_hek_slots(&all),
+            EndorsementAlgorithm::ECDSA_384,
+        );
+        let report = parse_ekp_report(&data);
+        // No slot left; HEK_SANITIZED_CORRUPTED (7).
+        verify_ekp_report(
+            &report,
+            &nonce,
+            false,
+            8,
+            0,
+            7,
+            1,
+            &[3, 3, 3, 3, 3, 3, 3, 4],
+            EndorsementAlgorithm::ECDSA_384,
+            &dpe_cert_der,
+        );
     }
 }

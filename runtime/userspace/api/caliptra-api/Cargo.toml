@@ -16,6 +16,7 @@ caliptra-mcu-flash-image = { workspace = true, optional = true }
 caliptra-mcu-libtock_alarm = { workspace = true, optional = true }
 caliptra-mcu-libtock_console = { workspace = true, optional = true }
 caliptra-mcu-libtockasync = { workspace = true, optional = true }
+caliptra-mcu-otp-digest = { workspace = true, optional = true }
 caliptra-mcu-pldm-common = { workspace = true, optional = true }
 caliptra-mcu-pldm-lib = { workspace = true, optional = true }
 caliptra-mcu-scratch-alloc = { workspace = true, optional = true }
@@ -55,6 +56,7 @@ mailbox-io = [
 ]
 ocp-lock = [
     "mailbox-io",
+    "dep:caliptra-mcu-otp-digest",
     "dep:caliptra-ocp-eat",
     "dep:const-oid",
     "dep:der",

@@ -215,23 +215,37 @@ impl Otp {
                 }
             }
             #[cfg(feature = "ocp-lock")]
-            hek if self.is_hek_slot(hek) => {
-                let ocp = match self.ocp_lock_ctx.as_ref() {
-                    Some(ctrl) => ctrl.state,
-                    None => return CommandReturn::failure(ErrorCode::NOSUPPORT),
-                };
+            hek if self.is_hek_slot_readable(hek) => {
                 // TODO: investigate using a cache instead of the actual fuses to reduce wear and
                 // increase performance
                 let hek_num_words = fuses::CPTRA_SS_LOCK_HEK_PROD_0_BYTE_SIZE / 4;
                 if app.reg_index >= hek_num_words as u32 {
                     return CommandReturn::failure(ErrorCode::INVAL);
                 }
-                let offset = match self.hek_offset(ocp, hek) {
+                let offset = match self.read_hek_offset(hek) {
                     Ok(offset) => offset,
                     Err(e) => {
                         return CommandReturn::failure(e);
                     }
                 };
+
+                // A HEK partition has mixed access granules: the seed (words 0 to 7) is read with
+                // 32-bit reads, but the digest and the ZER marker (words 8 to 11) sit in 64-bit
+                // granules. A 32-bit read of the upper half of a 64-bit granule returns the lower
+                // half again, so those words are read as a 64-bit granule and split.
+                const HEK_FIRST_64BIT_WORD: usize = 8;
+                let word_index = app.reg_index as usize;
+                if word_index >= HEK_FIRST_64BIT_WORD {
+                    let granule_byte_addr = offset + (word_index & !1usize) * 4;
+                    return match self.driver.read_dword(granule_byte_addr / 8) {
+                        Ok(granule) => CommandReturn::success_u32(if word_index & 1 == 0 {
+                            granule as u32
+                        } else {
+                            (granule >> 32) as u32
+                        }),
+                        Err(_) => CommandReturn::failure(ErrorCode::FAIL),
+                    };
+                }
 
                 let word_offset = offset / 4 + app.reg_index as usize;
                 match self.driver.read_word(word_offset) {
@@ -629,6 +643,25 @@ impl Otp {
             Some(ctrl) => self.valid_hek_slot(ctrl.state, slot),
             None => false,
         }
+    }
+
+    /// Whether `slot` (1-based) is one of the HEK slots the OTP layout provides, whether or not the
+    /// ROM found a slot to use. Reading does not depend on the ROM's handoff: it reports
+    /// `total_slots = 0` when no slot is programmed, but the slots can still be read, and the EKP
+    /// attested report has to describe them (unused, sanitized or corrupted) in that state too.
+    /// Programming, sanitizing and rotating a HEK still require `slot <= total_slots`.
+    #[cfg(feature = "ocp-lock")]
+    fn is_hek_slot_readable(&self, slot: u32) -> bool {
+        self.ocp_lock_ctx.is_some() && slot >= 1 && slot as usize <= reg::LOCK_HEK_PROD_ALL.len()
+    }
+
+    #[cfg(feature = "ocp-lock")]
+    fn read_hek_offset(&self, slot: u32) -> Result<usize, ErrorCode> {
+        let ocp_lock_ctx = self.ocp_lock_ctx.as_ref().ok_or(ErrorCode::NOSUPPORT)?;
+        ocp_lock_ctx
+            .platform
+            .get_hek_slot_offset((slot - 1) as usize)
+            .map_err(|_| ErrorCode::FAIL)
     }
 
     #[cfg(feature = "ocp-lock")]

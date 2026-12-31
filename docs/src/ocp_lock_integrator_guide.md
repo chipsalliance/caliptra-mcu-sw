@@ -395,11 +395,11 @@ The evidence payload is formatted as a CBOR Map (`TCG EKP Feature Set Evidence`,
 | `1` | `version` | Text | `"1.00"` |
 | `2` | `nonce` | Bytes | 32-byte freshness nonce from requester |
 | `3` | `ekp_allowed` | Bool | Value from `RuntimeConfig::ekp_mode_active()` |
-| `4` | `max_hek_sanitizations` | Uint | Total HEK slots in OTP (`total_slots`) |
-| `5` | `remaining_hek_sanitizations`| Uint | Count of slots in `Programmed` or `Unused` state |
-| `6` | `hek_state` | Uint | Active HEK seed state (`HekSeedState`) |
+| `4` | `max_hek_sanitizations` | Uint | Number of HEK slots the OTP layout provides (8) |
+| `5` | `remaining_hek_sanitizations`| Uint | Count of slots still `Unused`, read from the OTP when the report is built (0 for a permanent HEK) |
+| `6` | `hek_state` | Uint | HEK state (`HekSeedState`) from the OTP slots as they are now. A HEK programmed or sanitized after boot is reported as pending reset. |
 | `7` | `sek_state` | Uint | Supplied Storage Encryption Key (SEK) state |
-| `8` | `hek_state_list` | Array | Array of states (`HekSeedState`) for all slots |
+| `8` | `hek_state_list` | Array | One entry per slot with the TCG EKP `HEK_State_List` values (0 unused, 1 programmed, 2 programmed corrupted, 3 sanitized, 4 sanitized corrupted), not the `HekSeedState` numbering |
 
 The CBOR evidence is wrapped in a standard COSE `Sig_Structure`, signed with SHA-384 using `CaliptraDpeSigner` (label `b"MCU EKP Attestation"`), and encapsulated in a standard `COSE_Sign1` structure.
 
