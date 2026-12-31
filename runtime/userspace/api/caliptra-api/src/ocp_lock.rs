@@ -26,14 +26,18 @@ use caliptra_ocp_eat::CborEncoder;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use const_oid::db::rfc5912::ECDSA_WITH_SHA_384;
-use der::asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, UintRef};
+use der::asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, UintRef, UtcTime};
 use der::{AnyRef, Sequence, ValueOrd};
 use spki::{AlgorithmIdentifier, SubjectPublicKeyInfo};
 
+mod issuer;
 mod x509;
 
+pub use issuer::{EndorsementIssuer, ISSUER_KEY_ID_LEN, MAX_ISSUER_NAME_DER_LEN};
+
 /// Largest `cert_buf` length `get_hpke_public_key_x509` uses when ML-DSA-87 signs in place: the
-/// longest TBS it accepts, the signature headers, the DPE staging and the digest.
+/// longest TBS it accepts (with the longest issuer name), the signature headers, the DPE staging
+/// and the digest.
 pub const ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN: usize = x509::IN_PLACE_SIGN_LEN;
 
 const SHA384_HASH_SIZE: usize = 48;
@@ -256,7 +260,7 @@ pub struct AttributeTypeAndValue<'a> {
 
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct Validity {
-    pub not_before: GeneralizedTime,
+    pub not_before: UtcTime,
     pub not_after: GeneralizedTime,
 }
 
@@ -276,7 +280,7 @@ pub struct TbsCertificate<'a> {
         constructed = "true",
         optional = "true"
     )]
-    pub extensions: Option<[Extension<'a>; 3]>,
+    pub extensions: Option<[Extension<'a>; 4]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
@@ -291,6 +295,21 @@ pub trait OcpLockSigner {
     async fn sign(&self, label: &[u8], data: &[u8], signature: &mut [u8]) -> CaliptraApiResult<()>;
     fn signature_size(&self) -> usize;
     fn algorithm(&self) -> EndorsementAlgorithm;
+
+    /// The certificate of the key that `sign` signs with and `algorithm` names.
+    ///
+    /// The endorsement certificate copies its Subject Name as the Issuer and its Subject Key
+    /// Identifier as the Authority Key Identifier, so that X.509 path building links the two
+    /// certificates (RFC 5280 4.1.2.4 and 4.2.1.1).
+    ///
+    /// A signer that does not hold its certificate gets it again, so that every certificate
+    /// names its signer. If it cannot, it fails: no certificate is built with an issuer that
+    /// does not name its signer, and `get_hpke_public_key_x509` passes the error on.
+    ///
+    /// `work` is scratch space the signer may overwrite, for example to stage the response of a
+    /// command that returns its certificate. `get_hpke_public_key_x509` passes `cert_buf`, which
+    /// holds nothing yet, so the signer needs no extra memory for this.
+    async fn issuer(&self, work: &mut [u8]) -> CaliptraApiResult<EndorsementIssuer>;
 }
 
 /// SHA-384 of `data` via Caliptra `CM_SHA_*`, staging the mailbox I/O in the
@@ -322,7 +341,6 @@ impl OcpLock<'_> {
     pub const DPE_LABEL: &'static [u8] = b"MCU FW HPKE Endorsement";
     pub const EKP_DPE_LABEL: &'static [u8] = b"MCU EKP Attestation";
     pub const ENDORSEMENT_CERT_CN: &'static [u8] = b"Caliptra MCU OCP LOCK Endorsement";
-    pub const ENDORSEMENT_CERT_ISSUER_CN: &'static [u8] = b"DPE Leaf";
     pub const KEY_USAGE_KEY_ENCIPHERMENT: &'static [u8] = &[0x20];
 
     pub const X509_VERSION_3: u8 = 2; // v3 is encoded as 2
@@ -339,7 +357,6 @@ impl OcpLock<'_> {
 
     // Temp buffer sizes
     pub const SUBJECT_DER_BUF_SIZE: usize = 64;
-    pub const ISSUER_DER_BUF_SIZE: usize = 64;
     pub const HPKE_IDENTS_DER_BUF_SIZE: usize = 32;
     pub const BASIC_CONSTRAINTS_DER_BUF_SIZE: usize = 16;
     pub const KEY_USAGE_DER_BUF_SIZE: usize = 16;
@@ -469,15 +486,24 @@ impl<'a> OcpLock<'a> {
 
     /// Wraps `hpke_handle` with an X.509 certificate signed by the MCU FW DPE
     /// context using the signer's negotiated endorsement algorithm.
+    ///
+    /// The Issuer is the Subject Name of the signer's certificate and the Authority Key
+    /// Identifier its Subject Key Identifier (`OcpLockSigner::issuer`, which may overwrite
+    /// `cert_buf` while it gets them). When the signer cannot name its certificate the call
+    /// fails with that error and builds nothing.
+    ///
     /// `cert_buf` must hold the 1,684 B GET_HPKE_PUB_KEY response, the TBS plus 468 B (offset 4,
     /// CM_SHA staging and digest), and the signature plus the 48 B digest from the TBS end (18 B
-    /// later for ML-DSA-87); ML-DSA-87 signs in place when 7,294 B follow the TBS.
+    /// later for ML-DSA-87); ML-DSA-87 signs in place when `ENDORSEMENT_CERT_IN_PLACE_SIGN_LEN`
+    /// bytes are available.
     pub async fn get_hpke_public_key_x509<S: OcpLockSigner>(
         &self,
         handle: &HpkeHandle,
         cert_buf: &mut [u8],
         signer: &S,
     ) -> CaliptraApiResult<usize> {
+        // `cert_buf` holds nothing yet, so the signer may use it as work space.
+        let issuer = signer.issuer(cert_buf).await?;
         // The response goes to the tail of `cert_buf`, so this future does not hold it.
         let rsp_off = x509::pub_key_resp_offset(cert_buf.len())?;
         let rsp = cert_buf
@@ -503,6 +529,7 @@ impl<'a> OcpLock<'a> {
             &handle.hpke_algorithm,
             sig_alg,
             self.config.endorsement_cert_serial_number(),
+            &issuer,
         )?;
         let sig_len = signer.signature_size();
         // The signer gets the rest of `cert_buf` from `sig_off`, minus the digest.

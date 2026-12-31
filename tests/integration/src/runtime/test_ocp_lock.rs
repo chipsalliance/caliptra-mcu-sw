@@ -358,6 +358,143 @@ fn test_otp_rotate_hek_mailbox() -> Result<()> {
     Ok(())
 }
 
+/// An endorsement certificate has to name the certificate of its signing key the way X.509 path
+/// building expects (RFC 5280 4.1.2.4 and 4.2.1.1): its Issuer is that certificate's Subject, byte
+/// for byte, and its Authority Key Identifier that certificate's Subject Key Identifier.
+fn assert_issued_by_dpe_signer(endorsement_cert: &X509, dpe_cert: &X509) {
+    assert_eq!(
+        endorsement_cert
+            .issuer_name()
+            .to_der()
+            .expect("Failed to encode the endorsement certificate issuer name"),
+        dpe_cert
+            .subject_name()
+            .to_der()
+            .expect("Failed to encode the DPE signer context certificate subject name"),
+        "Issuer of the endorsement certificate should be the Subject of the DPE signer context certificate"
+    );
+    let authority_key_id = endorsement_cert
+        .authority_key_id()
+        .expect("Endorsement certificate has no authority key identifier");
+    let subject_key_id = dpe_cert
+        .subject_key_id()
+        .expect("DPE signer context certificate has no subject key identifier");
+    assert_eq!(
+        authority_key_id.as_slice(),
+        subject_key_id.as_slice(),
+        "Authority key identifier should be the subject key identifier of the DPE signer context certificate"
+    );
+    // OpenSSL's own check that `dpe_cert` could have issued `endorsement_cert`: names, key
+    // identifiers and key usage.
+    assert_eq!(
+        dpe_cert.issued(endorsement_cert),
+        openssl::x509::X509VerifyResult::OK,
+        "OpenSSL should accept the DPE signer context certificate as the issuer"
+    );
+}
+
+/// The DPE signer context certificate (`MC_DPE_SIGNER_CONTEXT_CERT`) for `algorithm`, which also
+/// derives the exported CDI that signs the endorsement certificates.
+fn dpe_signer_cert(hw: &mut impl McuHwModel, algorithm: EndorsementAlgorithm) -> Result<X509> {
+    let resp = hw.mailbox_execute_req(DpeSignerContextCertReq {
+        algorithm,
+        ..Default::default()
+    })?;
+    Ok(X509::from_der(
+        &resp.cert_data[..resp.hdr.data_len as usize],
+    )?)
+}
+
+/// The OCP LOCK endorsement certificate of `handle` for `algorithm`, or the mailbox error.
+fn endorsement_cert(
+    hw: &mut impl McuHwModel,
+    handle: &caliptra_mcu_mbox_common::messages::HpkeHandle,
+    algorithm: EndorsementAlgorithm,
+) -> Result<X509> {
+    let resp = hw.mailbox_execute_req(
+        caliptra_mcu_mbox_common::messages::GetOcpLockEndorsementCertReq {
+            hpke_handle: handle.clone(),
+            algorithm,
+            ..Default::default()
+        },
+    )?;
+    Ok(X509::from_der(&resp.data[..resp.hdr.data_len as usize])?)
+}
+
+/// The first HPKE handle of a freshly started emulator with OCP LOCK.
+fn start_with_hpke_handle() -> (
+    impl McuHwModel,
+    caliptra_mcu_mbox_common::messages::HpkeHandle,
+) {
+    let mut hw = start_runtime_hw_model(TestParams {
+        feature: Some("test-ocp-lock"),
+        rom_feature: Some("ocp-lock"),
+        ocp_lock_en: true,
+        ..Default::default()
+    });
+    hw.step_until(|hw| {
+        hw.mci_boot_milestones()
+            .contains(McuBootMilestones::FIRMWARE_MAILBOX_READY)
+    });
+    let enum_resp = hw
+        .mailbox_execute_req(
+            caliptra_mcu_mbox_common::messages::OcpLockEnumerateHpkeHandlesReq::default(),
+        )
+        .unwrap();
+    assert!(enum_resp.hpke_handle_count > 0, "Expected HPKE handles");
+    let handle = enum_resp.hpke_handles[0].clone();
+    (hw, handle)
+}
+
+/// The signer derives the exported CDI itself when it has not been derived, so an endorsement
+/// certificate does not need a prior `MC_DPE_SIGNER_CONTEXT_CERT`. It names the certificate that
+/// call returns afterwards, because deriving the same CDI again gives the same key and name.
+#[test]
+fn test_get_ocp_lock_endorsement_cert_without_a_prior_dpe_signer_cert() -> Result<()> {
+    let _lock = crate::test::TEST_LOCK.lock().unwrap();
+    let (mut hw, handle) = start_with_hpke_handle();
+
+    let cert = endorsement_cert(&mut hw, &handle, EndorsementAlgorithm::ECDSA_384)?;
+    let dpe_cert = dpe_signer_cert(&mut hw, EndorsementAlgorithm::ECDSA_384)?;
+    assert_issued_by_dpe_signer(&cert, &dpe_cert);
+    Ok(())
+}
+
+/// The certificate that DPE emitted names the key of the algorithm it was derived for. When the
+/// other algorithm is asked for, the signer derives the exported CDI again for it. The
+/// certificates the host already holds stay valid issuers: the same CDI gives the same keys.
+#[test]
+fn test_get_ocp_lock_endorsement_cert_for_either_algorithm() -> Result<()> {
+    let _lock = crate::test::TEST_LOCK.lock().unwrap();
+    let (mut hw, handle) = start_with_hpke_handle();
+
+    let ecdsa_dpe_cert = dpe_signer_cert(&mut hw, EndorsementAlgorithm::ECDSA_384)?;
+
+    // The exported CDI was derived for ECDSA, the signer derives it for ML-DSA.
+    let mldsa_cert = endorsement_cert(&mut hw, &handle, EndorsementAlgorithm::MLDSA_87)?;
+    let mldsa_dpe_cert = dpe_signer_cert(&mut hw, EndorsementAlgorithm::MLDSA_87)?;
+    assert_issued_by_dpe_signer(&mldsa_cert, &mldsa_dpe_cert);
+
+    // And back: it names the ECDSA certificate that was returned before.
+    let ecdsa_cert = endorsement_cert(&mut hw, &handle, EndorsementAlgorithm::ECDSA_384)?;
+    assert_issued_by_dpe_signer(&ecdsa_cert, &ecdsa_dpe_cert);
+    Ok(())
+}
+
+/// A second `MC_DPE_SIGNER_CONTEXT_CERT` revokes the exported CDI and derives it again. The
+/// endorsement certificate names the certificate that call returned.
+#[test]
+fn test_get_ocp_lock_endorsement_cert_follows_a_repeated_dpe_signer_cert() -> Result<()> {
+    let _lock = crate::test::TEST_LOCK.lock().unwrap();
+    let (mut hw, handle) = start_with_hpke_handle();
+
+    let _first = dpe_signer_cert(&mut hw, EndorsementAlgorithm::ECDSA_384)?;
+    let second = dpe_signer_cert(&mut hw, EndorsementAlgorithm::ECDSA_384)?;
+    let cert = endorsement_cert(&mut hw, &handle, EndorsementAlgorithm::ECDSA_384)?;
+    assert_issued_by_dpe_signer(&cert, &second);
+    Ok(())
+}
+
 #[test]
 fn test_get_ocp_lock_endorsement_cert_cmd() -> Result<()> {
     let _lock = crate::test::TEST_LOCK.lock().unwrap();
@@ -436,17 +573,8 @@ fn test_get_ocp_lock_endorsement_cert_cmd() -> Result<()> {
             "DPE signer context certificate should be the valid signing issuer of the OCP LOCK endorsement certificate"
         );
 
-        // Verify the issuer name is what we expected ("DPE Leaf")
-        let issuer_name = endorsement_cert.issuer_name();
-        let issuer_entry = issuer_name
-            .entries()
-            .next()
-            .expect("No entries in issuer name");
-        assert_eq!(
-            issuer_entry.data().as_slice(),
-            b"DPE Leaf",
-            "Issuer name should match what we requested"
-        );
+        // Verify the certificate names the DPE signer context certificate as its issuer
+        assert_issued_by_dpe_signer(&endorsement_cert, &dpe_cert);
 
         // Verify the subject name is what we expected
         let subject_name = endorsement_cert.subject_name();
@@ -505,6 +633,38 @@ fn test_get_ocp_lock_endorsement_cert_cmd() -> Result<()> {
         assert!(
             !key_usage.value.digital_signature(),
             "Key usage should not allow digital signature"
+        );
+
+        // DER (RFC 5280 Appendix B): the keyUsage named bit list omits its trailing zero bits, so
+        // keyEncipherment alone is BIT STRING `03 02 05 20`, not `03 02 00 20`.
+        let key_usage_ext = parsed_cert
+            .tbs_certificate
+            .extensions()
+            .iter()
+            .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_KEY_USAGE)
+            .expect("Key usage extension missing");
+        assert_eq!(
+            key_usage_ext.value,
+            &[0x03, 0x02, 0x05, 0x20],
+            "Key usage extnValue should be the DER named bit list"
+        );
+
+        // RFC 5280 4.1.2.5: validity dates through 2049 are UTCTime (tag 0x17), 2050 or later
+        // GeneralizedTime (tag 0x18). notBefore is 2023-01-01, notAfter 9999-12-31.
+        let validity_der: &[u8] = &[
+            0x30, 0x20, // SEQUENCE
+            0x17, 0x0D, b'2', b'3', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0', b'0',
+            b'Z', // notBefore UTCTime 230101000000Z
+            0x18, 0x0F, b'9', b'9', b'9', b'9', b'1', b'2', b'3', b'1', b'2', b'3', b'5', b'9',
+            b'5', b'9', b'Z', // notAfter GeneralizedTime 99991231235959Z
+        ];
+        assert!(
+            parsed_cert
+                .tbs_certificate
+                .as_ref()
+                .windows(validity_der.len())
+                .any(|w| w == validity_der),
+            "Validity should be a UTCTime notBefore and a GeneralizedTime notAfter"
         );
 
         let hpke_oid = x509_parser::oid_registry::asn1_rs::oid!(2.23.133 .21 .1 .1);
@@ -629,6 +789,8 @@ fn test_get_ocp_lock_endorsement_cert_mldsa_cmd() -> Result<()> {
         "DPE Signer Context Certificate should start with ASN.1 SEQUENCE tag 0x30"
     );
 
+    let dpe_cert = X509::from_der(dpe_cert_der)
+        .expect("Failed to parse ML-DSA DPE signer context certificate as DER");
     let mut dpe_parser = X509CertificateParser::new().with_deep_parse_extensions(true);
     let (_, parsed_dpe_cert) = dpe_parser
         .parse(dpe_cert_der)
@@ -686,17 +848,8 @@ fn test_get_ocp_lock_endorsement_cert_mldsa_cmd() -> Result<()> {
         let mldsa_endorsement_cert = X509::from_der(mldsa_cert_der)
             .expect("Failed to parse ML-DSA endorsement certificate as DER");
 
-        // Verify the issuer name is what we expected ("DPE Leaf")
-        let mldsa_issuer_name = mldsa_endorsement_cert.issuer_name();
-        let mldsa_issuer_entry = mldsa_issuer_name
-            .entries()
-            .next()
-            .expect("No entries in ML-DSA issuer name");
-        assert_eq!(
-            mldsa_issuer_entry.data().as_slice(),
-            b"DPE Leaf",
-            "ML-DSA Issuer name should match what we requested"
-        );
+        // Verify the certificate names the ML-DSA DPE signer context certificate as its issuer
+        assert_issued_by_dpe_signer(&mldsa_endorsement_cert, &dpe_cert);
 
         // Verify the subject name is what we expected
         let mldsa_subject_name = mldsa_endorsement_cert.subject_name();

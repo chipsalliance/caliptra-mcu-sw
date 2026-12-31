@@ -1,8 +1,9 @@
 // Licensed under the Apache-2.0 license
 
 //! The OCP LOCK endorsement certificate, built from fixed DER pieces plus the serial number,
-//! public key and signature. The bytes equal the `der` encoding it replaced (see `tests`).
+//! issuer, public key and signature. The bytes equal the `der` encoding it replaced (see `tests`).
 
+use super::issuer::{EndorsementIssuer, ISSUER_KEY_ID_LEN, MAX_ISSUER_NAME_DER_LEN};
 use super::{
     EndorsementAlgorithm, HpkeAlgorithms, OcpLock, OcpLockGetHpkePubKeyResp,
     MLKEM1024_ENCAPS_KEY_SIZE, OCP_LOCK_MAX_HPKE_PUBKEY_LEN, SHA384_HASH_SIZE,
@@ -45,32 +46,45 @@ const SPKI_HYBRID: [u8; 12] = [
     0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x3F,
 ];
 
-// TODO(clundin): Get issuer from DPE Certify Key
-const ISSUER: [u8; OcpLock::<'static>::ENDORSEMENT_CERT_ISSUER_CN.len() + 13] =
-    cn_name(OcpLock::<'static>::ENDORSEMENT_CERT_ISSUER_CN);
 // TODO(clundin): Use a newer date ?
-/// `VALIDITY_NOT_BEFORE` and `VALIDITY_NOT_AFTER` as two GeneralizedTimes.
-const VALIDITY: [u8; 36] = validity(
+/// `VALIDITY_NOT_BEFORE` as a UTCTime and `VALIDITY_NOT_AFTER` as a GeneralizedTime.
+const VALIDITY: [u8; 34] = validity(
     OcpLock::<'static>::VALIDITY_NOT_BEFORE,
     OcpLock::<'static>::VALIDITY_NOT_AFTER,
 );
 const SUBJECT: [u8; OcpLock::<'static>::ENDORSEMENT_CERT_CN.len() + 13] =
     cn_name(OcpLock::<'static>::ENDORSEMENT_CERT_CN);
 
-/// `[3]` extensions: TCG HPKE identifiers (KDF 2, AEAD 2), then critical BasicConstraints {}
-/// and critical KeyUsage keyEncipherment. Byte `EXT_KEM_ID` is the KEM id.
-const EXTENSIONS: [u8; 57] = [
-    0xA3, 0x37, 0x30, 0x35, 0x30, 0x15, 0x06, 0x06, 0x67, 0x81, 0x05, 0x15, 0x01, 0x01, 0x04, 0x0B,
+/// `[3]` extensions: TCG HPKE identifiers (KDF 2, AEAD 2), then critical BasicConstraints {},
+/// critical KeyUsage keyEncipherment and a non-critical AuthorityKeyIdentifier that holds only a
+/// keyIdentifier. Byte `EXT_KEM_ID` is the KEM id; the `ISSUER_KEY_ID_LEN` bytes from
+/// `EXT_KEY_ID` are the key identifier.
+const EXTENSIONS: [u8; 90] = [
+    0xA3, 0x58, 0x30, 0x56, 0x30, 0x15, 0x06, 0x06, 0x67, 0x81, 0x05, 0x15, 0x01, 0x01, 0x04, 0x0B,
     0x30, 0x09, 0x02, 0x01, 0x00, 0x02, 0x01, 0x02, 0x02, 0x01, 0x02, 0x30, 0x0C, 0x06, 0x03, 0x55,
     0x1D, 0x13, 0x01, 0x01, 0xFF, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0E, 0x06, 0x03, 0x55, 0x1D, 0x0F,
-    0x01, 0x01, 0xFF, 0x04, 0x04, 0x03, 0x02, 0x00, 0x20,
+    0x01, 0x01, 0xFF, 0x04, 0x04, 0x03, 0x02, 0x05, 0x20, 0x30, 0x1F, 0x06, 0x03, 0x55, 0x1D, 0x23,
+    0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 const EXT_KEM_ID: usize = 20;
+/// The KeyUsage bits: the last byte of the KeyUsage extension, which precedes the
+/// AuthorityKeyIdentifier. The byte before them is the BIT STRING's unused-bit count.
+const EXT_KEY_USAGE_BITS: usize = 56;
+const EXT_KEY_ID: usize = EXTENSIONS.len() - ISSUER_KEY_ID_LEN;
 // The KeyUsage bits above are `KEY_USAGE_KEY_ENCIPHERMENT`.
 const _: () = assert!(
     OcpLock::<'static>::KEY_USAGE_KEY_ENCIPHERMENT.len() == 1
-        && OcpLock::<'static>::KEY_USAGE_KEY_ENCIPHERMENT[0] == EXTENSIONS[EXTENSIONS.len() - 1]
+        && OcpLock::<'static>::KEY_USAGE_KEY_ENCIPHERMENT[0] == EXTENSIONS[EXT_KEY_USAGE_BITS]
 );
+// DER named bit list (RFC 5280 Appendix B): trailing zero bits are not encoded, so the unused-bit
+// count is the number of trailing zero bits of the last byte. keyEncipherment alone is 0x20: 5.
+const _: () = assert!(
+    EXTENSIONS[EXT_KEY_USAGE_BITS - 1] as u32 == EXTENSIONS[EXT_KEY_USAGE_BITS].trailing_zeros()
+        && EXTENSIONS[EXT_KEY_USAGE_BITS] != 0
+);
+// The AuthorityKeyIdentifier extension is the last 33 bytes, its key identifier the last 20.
+const _: () = assert!(EXT_KEY_ID == 70 && EXTENSIONS[EXT_KEY_ID - 1] == 0x14);
 
 /// `Name` with one RDN holding a UTF8String commonName. Its 13 header bytes are the 2-byte
 /// headers of SEQUENCE, SET, SEQUENCE and UTF8String plus the 5-byte OID 2.5.4.3.
@@ -98,22 +112,45 @@ const fn cn_name<const N: usize>(cn: &[u8]) -> [u8; N] {
     out
 }
 
-/// `Validity ::= SEQUENCE { notBefore, notAfter }`, both GeneralizedTime:
-/// 2-byte SEQUENCE header (0x30, 34 B) + 2 x (2-byte header + 15 characters) = 36 B.
-const fn validity(not_before: &str, not_after: &str) -> [u8; 36] {
-    let mut out = [0u8; 36];
+/// `Validity ::= SEQUENCE { notBefore, notAfter }` (RFC 5280 4.1.2.5): notBefore is a UTCTime
+/// because its year is through 2049, notAfter a GeneralizedTime because it is 2050 or later.
+/// 2-byte SEQUENCE header (0x30, 32 B) + UTCTime (2-byte header + 13 characters) + GeneralizedTime
+/// (2-byte header + 15 characters) = 34 B.
+const fn validity(not_before: &str, not_after: &str) -> [u8; 34] {
+    let mut out = [0u8; 34];
     out[0] = 0x30;
-    out[1] = 0x22;
-    generalized_time(&mut out, 2, not_before);
-    generalized_time(&mut out, 2 + 17, not_after);
+    out[1] = 0x20;
+    utc_time(&mut out, 2, not_before);
+    generalized_time(&mut out, 2 + 15, not_after);
     out
 }
 
-/// Writes GeneralizedTime (tag 0x18, 15 B) at `out[at..]`: `YYYY-MM-DDTHH:MM:SSZ` becomes
-/// `YYYYMMDDHHMMSSZ`.
-const fn generalized_time(out: &mut [u8; 36], at: usize, time: &str) {
+/// Writes UTCTime (tag 0x17, 13 B) at `out[at..]`: `YYYY-MM-DDTHH:MM:SSZ` becomes
+/// `YYMMDDHHMMSSZ`. The year must be 2000 to 2049, the range RFC 5280 4.1.2.5 reads `YY` as.
+const fn utc_time(out: &mut [u8; 34], at: usize, time: &str) {
     let time = time.as_bytes();
     assert!(time.len() == 20);
+    assert!(time[0] == b'2' && time[1] == b'0' && time[2] <= b'4');
+    out[at] = 0x17;
+    out[at + 1] = 0x0D;
+    // Skip the century, then copy the digits and the trailing `Z`.
+    let (mut i, mut n) = (2, at + 2);
+    while i < time.len() {
+        if !matches!(time[i], b'-' | b'T' | b':') {
+            out[n] = time[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    assert!(n == at + 15);
+}
+
+/// Writes GeneralizedTime (tag 0x18, 15 B) at `out[at..]`: `YYYY-MM-DDTHH:MM:SSZ` becomes
+/// `YYYYMMDDHHMMSSZ`. The year must be 2050 or later (RFC 5280 4.1.2.5).
+const fn generalized_time(out: &mut [u8; 34], at: usize, time: &str) {
+    let time = time.as_bytes();
+    assert!(time.len() == 20);
+    assert!(time[0] > b'2' || (time[0] == b'2' && (time[1] > b'0' || time[2] >= b'5')));
     out[at] = 0x18;
     out[at + 1] = 0x0F;
     let (mut i, mut n) = (0, at + 2);
@@ -157,12 +194,13 @@ const fn spki_len(spki_alg_len: usize, pk_len: usize) -> usize {
     spki_alg_len + tlv_len(pk_len + 1)
 }
 
-/// TBS content length for a serial with `serial_len` INTEGER content bytes.
-const fn tbs_len(serial_len: usize, sig_alg_len: usize, spki: usize) -> usize {
+/// TBS content length for a serial with `serial_len` INTEGER content bytes and an issuer name of
+/// `issuer_len` DER bytes.
+const fn tbs_len(serial_len: usize, sig_alg_len: usize, issuer_len: usize, spki: usize) -> usize {
     VERSION.len()
         + tlv_len(serial_len)
         + sig_alg_len
-        + ISSUER.len()
+        + issuer_len
         + VALIDITY.len()
         + SUBJECT.len()
         + tlv_len(spki)
@@ -170,8 +208,8 @@ const fn tbs_len(serial_len: usize, sig_alg_len: usize, spki: usize) -> usize {
 }
 
 /// `cert_buf` length in-place ML-DSA-87 signing needs for the longest TBS `write_tbs` accepts
-/// (widest SPKI algorithm, longest key, 20 B serial with the top bit set): TBS, signature
-/// headers, DPE staging and digest.
+/// (widest SPKI algorithm, longest key, 20 B serial with the top bit set, longest issuer name):
+/// TBS, signature headers, DPE staging and digest.
 pub(super) const IN_PLACE_SIGN_LEN: usize = {
     let mut alg = SPKI_EC_P384.len();
     if SPKI_ML_KEM_1024.len() > alg {
@@ -181,7 +219,13 @@ pub(super) const IN_PLACE_SIGN_LEN: usize = {
         alg = SPKI_HYBRID.len();
     }
     let spki = spki_len(alg, OCP_LOCK_MAX_HPKE_PUBKEY_LEN);
-    let tbs_end = TBS_START + tlv_len(tbs_len(20 + 1, ALG_ML_DSA_87.len(), spki));
+    let tbs_end = TBS_START
+        + tlv_len(tbs_len(
+            20 + 1,
+            ALG_ML_DSA_87.len(),
+            MAX_ISSUER_NAME_DER_LEN,
+            spki,
+        ));
     let sig_off = sig_offset(
         tbs_end,
         EndorsementAlgorithm::MlDsa87,
@@ -264,13 +308,16 @@ pub(super) const fn sig_offset(tbs_end: usize, alg: EndorsementAlgorithm, sig_le
 }
 
 /// Moves the public key from the GET_HPKE_PUB_KEY response at `rsp_off` to its place in the
-/// TBS, then writes the rest of the TBS around it from `TBS_START`. Returns the TBS end.
+/// TBS, then writes the rest of the TBS around it from `TBS_START`. The Issuer is the Subject
+/// Name of `issuer` and the AuthorityKeyIdentifier its Subject Key Identifier. Returns the TBS
+/// end.
 pub(super) fn write_tbs(
     buf: &mut [u8],
     rsp_off: usize,
     hpke_alg: &HpkeAlgorithms,
     sig_alg: EndorsementAlgorithm,
     serial: &[u8; 20],
+    issuer: &EndorsementIssuer,
 ) -> CaliptraApiResult<usize> {
     let pk_len = buf
         .get(rsp_off + PUB_KEY_LEN_OFF..)
@@ -304,7 +351,7 @@ pub(super) fn write_tbs(
     // BIT STRING content: the unused-bits octet, then the key.
     let key_bits = pk_len + 1;
     let spki = spki_len(spki_alg.len(), pk_len);
-    let tbs = tbs_len(uint_len(serial), sig_alg.len(), spki);
+    let tbs = tbs_len(uint_len(serial), sig_alg.len(), issuer.name().len(), spki);
     let tbs_end = TBS_START + tlv_len(tbs);
     let pk_src = rsp_off + PUB_KEY_OFF;
     if tbs_end > buf.len() || pk_src + pk_len > buf.len() {
@@ -322,7 +369,7 @@ pub(super) fn write_tbs(
     w.put(&VERSION)?;
     w.uint(serial)?;
     w.put(sig_alg)?;
-    w.put(&ISSUER)?;
+    w.put(issuer.name())?;
     w.put(&VALIDITY)?;
     w.put(&SUBJECT)?;
     w.header(0x30, spki)?;
@@ -332,6 +379,7 @@ pub(super) fn write_tbs(
     w.pos += pk_len;
     let mut ext = EXTENSIONS;
     ext[EXT_KEM_ID] = kem_id;
+    ext[EXT_KEY_ID..].copy_from_slice(issuer.key_id());
     w.put(&ext)?;
     Ok(w.pos)
 }
@@ -410,13 +458,61 @@ mod tests {
     use const_oid::db::rfc5912::{ECDSA_WITH_SHA_384, ID_EC_PUBLIC_KEY, SECP_384_R_1};
     use core::str::FromStr;
     use der::{
-        asn1::{BitStringRef, GeneralizedTime, ObjectIdentifier, SetOf, UintRef},
-        AnyRef, DateTime, Decode, Encode, Tag,
+        asn1::{
+            BitStringRef, GeneralizedTime, ObjectIdentifier, OctetStringRef, SetOf, UintRef,
+            UtcTime,
+        },
+        AnyRef, DateTime, Decode, Encode, Sequence, Tag,
     };
     use spki::{AlgorithmIdentifier, SubjectPublicKeyInfo};
     use std::vec::Vec;
 
     type Ocp = OcpLock<'static>;
+
+    /// `AuthorityKeyIdentifier` with only the `[0]` keyIdentifier, as RFC 5280 4.2.1.1 has it.
+    #[derive(Sequence)]
+    struct AuthorityKeyIdentifier<'a> {
+        #[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
+        key_identifier: Option<OctetStringRef<'a>>,
+    }
+
+    const ID_CE_AUTHORITY_KEY_IDENTIFIER: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("2.5.29.35");
+
+    /// `Name` with one RDN holding a UTF8String commonName of `cn_len` bytes: `cn_len + 13` bytes.
+    fn name_with_cn(cn_len: usize) -> Vec<u8> {
+        assert!(cn_len + 11 < 0x80);
+        let mut name = std::vec![
+            0x30,
+            (cn_len + 11) as u8,
+            0x31,
+            (cn_len + 9) as u8,
+            0x30,
+            (cn_len + 7) as u8,
+            0x06,
+            0x03,
+            0x55,
+            0x04,
+            0x03,
+            0x0C,
+            cn_len as u8,
+        ];
+        name.extend((0..cn_len).map(|i| b'a' + (i % 26) as u8));
+        name
+    }
+
+    /// Issuers whose names are as long as the placeholder one was (21 bytes), as the DPE exported
+    /// CDI certificate's (104) and as the longest one accepted (128), with different key ids.
+    fn issuers() -> Vec<EndorsementIssuer> {
+        [8usize, 91, 115]
+            .iter()
+            .enumerate()
+            .map(|(i, cn_len)| {
+                let key_id = core::array::from_fn(|j| ((i * 0x35 + j * 7) as u8) ^ 0x80);
+                EndorsementIssuer::new(&name_with_cn(*cn_len), key_id).unwrap()
+            })
+            .collect()
+    }
 
     /// The app's buffer (`OCP_LOCK_IN_PLACE_SIGN_RESP_DATA_SIZE` in mcu-mbox-lib).
     const BUF_LEN: usize = 11_828;
@@ -477,6 +573,7 @@ mod tests {
         hpke_algorithm: &HpkeAlgorithms,
         sig_alg: EndorsementAlgorithm,
         serial: &[u8; 20],
+        issuer: &EndorsementIssuer,
         pub_key: &[u8],
         sig_buf: &[u8],
     ) -> CaliptraApiResult<(Vec<u8>, Vec<u8>)> {
@@ -516,8 +613,7 @@ mod tests {
 
         let mut subject_der = [0u8; Ocp::SUBJECT_DER_BUF_SIZE];
         let subject = encode_subject_name(Ocp::ENDORSEMENT_CERT_CN, &mut subject_der)?;
-        let mut issuer_der = [0u8; Ocp::ISSUER_DER_BUF_SIZE];
-        let issuer = encode_subject_name(Ocp::ENDORSEMENT_CERT_ISSUER_CN, &mut issuer_der)?;
+        let issuer_name = AnyRef::from_der(issuer.name())?;
 
         let hpke_idents = HpkeIdentifiers::try_from(hpke_algorithm.clone())?;
         let mut hpke_idents_der = [0u8; Ocp::HPKE_IDENTS_DER_BUF_SIZE];
@@ -534,11 +630,20 @@ mod tests {
         writer.encode(&basic_constraints)?;
         let bc_der_len: usize = basic_constraints.encoded_len()?.try_into()?;
 
-        let key_usage = BitStringRef::new(0, Ocp::KEY_USAGE_KEY_ENCIPHERMENT)?;
+        // keyEncipherment is bit 2 of the named bit list, so the DER drops the 5 trailing zero bits.
+        let key_usage = BitStringRef::new(5, Ocp::KEY_USAGE_KEY_ENCIPHERMENT)?;
         let mut ku_der = [0u8; Ocp::KEY_USAGE_DER_BUF_SIZE];
         let mut writer = der::SliceWriter::new(&mut ku_der);
         writer.encode(&key_usage)?;
         let ku_der_len: usize = key_usage.encoded_len()?.try_into()?;
+
+        let aki = AuthorityKeyIdentifier {
+            key_identifier: Some(OctetStringRef::new(issuer.key_id())?),
+        };
+        let mut aki_der = [0u8; 4 + ISSUER_KEY_ID_LEN];
+        let mut writer = der::SliceWriter::new(&mut aki_der);
+        writer.encode(&aki)?;
+        let aki_der_len: usize = aki.encoded_len()?.try_into()?;
 
         let tbs = TbsCertificate {
             version: Ocp::X509_VERSION_3,
@@ -547,11 +652,9 @@ mod tests {
                 oid: sig_alg.signature_oid(),
                 parameters: None,
             },
-            issuer,
+            issuer: issuer_name,
             validity: Validity {
-                not_before: GeneralizedTime::from_date_time(DateTime::from_str(
-                    Ocp::VALIDITY_NOT_BEFORE,
-                )?),
+                not_before: UtcTime::from_date_time(DateTime::from_str(Ocp::VALIDITY_NOT_BEFORE)?)?,
                 not_after: GeneralizedTime::from_date_time(DateTime::from_str(
                     Ocp::VALIDITY_NOT_AFTER,
                 )?),
@@ -573,6 +676,11 @@ mod tests {
                     extn_id: ID_CE_KEY_USAGE,
                     critical: true,
                     extn_value: &ku_der[..ku_der_len],
+                },
+                Extension {
+                    extn_id: ID_CE_AUTHORITY_KEY_IDENTIFIER,
+                    critical: false,
+                    extn_value: &aki_der[..aki_der_len],
                 },
             ]),
         };
@@ -617,10 +725,12 @@ mod tests {
 
     /// Drives `write_tbs` and `finish_cert` the way `get_hpke_public_key_x509` does, with stale
     /// bytes wherever the mailbox, CM_SHA staging and the signer leave them.
+    #[allow(clippy::too_many_arguments)]
     fn template_cert(
         hpke_alg: &HpkeAlgorithms,
         sig_alg: EndorsementAlgorithm,
         serial: &[u8; 20],
+        issuer: &EndorsementIssuer,
         pub_key_len: u32,
         pub_key: &[u8],
         sig: &[u8],
@@ -632,7 +742,7 @@ mod tests {
         rsp.fill(0);
         rsp[PUB_KEY_LEN_OFF..PUB_KEY_LEN_OFF + 4].copy_from_slice(&pub_key_len.to_le_bytes());
         rsp[PUB_KEY_OFF..PUB_KEY_OFF + pub_key.len()].copy_from_slice(pub_key);
-        let tbs_end = write_tbs(buf, rsp_off, hpke_alg, sig_alg, serial)?;
+        let tbs_end = write_tbs(buf, rsp_off, hpke_alg, sig_alg, serial, issuer)?;
         // The bytes CM_SHA hashes and the signer signs.
         let tbs = buf[TBS_START..tbs_end].to_vec();
         let sig_off = sig_offset(tbs_end, sig_alg, sig.len());
@@ -649,21 +759,28 @@ mod tests {
         pub_key: &[u8],
         sig: &[u8],
     ) {
-        let (want_tbs, want_cert) = der_cert(hpke_alg, sig_alg, serial, pub_key, sig).unwrap();
-        let len = pub_key.len() as u32;
-        // The app's buffer, then the smallest one that passes the size checks, where the key
-        // can move over its own response.
-        let tbs_end = TBS_START + want_tbs.len();
-        let min_len = (sig_offset(tbs_end, sig_alg, sig.len()) + sig.len() + SHA384_HASH_SIZE)
-            .max(tbs_end + HASH_ALL_STAGED_WORK_SIZE + SHA384_HASH_SIZE)
-            .max(PUB_KEY_RESP_LEN);
-        for buf_len in [BUF_LEN, min_len] {
-            let mut buf = std::vec![0u8; buf_len];
-            let (tbs, n) =
-                template_cert(hpke_alg, sig_alg, serial, len, pub_key, sig, &mut buf).unwrap();
-            assert_eq!(tbs, want_tbs, "TBS, key {len}, buf {buf_len}");
-            assert_eq!(&buf[..n], &want_cert[..], "cert, key {len}, buf {buf_len}");
-            assert!(buf[n..].iter().all(|b| *b == 0));
+        for issuer in &issuers() {
+            let (want_tbs, want_cert) =
+                der_cert(hpke_alg, sig_alg, serial, issuer, pub_key, sig).unwrap();
+            let len = pub_key.len() as u32;
+            let name_len = issuer.name().len();
+            // The app's buffer, then the smallest one that passes the size checks, where the key
+            // can move over its own response.
+            let tbs_end = TBS_START + want_tbs.len();
+            let min_len = (sig_offset(tbs_end, sig_alg, sig.len()) + sig.len() + SHA384_HASH_SIZE)
+                .max(tbs_end + HASH_ALL_STAGED_WORK_SIZE + SHA384_HASH_SIZE)
+                .max(PUB_KEY_RESP_LEN);
+            for buf_len in [BUF_LEN, min_len] {
+                let mut buf = std::vec![0u8; buf_len];
+                let (tbs, n) = template_cert(
+                    hpke_alg, sig_alg, serial, issuer, len, pub_key, sig, &mut buf,
+                )
+                .unwrap();
+                let at = std::format!("key {len}, issuer {name_len}, buf {buf_len}");
+                assert_eq!(tbs, want_tbs, "TBS, {at}");
+                assert_eq!(&buf[..n], &want_cert[..], "cert, {at}");
+                assert!(buf[n..].iter().all(|b| *b == 0));
+            }
         }
     }
 
@@ -759,7 +876,7 @@ mod tests {
         let run = |alg: &HpkeAlgorithms, len: u32, buf: &mut [u8]| {
             let sig_alg = EndorsementAlgorithm::EcdsaP384Sha384;
             let key = &key[..(len as usize).min(key.len())];
-            template_cert(alg, sig_alg, &SERIAL, len, key, &sig, buf).map(|_| ())
+            template_cert(alg, sig_alg, &SERIAL, &issuers()[1], len, key, &sig, buf).map(|_| ())
         };
         let mut buf = std::vec![0u8; BUF_LEN];
         let too_long = OCP_LOCK_MAX_HPKE_PUBKEY_LEN as u32 + 1;

@@ -1,13 +1,18 @@
 // Licensed under the Apache-2.0 license
 
+use crate::errors::MeasurementApiError;
 use crate::ScratchAlloc;
 use crate::{
-    sign_with_exported_cdi, ExportedCdiSigningInput, ATTESTATION_MLDSA87_SIGNATURE_SIZE,
-    ATTESTATION_P384_DIGEST_SIZE, ATTESTATION_P384_SIGNATURE_SIZE,
-    EXPORTED_CDI_MAX_MLDSA87_TBS_SIZE,
+    export_cdi_and_stash, exported_cdi_issuer, sign_with_exported_cdi, DpeProfile,
+    ExportedCdiSigningInput, ATTESTATION_MLDSA87_SIGNATURE_SIZE, ATTESTATION_P384_DIGEST_SIZE,
+    ATTESTATION_P384_SIGNATURE_SIZE, EXPORTED_CDI_MAX_MLDSA87_TBS_SIZE,
 };
 use mcu_caliptra_api::error::{CaliptraApiError, CaliptraApiResult};
-use mcu_caliptra_api::ocp_lock::{EndorsementAlgorithm, OcpLockSigner};
+use mcu_caliptra_api::ocp_lock::{EndorsementAlgorithm, EndorsementIssuer, OcpLockSigner};
+
+/// Length of the buffer `export_cdi_and_stash` needs for DPE's response, which it stages in place.
+const DERIVE_WORK_LEN: usize = mcu_caliptra_api::DERIVE_CONTEXT_EXPORTED_CDI_RESP_PREFIX_LEN
+    + mcu_caliptra_api::DPE_MAX_LEAF_CERT_SIZE;
 
 /// DPE-backed OCP LOCK signer rooted at the Measurement API's configured
 /// `EXPORT_CDI_TARGET`, using the caller task's scratch allocator for
@@ -40,6 +45,38 @@ impl<A: ScratchAlloc> OcpLockSigner for CaliptraDpeSigner<'_, A> {
             EndorsementAlgorithm::EcdsaP384Sha384 => ATTESTATION_P384_SIGNATURE_SIZE,
             EndorsementAlgorithm::MlDsa87 => ATTESTATION_MLDSA87_SIGNATURE_SIZE,
         }
+    }
+
+    /// The certificate of the exported CDI that `sign` uses, as DPE emitted it when that CDI was
+    /// derived for this signer's algorithm.
+    ///
+    /// The Measurement API keeps it from the last `export_cdi_and_stash`. When it has none (the
+    /// exported CDI was not derived by this MCU runtime, which includes the first request after
+    /// an MCU hitless update, or it was derived for the other algorithm), the exported CDI is
+    /// derived again, the way `MC_DPE_SIGNER_CONTEXT_CERT` does, with `work` as the buffer that
+    /// receives DPE's response.
+    async fn issuer(&self, work: &mut [u8]) -> CaliptraApiResult<EndorsementIssuer> {
+        let profile = match self.algorithm {
+            EndorsementAlgorithm::EcdsaP384Sha384 => DpeProfile::P384Sha384,
+            EndorsementAlgorithm::MlDsa87 => DpeProfile::Mldsa87,
+        };
+        match exported_cdi_issuer(None, profile).await {
+            Ok(issuer) => return Ok(issuer),
+            Err(MeasurementApiError::ExportedCdiNotDerived) => {}
+            Err(_) => return Err(CaliptraApiError::InvalidResponse),
+        }
+
+        if work.len() < DERIVE_WORK_LEN {
+            return Err(CaliptraApiError::InvalidArgBufferTooSmall);
+        }
+        export_cdi_and_stash(self.scratch, None, profile, work)
+            .await
+            .map_err(|_| CaliptraApiError::InvalidResponse)?;
+        // The derivation keeps the identity of the certificate it emitted. None is left when that
+        // certificate has no Subject Name or Subject Key Identifier that can be read.
+        exported_cdi_issuer(None, profile)
+            .await
+            .map_err(|_| CaliptraApiError::InvalidResponse)
     }
 
     async fn sign(
@@ -162,6 +199,25 @@ mod tests {
             block_on(signer.sign(b"label", &oversized, &mut sig)),
             Err(CaliptraApiError::InvalidArgDigestSize)
         );
+    }
+
+    #[test]
+    fn test_caliptra_dpe_signer_issuer_fails_when_measurement_api_not_initialized() {
+        let scratch = TestAlloc;
+        for algorithm in [
+            EndorsementAlgorithm::EcdsaP384Sha384,
+            EndorsementAlgorithm::MlDsa87,
+        ] {
+            let signer = CaliptraDpeSigner::with_algorithm(algorithm, &scratch);
+            // Neither the stored identity nor a derivation is possible, and the work buffer is
+            // not touched.
+            let mut work = [0u8; 8];
+            assert_eq!(
+                block_on(signer.issuer(&mut work)),
+                Err(CaliptraApiError::InvalidResponse)
+            );
+            assert_eq!(work, [0u8; 8]);
+        }
     }
 
     #[test]
