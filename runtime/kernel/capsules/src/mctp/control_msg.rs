@@ -235,9 +235,11 @@ impl MCTPCtrlCmd {
     ) -> Result<Option<u8>, ErrorCode> {
         // Same bits as SetEIDReq and SetEIDResp: the op is byte 0 [1:0], the assign status
         // byte 1 [3:2] and the alloc status byte 1 [7:6].
-        let [op, eid] = *req.first_chunk::<2>().ok_or(ErrorCode::NOMEM)?;
-        let rsp_buf = rsp_buf.first_chunk_mut::<4>().ok_or(ErrorCode::NOMEM)?;
-        let accepted = (op & 0x03) <= SetEIDOp::ForceEID as u8 && eid != 0 && valid_eid(eid);
+        let [op, eid] = *req.first_chunk().ok_or(ErrorCode::NOMEM)?;
+        let rsp_buf = rsp_buf.first_chunk_mut().ok_or(ErrorCode::NOMEM)?;
+        let op = SetEIDOp::from(op & 0x03);
+        let accepted =
+            matches!(op, SetEIDOp::SetEID | SetEIDOp::ForceEID) && eid != 0 && valid_eid(eid);
         *rsp_buf = if accepted {
             [
                 CmdCompletionCode::Success as u8,
@@ -262,7 +264,7 @@ impl MCTPCtrlCmd {
         rsp_buf: &mut [u8],
     ) -> Result<(), ErrorCode> {
         // Same bits as GetEIDResp: the EID type is byte 2 [7:6].
-        *rsp_buf.first_chunk_mut::<4>().ok_or(ErrorCode::NOMEM)? = [
+        *rsp_buf.first_chunk_mut().ok_or(ErrorCode::NOMEM)? = [
             CmdCompletionCode::Success as u8,
             local_eid,
             (EIDType::DynamicOnly as u8) << 6,
