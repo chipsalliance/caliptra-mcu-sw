@@ -18,10 +18,12 @@ pub trait MCTPSender<'a> {
     fn set_client(&self, client: &'a dyn MCTPTxClient);
 
     /// Sends a `len`-byte message that the client copies in packet by packet with `read_tx`.
+    /// Call it again only after `send_done` returns: the mux keeps the tx state queued until then.
     fn send_msg(&'a self, msg_type: u8, dest_eid: u8, msg_tag: u8, len: usize);
 }
 
-/// This trait is implemented by client to get notified after message is sent.
+/// This trait is implemented by the client to supply the message bytes with `read_tx`
+/// and to get notified after the message is sent.
 pub trait MCTPTxClient {
     fn send_done(&self, dest_eid: u8, msg_type: u8, msg_tag: u8, result: Result<(), ErrorCode>);
 

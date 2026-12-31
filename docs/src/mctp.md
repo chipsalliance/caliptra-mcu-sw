@@ -106,6 +106,7 @@ sequenceDiagram
     VirtualMCTPDriver->>VirtualMCTPDriver: mctp_sender.send_message. <br/>Sets the mctp_sender context.
     VirtualMCTPDriver->> MuxMCTPDriver: mctp_mux_sender.send() <br/> Adds mctp_sender to the tail of sender_list.
     loop Packetize the entire message payload
+        MuxMCTPDriver->>VirtualMCTPDriver: read_tx() <br/>Copies the packet payload from the app buffer.
         MuxMCTPDriver->>MuxMCTPDriver: Add MCTP Transport header.
         MuxMCTPDriver->>MCTPI3CBinding: transmit() MCTP packet
         MCTPI3CBinding->>MCTPI3CBinding: Compute PEC and add <br/>to the end of the packet.
@@ -383,7 +384,8 @@ pub struct App {
 pub struct VirtualMCTPDriver {
     mctp_sender: &dyn MCTPSender,
     apps : Grant<App, 2 /*upcalls*/, 1 /*allowro*/, 1/*allow_rw*/>,
-    app_id: Cell<Option<ProcessID>>,
+    /// App and allow buffer address of the send in flight.
+    active_tx: OptionalCell<TxSource>,
     msg_types: [u8],
 }
 ```
@@ -397,11 +399,12 @@ pub trait MCTPSender {
     fn set_client(&self, client: &dyn MCTPTxClient);
 
     /// Sends a `len`-byte message that the client copies in packet by packet with `read_tx`.
+    /// Call it again only after `send_done` returns: the mux keeps the tx state queued until then.
     fn send_msg(&self, msg_type: u8, dest_eid: u8, msg_tag: u8, len: usize);
 }
 
-/// This is the trait implemented by VirtualMCTPDriver instance to get notified after
-/// message is sent.
+/// This is the trait implemented by VirtualMCTPDriver instance to supply the message
+/// bytes and to get notified after message is sent.
 /// The 'send_done' function in this trait is invoked after the MCTPSender
 /// has completed sending the requested message.
 pub trait MCTPTxClient {
@@ -414,7 +417,7 @@ pub trait MCTPTxClient {
 pub struct MCTPTxState<M:MCTPTransportBinding> {
     /// MCTP Mux driver reference
     mctp_mux_sender: &MuxMCTPDriver<M>,
-    /// Client to invoke when send done. This is set to the corresponding VirtualMCTPDriver instance.
+    /// Client to invoke when send done, and the source of the message bytes. This is set to the corresponding VirtualMCTPDriver instance.
     client: OptionalCell<&dyn MCTPTxClient>,
     /// next MCTPTxState node in the list
     next: ListLink<MCTPTxState<M: MCTPTransportBinding>>,
