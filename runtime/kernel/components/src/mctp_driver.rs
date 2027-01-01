@@ -36,7 +36,6 @@ use kernel::capabilities;
 use kernel::component::Component;
 use kernel::deferred_call::DeferredCallClient;
 use kernel::hil::time::Alarm;
-use kernel::utilities::leasable_buffer::SubSliceMut;
 
 // Setup static space for the objects.
 #[macro_export]
@@ -54,17 +53,9 @@ macro_rules! mctp_driver_component_static {
         );
         let rx_state = kernel::static_buf!(MCTPRxState<'static>);
         let rx_msg_buf = kernel::static_buf!([u8; MCTP_MAX_MESSAGE_SIZE]);
-        let tx_msg_buf = kernel::static_buf!([u8; MCTP_MAX_MESSAGE_SIZE]);
         let mctp_driver = kernel::static_buf!(MCTPDriver<'static>);
         let buffered_rx_msg = kernel::static_buf!([u8; MCTP_MAX_MESSAGE_SIZE]);
-        (
-            tx_state,
-            rx_state,
-            rx_msg_buf,
-            tx_msg_buf,
-            mctp_driver,
-            buffered_rx_msg,
-        )
+        (tx_state, rx_state, rx_msg_buf, mctp_driver, buffered_rx_msg)
     }};
 }
 
@@ -102,7 +93,6 @@ impl<A: Alarm<'static>> Component for MCTPDriverComponent<A> {
         >,
         &'static mut MaybeUninit<MCTPRxState<'static>>,
         &'static mut MaybeUninit<[u8; MCTP_MAX_MESSAGE_SIZE]>,
-        &'static mut MaybeUninit<[u8; MCTP_MAX_MESSAGE_SIZE]>,
         &'static mut MaybeUninit<MCTPDriver<'static>>,
         &'static mut MaybeUninit<[u8; MCTP_MAX_MESSAGE_SIZE]>,
     );
@@ -112,8 +102,7 @@ impl<A: Alarm<'static>> Component for MCTPDriverComponent<A> {
         let grant_cap = kernel::create_capability!(capabilities::MemoryAllocationCapability);
 
         let rx_msg_buf = static_buffer.2.write([0; MCTP_MAX_MESSAGE_SIZE]);
-        let tx_msg_buf = static_buffer.3.write([0; MCTP_MAX_MESSAGE_SIZE]);
-        let buffered_rx_msg = static_buffer.5.write([0; MCTP_MAX_MESSAGE_SIZE]);
+        let buffered_rx_msg = static_buffer.4.write([0; MCTP_MAX_MESSAGE_SIZE]);
 
         let tx_state = static_buffer.0.write(MCTPTxState::new(self.mux_mctp));
 
@@ -121,12 +110,11 @@ impl<A: Alarm<'static>> Component for MCTPDriverComponent<A> {
             .1
             .write(MCTPRxState::new(rx_msg_buf, self.msg_type));
 
-        let mctp_driver = static_buffer.4.write(MCTPDriver::new(
+        let mctp_driver = static_buffer.3.write(MCTPDriver::new(
             tx_state,
             self.board_kernel.create_grant(self.driver_num, &grant_cap),
             self.msg_type,
             MCTP_MAX_MESSAGE_SIZE,
-            SubSliceMut::new(tx_msg_buf),
             buffered_rx_msg,
         ));
 

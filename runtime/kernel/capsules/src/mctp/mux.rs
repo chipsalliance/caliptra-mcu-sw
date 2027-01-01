@@ -329,7 +329,7 @@ impl<'a, A: Alarm<'a>, M: MCTPTransportBinding<'a>> MuxMCTPDriver<'a, A, M> {
     fn is_msg_type_registered(&self, msg_type: MessageType) -> bool {
         self.receiver_list
             .iter()
-            .any(|rx_state| rx_state.msg_type() == msg_type)
+            .any(|rx_state| rx_state.is_receive_expected(msg_type))
     }
 }
 

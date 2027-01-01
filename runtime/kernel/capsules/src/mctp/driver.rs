@@ -6,14 +6,12 @@ use crate::mctp::base_protocol::{
 use crate::mctp::recv::MCTPRxClient;
 use crate::mctp::send::{MCTPSender, MCTPTxClient};
 use caliptra_mcu_romtime::println;
-use core::cell::Cell;
 use kernel::deferred_call::{DeferredCall, DeferredCallClient};
 
 use kernel::grant::{AllowRoCount, AllowRwCount, Grant, GrantKernelData, UpcallCount};
 use kernel::processbuffer::{ReadableProcessBuffer, WriteableProcessBuffer};
 use kernel::syscall::{CommandReturn, SyscallDriver};
-use kernel::utilities::cells::{MapCell, OptionalCell, TakeCell};
-use kernel::utilities::leasable_buffer::SubSliceMut;
+use kernel::utilities::cells::{OptionalCell, TakeCell};
 use kernel::{ErrorCode, ProcessId};
 
 pub const MCTP_MAX_MESSAGE_SIZE: usize = 1024;
@@ -126,6 +124,13 @@ pub struct App {
     pending_tx: Option<OpContext>,
 }
 
+/// The send in flight: its app and the address of the read-only allow buffer being sent.
+#[derive(Clone, Copy)]
+struct TxSource {
+    process_id: ProcessId,
+    buffer_addr: usize,
+}
+
 pub struct MCTPDriver<'a> {
     sender: &'a dyn MCTPSender<'a>,
     apps: Grant<
@@ -134,10 +139,9 @@ pub struct MCTPDriver<'a> {
         AllowRoCount<{ ro_allow::COUNT }>,
         AllowRwCount<{ rw_allow::COUNT }>,
     >,
-    current_app: Cell<Option<ProcessId>>,
+    active_tx: OptionalCell<TxSource>,
     msg_type: MessageType,
     max_msg_size: usize,
-    kernel_msg_buf: MapCell<SubSliceMut<'static, u8>>,
     kernel_rx_buf: TakeCell<'static, [u8]>,
     buffered_message: OptionalCell<BufferedMessage>,
     deferred_call: DeferredCall,
@@ -154,16 +158,14 @@ impl<'a> MCTPDriver<'a> {
         >,
         msg_type: MessageType,
         max_msg_size: usize,
-        msg_buf: SubSliceMut<'static, u8>,
         rx_buf: &'static mut [u8],
     ) -> MCTPDriver<'a> {
         MCTPDriver {
             sender,
             apps: grant,
-            current_app: Cell::new(None),
+            active_tx: OptionalCell::empty(),
             msg_type,
             max_msg_size,
-            kernel_msg_buf: MapCell::new(msg_buf),
             kernel_rx_buf: TakeCell::new(rx_buf),
             buffered_message: OptionalCell::empty(),
             deferred_call: DeferredCall::new(),
@@ -199,22 +201,22 @@ impl<'a> MCTPDriver<'a> {
     }
 
     /// Send the message payload to the peer EID.
-    /// Copies the message payload from the process buffer to the kernel buffer.
-    /// Sends the message to the peer EID.
+    /// The mux reads each packet from the process buffer through `read_tx`, so the
+    /// buffer must stay allowed until the message is transmitted.
     /// If the send is successful, the operation context is updated. Otherwise, the result is returned immediately to the caller.
     ///
     /// # Arguments
+    /// * `process_id` - The application's process ID
     /// * `app` - The application context
     /// * `kernel_data` - Application's grant data provided to kernel
-    /// * `msg_type` - Message type
     /// * `dest_eid` - Destination EID to send the message to
     /// * `msg_tag` - Message tag of the message. It is MCTP_TAG_OWNER if the message is a request message or
     ///   a value between 0 and 7 if it is a response message.
     ///
     /// # Returns
     /// Returns Ok(()) if the message is successfully submitted to be sent to the peer EID.
-    /// Returns NOMEM if the kernel buffer is not available.
-    /// Returns SIZE if the message payload is too large for the kernel buffer.
+    /// Returns BUSY if another message of this driver is being sent.
+    /// Returns SIZE if the message payload is larger than `max_msg_size`.
     fn send_msg_payload(
         &self,
         process_id: ProcessId,
@@ -223,50 +225,26 @@ impl<'a> MCTPDriver<'a> {
         dest_eid: u8,
         msg_tag: u8,
     ) -> Result<(), ErrorCode> {
-        kernel_data
-            .get_readonly_processbuffer(ro_allow::MESSAGE_WRITE)
-            .and_then(|write| {
-                write.enter(|wpayload| {
-                    match self.kernel_msg_buf.take() {
-                        Some(mut kernel_msg_buf) => {
-                            if wpayload.len() > kernel_msg_buf.len() {
-                                return Err(ErrorCode::SIZE);
-                            }
+        let wpayload = kernel_data.get_readonly_processbuffer(ro_allow::MESSAGE_WRITE)?;
+        if self.active_tx.is_some() {
+            return Err(ErrorCode::BUSY);
+        }
+        if wpayload.len() > self.max_msg_size {
+            return Err(ErrorCode::SIZE);
+        }
 
-                            wpayload.copy_to_slice(&mut kernel_msg_buf[..wpayload.len()]);
-                            // Slice the kernel buffer to the length of the message payload
-                            kernel_msg_buf.slice(0..wpayload.len());
-
-                            app.pending_tx = Some(OpContext {
-                                msg_tag,
-                                peer_eid: dest_eid,
-                                op_type: OpType::Tx,
-                            });
-                            self.current_app.set(Some(process_id));
-                            match self.sender.send_msg(
-                                self.msg_type as u8,
-                                dest_eid,
-                                msg_tag,
-                                kernel_msg_buf,
-                            ) {
-                                Ok(_) => Ok(()),
-                                Err(mut buf) => {
-                                    capsule_error!("MCTP", "send_msg failed");
-                                    // Reset the kernel buffer to original size and restore it
-                                    buf.reset();
-                                    self.kernel_msg_buf.replace(buf);
-                                    // clear
-                                    app.pending_tx.take();
-                                    self.current_app.take();
-                                    Err(ErrorCode::FAIL)
-                                }
-                            }
-                        }
-                        None => Err(ErrorCode::NOMEM),
-                    }
-                })
-            })
-            .unwrap_or_else(|err| err.into())
+        app.pending_tx = Some(OpContext {
+            msg_tag,
+            peer_eid: dest_eid,
+            op_type: OpType::Tx,
+        });
+        self.active_tx.set(TxSource {
+            process_id,
+            buffer_addr: wpayload.ptr() as usize,
+        });
+        self.sender
+            .send_msg(self.msg_type as u8, dest_eid, msg_tag, wpayload.len());
+        Ok(())
     }
 
     fn pending_rx_request(&self, app: &mut App, msg_tag: u8, src_eid: u8) -> bool {
@@ -391,80 +369,88 @@ impl<'a> MCTPDriver<'a> {
         }
     }
 
+    /// Copies a received message to the first app waiting for it and schedules its upcall.
+    /// Returns false if no app took the message.
+    #[inline(never)]
+    fn deliver(
+        &self,
+        src_eid: u8,
+        msg_type: u8,
+        msg_tag: u8,
+        msg_payload: &[u8],
+        msg_len: usize,
+        recv_time: u32,
+    ) -> bool {
+        let mut delivered = false;
+
+        self.apps.each(|_, app, kernel_data| {
+            if delivered {
+                return;
+            }
+
+            // Determine which operation matches the received message
+            let is_request = if self.pending_rx_request(app, msg_tag, src_eid) {
+                true
+            } else if self.pending_rx_response(app, msg_tag, src_eid) {
+                false
+            } else {
+                return; // No matching pending operation for this app
+            };
+
+            let rw_buffer = if is_request {
+                rw_allow::READ_REQUEST
+            } else {
+                rw_allow::READ_RESPONSE
+            };
+
+            // Copy the message payload to the process buffer
+            let res = kernel_data
+                .get_readwrite_processbuffer(rw_buffer)
+                .and_then(|read| {
+                    read.mut_enter(|rmsg_payload| {
+                        let destination = rmsg_payload.get(..msg_len).ok_or(ErrorCode::SIZE)?;
+                        let payload = msg_payload.get(..msg_len).ok_or(ErrorCode::SIZE)?;
+                        destination.copy_from_slice_or_err(payload)
+                    })
+                })
+                .unwrap_or(Err(ErrorCode::NOMEM));
+
+            // Schedule the upcall if the message payload is copied successfully
+            if res.is_ok() {
+                let subscribe_num = if is_request {
+                    app.pending_rx_request = None;
+                    upcall::RECEIVED_REQUEST
+                } else {
+                    app.pending_rx_response = None;
+                    upcall::RECEIVED_RESPONSE
+                };
+
+                let msg_info =
+                    ((src_eid as usize) << 16) | ((msg_type as usize) << 8) | (msg_tag as usize);
+                if let Err(e) = kernel_data
+                    .schedule_upcall(subscribe_num, (msg_len, recv_time as usize, msg_info))
+                {
+                    capsule_error!("MCTP", "receive upcall schedule failed: 0x{:x}", e as u32);
+                } else {
+                    delivered = true;
+                }
+            }
+        });
+        delivered
+    }
+
     /// Deliver buffered rx message to waiting application
     fn deliver_buffered_message(&self) {
         if let Some(buffered_msg) = self.buffered_message.take() {
             if let Some(rx_buf) = self.kernel_rx_buf.take() {
-                // Find the app that matches this buffered message
-                self.apps.each(|_, app, kernel_data| {
-                    // Check if this buffered message matches a pending request or response
-                    let rw_buffer: usize;
-                    let rx_request: bool;
-
-                    let request_match = app
-                        .pending_rx_request
-                        .as_ref()
-                        .is_some_and(|req_ctx| buffered_msg.matches_pending_operation(req_ctx));
-                    let response_match = app
-                        .pending_rx_response
-                        .as_ref()
-                        .is_some_and(|rsp_ctx| buffered_msg.matches_pending_operation(rsp_ctx));
-
-                    if request_match {
-                        rw_buffer = rw_allow::READ_REQUEST;
-                        rx_request = true;
-                    } else if response_match {
-                        rw_buffer = rw_allow::READ_RESPONSE;
-                        rx_request = false;
-                    } else {
-                        return; // No match, continue to next app
-                    }
-
-                    // Copy the buffered message to the process buffer
-                    let res = kernel_data
-                        .get_readwrite_processbuffer(rw_buffer)
-                        .and_then(|read| {
-                            read.mut_enter(|rmsg_payload| {
-                                let destination = rmsg_payload
-                                    .get(..buffered_msg.msg_len)
-                                    .ok_or(ErrorCode::SIZE)?;
-                                let payload =
-                                    rx_buf.get(..buffered_msg.msg_len).ok_or(ErrorCode::SIZE)?;
-                                destination.copy_from_slice_or_err(payload)
-                            })
-                        })
-                        .unwrap_or(Err(ErrorCode::NOMEM));
-
-                    // Schedule the upcall if the message payload is copied successfully
-                    if res.is_ok() {
-                        let subscribe_num = if rx_request {
-                            app.pending_rx_request = None;
-                            upcall::RECEIVED_REQUEST
-                        } else {
-                            app.pending_rx_response = None;
-                            upcall::RECEIVED_RESPONSE
-                        };
-
-                        let msg_info = ((buffered_msg.op_context.peer_eid as usize) << 16)
-                            | ((buffered_msg.msg_type as usize) << 8)
-                            | (buffered_msg.op_context.msg_tag as usize);
-
-                        if let Err(e) = kernel_data.schedule_upcall(
-                            subscribe_num,
-                            (
-                                buffered_msg.msg_len,
-                                buffered_msg.recv_time as usize,
-                                msg_info,
-                            ),
-                        ) {
-                            capsule_error!(
-                                "MCTP",
-                                "deliver_buffered_message upcall schedule failed: 0x{:08x}",
-                                e as u32
-                            );
-                        }
-                    }
-                });
+                self.deliver(
+                    buffered_msg.op_context.peer_eid,
+                    buffered_msg.msg_type,
+                    buffered_msg.op_context.msg_tag,
+                    rx_buf,
+                    buffered_msg.msg_len,
+                    buffered_msg.recv_time,
+                );
 
                 // Restore the rx buffer
                 self.kernel_rx_buf.replace(rx_buf);
@@ -590,26 +576,9 @@ impl SyscallDriver for MCTPDriver<'_> {
 }
 
 impl MCTPTxClient for MCTPDriver<'_> {
-    fn send_done(
-        &self,
-        dest_eid: u8,
-        msg_type: u8,
-        msg_tag: u8,
-        result: Result<(), ErrorCode>,
-        mut msg_payload: SubSliceMut<'static, u8>,
-    ) {
-        msg_payload.reset();
-        self.kernel_msg_buf.replace(msg_payload);
-
-        if self.msg_type as u8 != msg_type {
-            panic!(
-                "[MCTP-CAPSULE]::send_done received for msg_type {} that does not match driver msg type {}",
-                msg_type, self.msg_type as u8
-            );
-        }
-
-        let process_id = match self.current_app.get() {
-            Some(process_id) => process_id,
+    fn send_done(&self, dest_eid: u8, msg_type: u8, msg_tag: u8, result: Result<(), ErrorCode>) {
+        let process_id = match self.active_tx.take() {
+            Some(tx) => tx.process_id,
             None => {
                 capsule_debug!("MCTP", "send_done no app waiting for send_done");
                 return;
@@ -636,7 +605,25 @@ impl MCTPTxClient for MCTPDriver<'_> {
                 )
                 .ok();
         });
-        self.current_app.set(None);
+    }
+
+    fn read_tx(&self, offset: usize, dst: &mut [u8]) -> Result<(), ErrorCode> {
+        let tx = self.active_tx.get().ok_or(ErrorCode::FAIL)?;
+        self.apps
+            .enter(tx.process_id, |_, kernel_data| {
+                let src = kernel_data.get_readonly_processbuffer(ro_allow::MESSAGE_WRITE)?;
+                // Stop if the app allowed a different buffer mid-send. Bytes changed in
+                // place in the same buffer are not detected and go out as changed.
+                if src.ptr() as usize != tx.buffer_addr {
+                    return Err(ErrorCode::FAIL);
+                }
+                src.enter(|src| {
+                    src.get(offset..offset + dst.len())
+                        .ok_or(ErrorCode::FAIL)?
+                        .copy_to_slice_or_err(dst)
+                })?
+            })
+            .unwrap_or(Err(ErrorCode::FAIL))
     }
 }
 
@@ -650,68 +637,13 @@ impl MCTPRxClient for MCTPDriver<'_> {
         msg_len: usize,
         recv_time: u32,
     ) {
+        // The rx state only reassembles this driver's message type.
         if self.msg_type as u8 != msg_type {
-            panic!(
-                "[MCTP-CAPSULE]::receive received for msg_type {} that does not match driver msg type {}",
-                msg_type, self.msg_type as u8
-            );
+            return;
         }
 
-        let mut rx_upcall_scheduled = false;
-
-        self.apps.each(|_, app, kernel_data| {
-            if rx_upcall_scheduled {
-                return;
-            }
-
-            // Determine which operation matches the received message
-            let is_request = if self.pending_rx_request(app, msg_tag, src_eid) {
-                true
-            } else if self.pending_rx_response(app, msg_tag, src_eid) {
-                false
-            } else {
-                return; // No matching pending operation for this app
-            };
-
-            let rw_buffer = if is_request {
-                rw_allow::READ_REQUEST
-            } else {
-                rw_allow::READ_RESPONSE
-            };
-
-            // Copy the message payload to the process buffer
-            let res = kernel_data
-                .get_readwrite_processbuffer(rw_buffer)
-                .and_then(|read| {
-                    read.mut_enter(|rmsg_payload| {
-                        let destination = rmsg_payload.get(..msg_len).ok_or(ErrorCode::SIZE)?;
-                        let payload = msg_payload.get(..msg_len).ok_or(ErrorCode::SIZE)?;
-                        destination.copy_from_slice_or_err(payload)
-                    })
-                })
-                .unwrap_or(Err(ErrorCode::NOMEM));
-
-            // Schedule the upcall if the message payload is copied successfully
-            if res.is_ok() {
-                let subscribe_num = if is_request {
-                    app.pending_rx_request = None;
-                    upcall::RECEIVED_REQUEST
-                } else {
-                    app.pending_rx_response = None;
-                    upcall::RECEIVED_RESPONSE
-                };
-
-                let msg_info =
-                    ((src_eid as usize) << 16) | ((msg_type as usize) << 8) | (msg_tag as usize);
-                if let Err(e) = kernel_data
-                    .schedule_upcall(subscribe_num, (msg_len, recv_time as usize, msg_info))
-                {
-                    capsule_error!("MCTP", "receive upcall schedule failed: 0x{:x}", e as u32);
-                } else {
-                    rx_upcall_scheduled = true;
-                }
-            }
-        });
+        let rx_upcall_scheduled =
+            self.deliver(src_eid, msg_type, msg_tag, msg_payload, msg_len, recv_time);
 
         // If no application was waiting for this message at the moment, buffer it
         if !rx_upcall_scheduled {

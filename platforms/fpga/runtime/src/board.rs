@@ -211,8 +211,7 @@ struct VeeR {
         &'static VirtualSchedulerTimer<VirtualMuxAlarm<'static, InternalTimers<'static>>>,
     #[cfg(feature = "spdm")]
     mctp_spdm: &'static caliptra_mcu_capsules_runtime::mctp::driver::MCTPDriver<'static>,
-    #[cfg(feature = "spdm")]
-    mctp_secure_spdm: &'static caliptra_mcu_capsules_runtime::mctp::driver::MCTPDriver<'static>,
+    // mctp_secure_spdm: &'static caliptra_mcu_capsules_runtime::mctp::driver::MCTPDriver<'static>,
     #[cfg(any(feature = "streaming-boot", feature = "firmware-update"))]
     mctp_pldm: &'static caliptra_mcu_capsules_runtime::mctp::driver::MCTPDriver<'static>,
     #[cfg(feature = "mctp-vdm-service")]
@@ -271,10 +270,9 @@ impl SyscallDriverLookup for VeeR {
             caliptra_mcu_capsules_runtime::mctp::driver::MCTP_SPDM_DRIVER_NUM => {
                 f(Some(self.mctp_spdm))
             }
-            #[cfg(feature = "spdm")]
-            caliptra_mcu_capsules_runtime::mctp::driver::MCTP_SECURE_SPDM_DRIVER_NUM => {
-                f(Some(self.mctp_secure_spdm))
-            }
+            // caliptra_mcu_capsules_runtime::mctp::driver::MCTP_SECURE_SPDM_DRIVER_NUM => {
+            //     f(Some(self.mctp_secure_spdm))
+            // }
             #[cfg(any(feature = "streaming-boot", feature = "firmware-update"))]
             caliptra_mcu_capsules_runtime::mctp::driver::MCTP_PLDM_DRIVER_NUM => {
                 f(Some(self.mctp_pldm))
@@ -850,16 +848,13 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
     #[cfg(feature = "spdm")]
     caliptra_mcu_romtime::println!("[mcu-runtime] MCTP SPDM driver component initialized");
 
-    #[cfg(feature = "spdm")]
-    let mctp_secure_spdm = caliptra_mcu_components::mctp_driver::MCTPDriverComponent::new(
-        board_kernel,
-        caliptra_mcu_capsules_runtime::mctp::driver::MCTP_SECURE_SPDM_DRIVER_NUM,
-        mux_mctp,
-        MessageType::SecureSpdm,
-    )
-    .finalize(mctp_driver_component_static!(InternalTimers));
-    #[cfg(feature = "spdm")]
-    caliptra_mcu_romtime::println!("[mcu-runtime] MCTP Secure SPDM driver component initialized");
+    // let mctp_secure_spdm = caliptra_mcu_components::mctp_driver::MCTPDriverComponent::new(
+    //     board_kernel,
+    //     caliptra_mcu_capsules_runtime::mctp::driver::MCTP_SECURE_SPDM_DRIVER_NUM,
+    //     mux_mctp,
+    //     MessageType::SecureSpdm,
+    // )
+    // .finalize(mctp_driver_component_static!(InternalTimers));
 
     #[cfg(any(feature = "streaming-boot", feature = "firmware-update"))]
     let mctp_pldm = caliptra_mcu_components::mctp_driver::MCTPDriverComponent::new(
@@ -1180,8 +1175,7 @@ unsafe fn start() -> (&'static kernel::Kernel, &'static VeeR, &'static VeeRChip)
             scheduler_timer,
             #[cfg(feature = "spdm")]
             mctp_spdm,
-            #[cfg(feature = "spdm")]
-            mctp_secure_spdm,
+            // mctp_secure_spdm,
             #[cfg(any(feature = "streaming-boot", feature = "firmware-update"))]
             mctp_pldm,
             #[cfg(feature = "mctp-vdm-service")]

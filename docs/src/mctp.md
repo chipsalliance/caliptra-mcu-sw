@@ -106,6 +106,7 @@ sequenceDiagram
     VirtualMCTPDriver->>VirtualMCTPDriver: mctp_sender.send_message. <br/>Sets the mctp_sender context.
     VirtualMCTPDriver->> MuxMCTPDriver: mctp_mux_sender.send() <br/> Adds mctp_sender to the tail of sender_list.
     loop Packetize the entire message payload
+        MuxMCTPDriver->>VirtualMCTPDriver: read_tx() <br/>Copies the packet payload from the app buffer.
         MuxMCTPDriver->>MuxMCTPDriver: Add MCTP Transport header.
         MuxMCTPDriver->>MCTPI3CBinding: transmit() MCTP packet
         MCTPI3CBinding->>MCTPI3CBinding: Compute PEC and add <br/>to the end of the packet.
@@ -325,6 +326,7 @@ The following are the list of system calls provided by the MCTP Capsule.
     - Allow number: 0
         - Description: Used to set up the Tx buffer for sending the MCTP Request/Response message payload.
         - Argument: Slice containing the MCTP message payload to be transmitted.
+        - The capsule reads each packet from this buffer, so it must stay allowed and unchanged until the transmit upcall. If the process exits first, the rest of the message is dropped. The userspace `Mctp` API keeps the buffer borrowed and holds a send lock per driver number until the upcall.
 
 3. Subscribe
     - Subscribe number 0:
@@ -382,9 +384,9 @@ pub struct App {
 pub struct VirtualMCTPDriver {
     mctp_sender: &dyn MCTPSender,
     apps : Grant<App, 2 /*upcalls*/, 1 /*allowro*/, 1/*allow_rw*/>,
-    app_id: Cell<Option<ProcessID>>,
+    /// App and allow buffer address of the send in flight.
+    active_tx: OptionalCell<TxSource>,
     msg_types: [u8],
-    kernel_msg_buffer: MapCell<SubSliceMut<'static, u8>>,
 }
 ```
 ### MCTP Send state
@@ -396,27 +398,29 @@ pub trait MCTPSender {
     /// In this case it is MCTPTxState which is instantiated at the time of
     fn set_client(&self, client: &dyn MCTPTxClient);
 
-    /// Sends the message to the MCTP kernel stack.
-    fn send_msg(&self, dest_eid: u8, msg_tag: u8, msg_payload: SubSliceMut<'static, u8>) -> Result<(), SubSliceMut<'static, u8>>;
+    /// Sends a `len`-byte message that the client copies in packet by packet with `read_tx`.
+    /// Call it again only after `send_done` returns: the mux keeps the tx state queued until then.
+    fn send_msg(&self, msg_type: u8, dest_eid: u8, msg_tag: u8, len: usize);
 }
 
-/// This is the trait implemented by VirtualMCTPDriver instance to get notified after
-/// message is sent.
+/// This is the trait implemented by VirtualMCTPDriver instance to supply the message
+/// bytes and to get notified after message is sent.
 /// The 'send_done' function in this trait is invoked after the MCTPSender
 /// has completed sending the requested message.
 pub trait MCTPTxClient {
-    fn send_done(&self, msg_tag: Option<u8>, result: Result<(), ErrorCode>, msg_payload: SubSliceMut<'static, u8> )
+    fn send_done(&self, dest_eid: u8, msg_type: u8, msg_tag: u8, result: Result<(), ErrorCode>);
+
+    /// Copies bytes `offset..offset + dst.len()` of the message being sent into `dst`.
+    fn read_tx(&self, offset: usize, dst: &mut [u8]) -> Result<(), ErrorCode>;
 }
 
 pub struct MCTPTxState<M:MCTPTransportBinding> {
     /// MCTP Mux driver reference
     mctp_mux_sender: &MuxMCTPDriver<M>,
-    /// Client to invoke when send done. This is set to the corresponding VirtualMCTPDriver instance.
+    /// Client to invoke when send done, and the source of the message bytes. This is set to the corresponding VirtualMCTPDriver instance.
     client: OptionalCell<&dyn MCTPTxClient>,
     /// next MCTPTxState node in the list
     next: ListLink<MCTPTxState<M: MCTPTransportBinding>>,
-    /// The message buffer is set by the virtual MCTP driver when it issues the Tx request.
-    msg_payload: MapCell<SubSliceMut<'static, u8>>,
 }
 ```
 
