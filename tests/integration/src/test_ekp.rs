@@ -1,12 +1,11 @@
 // Licensed under the Apache-2.0 license
 
 #[cfg(all(test, not(feature = "fpga_realtime")))]
-mod test {
+pub(crate) mod test {
     use crate::test::{start_runtime_hw_model, TestParams, TEST_LOCK};
     use caliptra_mcu_hw_model::McuHwModel;
     use caliptra_mcu_mbox_common::messages::{
-        DpeSignerContextCertReq, EndorsementAlgorithm, GetOcpLockEpochKeyReportReq,
-        MailboxReqHeader, SekState,
+        DpeSignerContextCertReq, EndorsementAlgorithm, GetOcpLockEpochKeyReportReq, SekState,
     };
     use caliptra_mcu_romtime::McuBootMilestones;
     use fips204::traits::{SerDes, Verifier as MldsaVerifier};
@@ -21,7 +20,7 @@ mod test {
     const MAP_LABEL_VAL: &str = "TCG EKP Feature Set Evidence";
     const VERSION_VAL: &str = "1.00";
 
-    fn setup_ekp_test_otp(set_perma: bool) -> Vec<u8> {
+    pub(crate) fn setup_ekp_test_otp(set_perma: bool) -> Vec<u8> {
         let mut otp = vec![0u8; 4096];
         // Slot 0: Sanitized
         crate::test_hek::test::setup_otp_hek(&mut otp, 0, true, false);
@@ -296,13 +295,8 @@ mod test {
         assert_eq!(report.hek_state_list, expected_hek_state_list);
     }
 
-    fn run_ekp_report_test(
-        set_perma: bool,
-        algo: EndorsementAlgorithm,
-    ) -> (Vec<u8>, [u8; 32], Vec<u8>) {
-        let _lock = TEST_LOCK.lock().unwrap();
+    fn start_ekp_report_hw(set_perma: bool) -> impl McuHwModel {
         let otp = setup_ekp_test_otp(set_perma);
-
         let mut hw = start_runtime_hw_model(TestParams {
             otp_memory: Some(otp),
             rom_only: false,
@@ -317,32 +311,46 @@ mod test {
             hw.mci_boot_milestones()
                 .contains(McuBootMilestones::FIRMWARE_MAILBOX_READY)
         });
+        hw
+    }
 
-        // Initialize DPE signer by retrieving the signer context certificate
-        let dpe_req = DpeSignerContextCertReq {
-            algorithm: algo,
-            ..Default::default()
-        };
-        let dpe_resp = hw
-            .mailbox_execute_req(dpe_req)
+    fn export_ekp_signer_cert(hw: &mut impl McuHwModel, algo: EndorsementAlgorithm) -> Vec<u8> {
+        let response = hw
+            .mailbox_execute_req(DpeSignerContextCertReq {
+                algorithm: algo,
+                ..Default::default()
+            })
             .expect("DPE signer context cert request failed");
-        let dpe_cert_len = dpe_resp.hdr.data_len as usize;
-        let dpe_cert_der = dpe_resp.cert_data[..dpe_cert_len].to_vec();
+        let cert_len = response.hdr.data_len as usize;
+        response.cert_data[..cert_len].to_vec()
+    }
 
-        let nonce = [0xAAu8; 32];
-        let sek_state = SekState::Programmed;
-
-        let req = GetOcpLockEpochKeyReportReq {
-            nonce,
-            sek_state: sek_state as u16,
-            algorithm: algo,
-            ..Default::default()
-        };
-        let resp = hw
-            .mailbox_execute_req(req)
+    fn request_ekp_report(
+        hw: &mut impl McuHwModel,
+        algo: EndorsementAlgorithm,
+        nonce: [u8; 32],
+    ) -> Vec<u8> {
+        let response = hw
+            .mailbox_execute_req(GetOcpLockEpochKeyReportReq {
+                nonce,
+                sek_state: SekState::Programmed as u16,
+                algorithm: algo,
+                ..Default::default()
+            })
             .expect("GetOcpLockEpochKeyReport mailbox command failed");
-        let data_len = resp.hdr.data_len as usize;
-        let data = resp.data[..data_len].to_vec();
+        let data_len = response.hdr.data_len as usize;
+        response.data[..data_len].to_vec()
+    }
+
+    fn run_ekp_report_test(
+        set_perma: bool,
+        algo: EndorsementAlgorithm,
+    ) -> (Vec<u8>, [u8; 32], Vec<u8>) {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let mut hw = start_ekp_report_hw(set_perma);
+        let dpe_cert_der = export_ekp_signer_cert(&mut hw, algo);
+        let nonce = [0xAAu8; 32];
+        let data = request_ekp_report(&mut hw, algo, nonce);
 
         (data, nonce, dpe_cert_der)
     }

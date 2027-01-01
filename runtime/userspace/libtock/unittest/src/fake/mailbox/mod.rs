@@ -11,6 +11,9 @@ pub struct FakeMailboxDriver {
     // Readied responses upon receipt of mailbox commands
     ready_responses: RefCell<Vec<CommandResponse>>,
 
+    // Commands that should fail immediately instead of receiving a response.
+    failed_responses: RefCell<Vec<u32>>,
+
     // Reference to the RW buffer that will be used to store the response
     // and will be passed to the kernel in the upcall
     response_buffer: RefCell<RwAllowBuffer>,
@@ -41,6 +44,7 @@ impl FakeMailboxDriver {
         Self {
             last_command: RefCell::new(None),
             ready_responses: RefCell::new(Vec::new()),
+            failed_responses: RefCell::new(Vec::new()),
             response_buffer: Default::default(),
             share_ref: Default::default(),
             read_only_buffer: Default::default(),
@@ -53,6 +57,10 @@ impl FakeMailboxDriver {
             command_id,
             response_data: response_data.to_vec(),
         });
+    }
+
+    pub fn add_failed_response(&self, command_id: u32) {
+        self.failed_responses.borrow_mut().push(command_id);
     }
 
     pub fn get_last_command(&self) -> Option<u32> {
@@ -80,6 +88,11 @@ impl SyscallDriver for FakeMailboxDriver {
 
         // Simulate storing the executed command
         *self.last_command.borrow_mut() = Some(arg0);
+
+        if self.failed_responses.borrow().first() == Some(&arg0) {
+            self.failed_responses.borrow_mut().remove(0);
+            return crate::command_return::failure(ErrorCode::Fail);
+        }
 
         // Pop a response
         let response = self.ready_responses.borrow()[0].clone();

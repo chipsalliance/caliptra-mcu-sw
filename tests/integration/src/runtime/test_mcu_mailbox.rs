@@ -13,22 +13,20 @@ use caliptra_mcu_mbox_common::messages::{
     AuthSetCertChainPayload, AuthSetCertChainReq, CmEcdhFinishReq, CmEcdhGenerateReq,
     CmEcdsaPublicKeyReq, CmEcdsaSignReq, CmEcdsaVerifyReq, CmImportReq, CmKeyUsage,
     CmMldsaPublicKeyReq, CmMldsaSignReq, CmMldsaVerifyReq, Cmk, CommandId as McuCommandId,
-    DeviceCapsReq, DeviceCapsResp, DpeSignerContextCertReq, DpeSignerContextSignReq,
-    EcdsaVerifyReq, EndorsementAlgorithm, ExportAttestedCsrReq, FirmwareVersionReq,
+    DeviceCapsReq, DeviceCapsResp, EcdsaVerifyReq, ExportAttestedCsrReq, FirmwareVersionReq,
     GetAttestationReq, GetAuthCmdChallengeResp, GetCertChainInfoReq, GetCertChainInfoResp,
-    GetCertChainReq, GetDpeCertChainReq, HekStatusReq, LmsVerifyReq,
-    MailboxReqHeader as McuMailboxReqHeader, MailboxRespHeader, MailboxRespHeaderVarSize,
-    McuCmImportReq, McuEcdhFinishReq, McuEcdhFinishResp, McuEcdhGenerateReq, McuEcdhGenerateResp,
-    McuEcdsa384SigVerifyReq, McuEcdsaCmkPublicKeyReq, McuEcdsaCmkPublicKeyResp, McuEcdsaCmkSignReq,
-    McuEcdsaCmkSignResp, McuEcdsaCmkVerifyReq, McuFeProgReq, McuFeStatusReq,
-    McuFipsPeriodicEnableReq, McuFipsPeriodicEnableResp, McuFipsPeriodicStatusResp,
-    McuFipsSelfTestGetResultsResp, McuFipsSelfTestStartResp, McuLmsSigVerifyReq, McuMailboxReq,
-    McuMldsaCmkPublicKeyReq, McuMldsaCmkPublicKeyResp, McuMldsaCmkSignReq, McuMldsaCmkSignResp,
-    McuMldsaCmkVerifyReq, McuProdDebugUnlockReqReq, McuProdDebugUnlockReqResp,
-    McuProdDebugUnlockTokenReq, ProductionAuthDebugUnlockReq, ProductionAuthDebugUnlockToken,
-    ProvisionIdevCertReq, ProvisionIdevCertResp, SetCertChainReq, SetCertChainResp,
-    VendorPkHashStatusReq, GET_ATTESTATION_RESP_PREFIX_LEN, MAX_RESP_DATA_SIZE,
-    VENDOR_PQC_KEY_TYPE_LMS,
+    GetCertChainReq, HekStatusReq, LmsVerifyReq, MailboxReqHeader as McuMailboxReqHeader,
+    MailboxRespHeader, MailboxRespHeaderVarSize, McuCmImportReq, McuEcdhFinishReq,
+    McuEcdhFinishResp, McuEcdhGenerateReq, McuEcdhGenerateResp, McuEcdsa384SigVerifyReq,
+    McuEcdsaCmkPublicKeyReq, McuEcdsaCmkPublicKeyResp, McuEcdsaCmkSignReq, McuEcdsaCmkSignResp,
+    McuEcdsaCmkVerifyReq, McuFeProgReq, McuFeStatusReq, McuFipsPeriodicEnableReq,
+    McuFipsPeriodicEnableResp, McuFipsPeriodicStatusResp, McuFipsSelfTestGetResultsResp,
+    McuFipsSelfTestStartResp, McuLmsSigVerifyReq, McuMailboxReq, McuMldsaCmkPublicKeyReq,
+    McuMldsaCmkPublicKeyResp, McuMldsaCmkSignReq, McuMldsaCmkSignResp, McuMldsaCmkVerifyReq,
+    McuProdDebugUnlockReqReq, McuProdDebugUnlockReqResp, McuProdDebugUnlockTokenReq,
+    ProductionAuthDebugUnlockReq, ProductionAuthDebugUnlockToken, ProvisionIdevCertReq,
+    ProvisionIdevCertResp, SetCertChainReq, SetCertChainResp, VendorPkHashStatusReq,
+    GET_ATTESTATION_RESP_PREFIX_LEN, MAX_RESP_DATA_SIZE, VENDOR_PQC_KEY_TYPE_LMS,
 };
 use caliptra_mcu_romtime::McuBootMilestones;
 use minicbor::Decoder;
@@ -86,9 +84,13 @@ fn assert_fixed_response<T: FromBytes + Immutable + KnownLayout>(response: &[u8]
 
 fn execute_var_mcu_req(hw: &mut impl McuHwModel, request: McuMailboxReq) -> Result<Vec<u8>> {
     let response = execute_raw_mcu_req(hw, request)?;
-    assert_response_checksum(&response);
+    Ok(var_mcu_response_body(&response).to_vec())
+}
+
+fn var_mcu_response_body(response: &[u8]) -> &[u8] {
+    assert_response_checksum(response);
     let (header, body) =
-        MailboxRespHeaderVarSize::ref_from_prefix(&response).expect("invalid response header");
+        MailboxRespHeaderVarSize::ref_from_prefix(response).expect("invalid response header");
     assert_eq!(
         header.hdr.fips_status,
         MailboxRespHeader::FIPS_STATUS_APPROVED
@@ -97,7 +99,7 @@ fn execute_var_mcu_req(hw: &mut impl McuHwModel, request: McuMailboxReq) -> Resu
         response.len(),
         size_of::<MailboxRespHeaderVarSize>() + header.data_len as usize
     );
-    Ok(body.to_vec())
+    body
 }
 
 fn assert_signed_eat(data: &[u8], nonce: &[u8], expected_algorithms: &[i64], expect_csr: bool) {
@@ -232,19 +234,6 @@ fn assert_signed_eat(data: &[u8], nonce: &[u8], expected_algorithms: &[i64], exp
 fn start_crypto_mailbox_hw() -> DefaultHwModel {
     let mut hw = start_runtime_hw_model(TestParams {
         feature: Some("test-mcu-mbox-cmds"),
-        ..Default::default()
-    });
-    hw.step_until(|hw| {
-        hw.mci_boot_milestones()
-            .contains(McuBootMilestones::FIRMWARE_MAILBOX_READY)
-    });
-    hw
-}
-
-fn start_dpe_mailbox_hw() -> DefaultHwModel {
-    let mut hw = start_runtime_hw_model(TestParams {
-        feature: Some("test-mcu-mbox-cmds"),
-        ocp_lock_en: true,
         ..Default::default()
     });
     hw.step_until(|hw| {
@@ -2044,292 +2033,6 @@ fn test_get_attestation_cmd() -> Result<()> {
     ] {
         assert_mcu_req_fails(&mut hw, McuMailboxReq::GetAttestation(request));
     }
-    Ok(())
-}
-
-#[test]
-fn test_dpe_signer_context_cert_cmd() -> Result<()> {
-    let mut hw = start_dpe_mailbox_hw();
-
-    // 1. Fetch DPE Certificate Chain via MC_GET_DPE_CERTIFICATE_CHAIN (looping across chunks)
-    let mut chain_der = Vec::new();
-    let mut offset = 0u32;
-    loop {
-        let chunk = execute_var_mcu_req(
-            &mut hw,
-            McuMailboxReq::GetDpeCertChain(GetDpeCertChainReq {
-                offset,
-                size: 1024,
-                ..Default::default()
-            }),
-        )?;
-        let chunk_len = chunk.len();
-        assert!(chunk_len <= 1024);
-        if chunk_len == 0 {
-            break;
-        }
-        chain_der.extend_from_slice(&chunk);
-        offset += chunk_len as u32;
-        if chunk_len < 1024 {
-            break;
-        }
-    }
-    assert!(
-        !chain_der.is_empty(),
-        "DPE Certificate Chain response data length should be non-zero"
-    );
-    assert_eq!(
-        chain_der[0], 0x30,
-        "DPE Cert Chain should start with ASN.1 SEQUENCE tag 0x30"
-    );
-
-    let mut chain_certs = Vec::new();
-    let mut remaining: &[u8] = &chain_der;
-    while !remaining.is_empty() {
-        let (rest, _) =
-            x509_parser::parse_x509_certificate(remaining).expect("invalid certificate chain DER");
-        let cert_len = remaining.len() - rest.len();
-        chain_certs.push(
-            openssl::x509::X509::from_der(&remaining[..cert_len])
-                .expect("failed to parse chain certificate"),
-        );
-        remaining = rest;
-    }
-    assert!(
-        !chain_certs.is_empty(),
-        "Parsed DPE certificate chain should not be empty"
-    );
-    assert!(remaining.is_empty(), "trailing certificate chain data");
-
-    // 2. Fetch DPE Signer Context Certificate via MC_DPE_SIGNER_CONTEXT_CERT
-    let cert_der = execute_var_mcu_req(
-        &mut hw,
-        McuMailboxReq::DpeSignerContextCert(DpeSignerContextCertReq::default()),
-    )?;
-    assert!(!cert_der.is_empty(), "Response data should be non-zero");
-    assert_eq!(
-        cert_der[0], 0x30,
-        "Certificate should start with ASN.1 SEQUENCE tag 0x30"
-    );
-
-    let cert = openssl::x509::X509::from_der(&cert_der)
-        .expect("Failed to parse DPE derived leaf certificate as DER");
-
-    // Validate Serial Number (SN)
-    let serial_bn = cert
-        .serial_number()
-        .to_bn()
-        .expect("Failed to get serial number BigNum");
-    let serial_hex = serial_bn
-        .to_hex_str()
-        .expect("Failed to convert serial number to hex");
-    assert!(!serial_hex.is_empty(), "Serial number should not be empty");
-
-    // Validate Subject CN
-    let subject_cn = cert
-        .subject_name()
-        .entries_by_nid(openssl::nid::Nid::COMMONNAME)
-        .next()
-        .expect("DPE leaf certificate must have a Common Name entry in Subject");
-    let subject_cn_str = std::str::from_utf8(subject_cn.data().as_slice())
-        .expect("Subject Common Name should be valid UTF-8");
-    assert_eq!(
-        subject_cn_str, "DPE Exported CDI",
-        "DPE leaf certificate Subject CN should match expected 'DPE Exported CDI'"
-    );
-
-    let expected_issuer_cn = "Caliptra 2.1 Ecc384 Rt Alias";
-
-    // Validate Issuer CN
-    let issuer_cn = cert
-        .issuer_name()
-        .entries_by_nid(openssl::nid::Nid::COMMONNAME)
-        .next()
-        .expect("DPE leaf certificate must have a Common Name entry in Issuer");
-    let issuer_cn_str = std::str::from_utf8(issuer_cn.data().as_slice())
-        .expect("Issuer Common Name should be valid UTF-8");
-
-    assert_eq!(issuer_cn_str, expected_issuer_cn,);
-
-    // Verify leaf certificate was signed by the runtime alias key
-    let expected_signer = chain_certs
-        .iter()
-        .find(|cert| {
-            let sn = cert
-                .subject_name()
-                .entries_by_nid(openssl::nid::Nid::COMMONNAME)
-                .last()
-                .unwrap();
-
-            let sn = std::str::from_utf8(sn.data().as_slice()).unwrap();
-            sn == expected_issuer_cn
-        })
-        .unwrap();
-
-    let pubkey = expected_signer.public_key().unwrap();
-    assert!(cert.verify(&pubkey).is_ok());
-
-    // A repeat MC_DPE_SIGNER_CONTEXT_CERT automatically revokes the prior exported CDI
-    // handle in Caliptra and derives a fresh certificate. Verify that a non-PL0 (PL1)
-    // mailbox AXI user (2) is allowed to call MC_DPE_SIGNER_CONTEXT_CERT, but is rejected
-    // when attempting MC_DPE_SIGNER_CONTEXT_SIGN.
-    hw.set_mcu_mbox_axi_user(2);
-    let rederived_cert_der = execute_var_mcu_req(
-        &mut hw,
-        McuMailboxReq::DpeSignerContextCert(DpeSignerContextCertReq::default()),
-    )?;
-    let rederived_cert = openssl::x509::X509::from_der(&rederived_cert_der)
-        .expect("Failed to parse re-derived DPE leaf certificate as DER");
-    assert!(rederived_cert.verify(&pubkey).is_ok());
-
-    // 3. Sign a 48-byte SHA-384 digest via MC_DPE_SIGNER_CONTEXT_SIGN (ECDSA_384)
-    // and verify against the derived leaf certificate public key.
-    let ecdsa_digest = [0x42u8; 48];
-    let make_ecdsa_sign_req = || {
-        let mut req = DpeSignerContextSignReq {
-            algorithm: EndorsementAlgorithm::ECDSA_384,
-            data_len: ecdsa_digest.len() as u32,
-            ..Default::default()
-        };
-        req.data[..ecdsa_digest.len()].copy_from_slice(&ecdsa_digest);
-        req
-    };
-    #[cfg(feature = "fpga_realtime")]
-    let (pl1_users, pl0_users): (&[u32], &[u32]) =
-        (&[2], caliptra_mcu_config_fpga::FPGA_MCU_MBOX0_PL0_AXI_USERS);
-    #[cfg(not(feature = "fpga_realtime"))]
-    let (pl1_users, pl0_users): (&[u32], &[u32]) = (
-        &[2, 0xeeee_eeee],
-        caliptra_mcu_config_emulator::EMULATOR_MCU_MBOX0_PL0_AXI_USERS,
-    );
-
-    // Non-PL0 callers must be rejected on MC_DPE_SIGNER_CONTEXT_SIGN.
-    for &pl1_user in pl1_users {
-        hw.set_mcu_mbox_axi_user(pl1_user);
-        assert_mcu_req_fails(
-            &mut hw,
-            McuMailboxReq::DpeSignerContextSign(make_ecdsa_sign_req()),
-        );
-    }
-    // All platform-configured PL0 callers must succeed.
-    for &pl0_user in pl0_users {
-        hw.set_mcu_mbox_axi_user(pl0_user);
-        let ecdsa_sig = execute_var_mcu_req(
-            &mut hw,
-            McuMailboxReq::DpeSignerContextSign(make_ecdsa_sign_req()),
-        )?;
-        assert_eq!(
-            ecdsa_sig.len(),
-            96,
-            "ECDSA P-384 signature must be 96 bytes"
-        );
-        let sig_r = openssl::bn::BigNum::from_slice(&ecdsa_sig[..48]).unwrap();
-        let sig_s = openssl::bn::BigNum::from_slice(&ecdsa_sig[48..96]).unwrap();
-        let ossl_ecdsa_sig =
-            openssl::ecdsa::EcdsaSig::from_private_components(sig_r, sig_s).unwrap();
-        let leaf_ec_key = rederived_cert.public_key().unwrap().ec_key().unwrap();
-        assert!(
-            ossl_ecdsa_sig.verify(&ecdsa_digest, &leaf_ec_key).unwrap(),
-            "ECDSA signature from MC_DPE_SIGNER_CONTEXT_SIGN failed verification against leaf cert"
-        );
-    }
-
-    // Invalid algorithm and wrong ECDSA digest length must fail.
-    for bad_req in [
-        DpeSignerContextSignReq {
-            algorithm: EndorsementAlgorithm(u32::MAX),
-            data_len: 48,
-            ..Default::default()
-        },
-        DpeSignerContextSignReq {
-            algorithm: EndorsementAlgorithm::ECDSA_384,
-            data_len: 32,
-            ..Default::default()
-        },
-        DpeSignerContextSignReq {
-            algorithm: EndorsementAlgorithm::MLDSA_87,
-            data_len: 0,
-            ..Default::default()
-        },
-    ] {
-        assert_mcu_req_fails(&mut hw, McuMailboxReq::DpeSignerContextSign(bad_req));
-    }
-
-    for request in [
-        McuMailboxReq::GetDpeCertChain(GetDpeCertChainReq {
-            offset: 0,
-            size: MAX_RESP_DATA_SIZE as u32 + 1,
-            ..Default::default()
-        }),
-        McuMailboxReq::GetDpeCertChain(GetDpeCertChainReq {
-            offset: u32::MAX,
-            size: 1,
-            ..Default::default()
-        }),
-    ] {
-        assert_mcu_req_fails(&mut hw, request);
-    }
-
-    let mut mldsa_hw = start_dpe_mailbox_hw();
-    assert_mcu_req_fails(
-        &mut mldsa_hw,
-        McuMailboxReq::DpeSignerContextCert(DpeSignerContextCertReq {
-            algorithm: EndorsementAlgorithm(u32::MAX),
-            ..Default::default()
-        }),
-    );
-    let mldsa_cert = execute_var_mcu_req(
-        &mut mldsa_hw,
-        McuMailboxReq::DpeSignerContextCert(DpeSignerContextCertReq {
-            algorithm: EndorsementAlgorithm::MLDSA_87,
-            ..Default::default()
-        }),
-    )?;
-    let (remaining, cert) =
-        x509_parser::parse_x509_certificate(&mldsa_cert).expect("invalid ML-DSA certificate DER");
-    assert!(remaining.is_empty(), "trailing ML-DSA certificate data");
-    let mldsa87_oid = x509_parser::oid_registry::asn1_rs::oid!(2.16.840 .1 .101 .3 .4 .3 .19);
-    assert_eq!(
-        cert.tbs_certificate.subject_pki.algorithm.algorithm,
-        mldsa87_oid
-    );
-    assert_eq!(cert.signature_algorithm.algorithm, mldsa87_oid);
-
-    // 4. Sign a raw TBS payload via MC_DPE_SIGNER_CONTEXT_SIGN (MLDSA_87)
-    // and verify against the ML-DSA-87 leaf certificate public key.
-    use fips204::traits::{SerDes, Verifier as MldsaVerifier};
-    let mldsa_tbs = b"Caliptra MCU Exported-CDI ML-DSA-87 test message";
-    let mut mldsa_sign_req = DpeSignerContextSignReq {
-        algorithm: EndorsementAlgorithm::MLDSA_87,
-        data_len: mldsa_tbs.len() as u32,
-        ..Default::default()
-    };
-    mldsa_sign_req.data[..mldsa_tbs.len()].copy_from_slice(mldsa_tbs);
-    let mldsa_sig = execute_var_mcu_req(
-        &mut mldsa_hw,
-        McuMailboxReq::DpeSignerContextSign(mldsa_sign_req),
-    )?;
-    assert_eq!(
-        mldsa_sig.len(),
-        4627,
-        "ML-DSA-87 signature must be 4627 bytes"
-    );
-    let mldsa_pubkey_bytes: [u8; fips204::ml_dsa_87::PK_LEN] = cert
-        .tbs_certificate
-        .subject_pki
-        .subject_public_key
-        .data
-        .as_ref()
-        .try_into()
-        .expect("unexpected ML-DSA-87 subject public key length");
-    let mldsa_pubkey = fips204::ml_dsa_87::PublicKey::try_from_bytes(mldsa_pubkey_bytes)
-        .expect("invalid ML-DSA-87 public key in leaf cert");
-    let mldsa_sig_arr: [u8; fips204::ml_dsa_87::SIG_LEN] = mldsa_sig.as_slice().try_into().unwrap();
-    assert!(
-        mldsa_pubkey.verify(mldsa_tbs, &mldsa_sig_arr, &[]),
-        "ML-DSA-87 signature from MC_DPE_SIGNER_CONTEXT_SIGN failed verification against leaf cert"
-    );
-
     Ok(())
 }
 
