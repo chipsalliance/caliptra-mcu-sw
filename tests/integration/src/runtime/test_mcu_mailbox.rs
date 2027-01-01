@@ -1965,6 +1965,7 @@ fn test_export_attested_csr_cmd() -> Result<()> {
 fn test_get_attestation_cmd() -> Result<()> {
     const FORMAT_QUERY: u32 = 0;
     const FORMAT_OCP_EAT: u32 = 1;
+    const FORMAT_PCR_QUOTE: u32 = 2;
     const ALGO_ECC384: u32 = 1;
     const ALGO_MLDSA87: u32 = 2;
     const SLOT_VENDOR: u32 = 0;
@@ -1988,7 +1989,7 @@ fn test_get_attestation_cmd() -> Result<()> {
         FORMAT_QUERY
     );
     let formats = u32::from_le_bytes(query[GET_ATTESTATION_RESP_PREFIX_LEN..].try_into().unwrap());
-    assert_eq!(formats, 1 << FORMAT_OCP_EAT);
+    assert_eq!(formats, (1 << FORMAT_OCP_EAT) | (1 << FORMAT_PCR_QUOTE));
 
     for algorithm in [ALGO_ECC384, ALGO_MLDSA87] {
         let expected_algorithm = match algorithm {
@@ -2014,6 +2015,29 @@ fn test_get_attestation_cmd() -> Result<()> {
         );
         let evidence = &body[GET_ATTESTATION_RESP_PREFIX_LEN..];
         assert_signed_eat(evidence, &nonce, &[expected_algorithm], false);
+
+        let body = execute_var_mcu_req(
+            &mut hw,
+            McuMailboxReq::GetAttestation(GetAttestationReq {
+                evidence_format: FORMAT_PCR_QUOTE,
+                algorithm,
+                pki_entity_slot: SLOT_VENDOR,
+                nonce,
+                ..Default::default()
+            }),
+        )?;
+        assert_eq!(
+            u32::from_le_bytes(body[..GET_ATTESTATION_RESP_PREFIX_LEN].try_into().unwrap()),
+            FORMAT_PCR_QUOTE
+        );
+        let evidence = &body[GET_ATTESTATION_RESP_PREFIX_LEN..];
+        let quote_len = match algorithm {
+            ALGO_ECC384 => 1840,
+            ALGO_MLDSA87 => 6388,
+            _ => unreachable!(),
+        };
+        assert_eq!(evidence.len(), quote_len);
+        assert_eq!(&evidence[32 * 48..32 * 48 + nonce.len()], &nonce);
     }
 
     for request in [

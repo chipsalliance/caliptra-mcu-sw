@@ -23,14 +23,42 @@ pub(crate) async fn test_caliptra_mailbox() {
 
     let response_buffer = &mut [0u8; core::mem::size_of::<QuotePcrsEcc384Resp>()];
 
+    for capacity in [
+        core::mem::size_of::<caliptra_api::mailbox::MailboxRespHeader>(),
+        response_buffer.len() - 1,
+    ] {
+        response_buffer.fill(0xA5);
+        match mailbox
+            .execute(
+                QuotePcrsEcc384Req::ID.0,
+                req_data,
+                &mut response_buffer[..capacity],
+            )
+            .await
+        {
+            Err(MailboxError::MailboxError(0xffff_fffe)) => {}
+            result => {
+                println!("Expected response-length rejection, got {:?}", result);
+                test_exit(1);
+            }
+        }
+        if response_buffer.iter().any(|byte| *byte != 0xA5) {
+            println!("Rejected response modified the receive buffer");
+            test_exit(1);
+        }
+    }
+
     println!("Sending QUOTE_PCRS command");
 
-    if let Err(err) = mailbox
+    match mailbox
         .execute(QuotePcrsEcc384Req::ID.0, req_data, response_buffer)
         .await
     {
-        println!("Mailbox command failed with err {:?}", err);
-        test_exit(1);
+        Ok(len) if len == response_buffer.len() => {}
+        result => {
+            println!("Mailbox recovery failed: {:?}", result);
+            test_exit(1);
+        }
     }
 
     println!("Mailbox command success");
