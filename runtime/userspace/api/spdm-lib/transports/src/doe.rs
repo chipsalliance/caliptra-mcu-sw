@@ -45,6 +45,11 @@ const DOE_TYPE_SPDM: u8 = 1;
 /// Data object type for SPDM Secured Messages.
 const DOE_TYPE_SECURE_SPDM: u8 = 2;
 
+/// Secured Message bytes around the SPDM message on DOE (DSP0277): session
+/// ID (4) + length (2) + application data length (2) + AES-GCM MAC (16). DOE
+/// carries no sequence number.
+const DOE_SECURED_MSG_OVERHEAD: usize = 4 + 2 + 2 + 16;
+
 /// Default SPDM `DataTransferSize` (payload bytes) when a caller uses
 /// [`McuSpdmDoeTransport::new`]. This is a transport convenience default,
 /// **not** a profile policy: an integration with a larger transfer-size
@@ -98,14 +103,16 @@ impl McuSpdmDoeTransport {
 }
 
 /// Bounds the configured `transfer_size` by the driver-reported message
-/// capacity, reserving the DOE header.
+/// capacity, reserving the DOE header and the secured-message overhead so
+/// a full-size Secured Message also fits the mailbox.
 ///
-/// Returns the SPDM payload MTU: `min(transfer_size, driver_max - header)`.
+/// Returns the SPDM payload MTU:
+/// `min(transfer_size, driver_max - header - secured_overhead)`.
 /// A driver that reports 0 or a too-small `max_message_size` yields a smaller
 /// (possibly 0) MTU rather than panicking — the integrator is responsible for
 /// enforcing any profile minimum against the reported `mtu()` at init.
 pub(crate) fn bound_mtu(driver_max: usize, transfer_size: usize) -> usize {
-    transfer_size.min(driver_max.saturating_sub(DOE_HEADER_SIZE))
+    transfer_size.min(driver_max.saturating_sub(DOE_HEADER_SIZE + DOE_SECURED_MSG_OVERHEAD))
 }
 
 impl Default for McuSpdmDoeTransport {
@@ -122,8 +129,9 @@ impl SpdmPalTransport for McuSpdmDoeTransport {
 
     /// Reports the SPDM payload `DataTransferSize`: the integrator-configured
     /// `transfer_size` bounded by the driver-reported message capacity (less
-    /// the DOE header). The stack advertises `MaxSPDMmsgSize` independently and
-    /// chunks messages larger than this MTU via CHUNK_SEND/CHUNK_GET, so a
+    /// the DOE header and secured-message overhead). The stack advertises
+    /// `MaxSPDMmsgSize` independently and chunks messages larger than this
+    /// MTU via CHUNK_SEND/CHUNK_GET, so a
     /// smaller transfer buffer is a valid integration. Any profile minimum
     /// (e.g. a 4 KiB `DataTransferSize`) is enforced by the integrator against
     /// this value at init — the transport never panics on a small driver MTU.
@@ -136,7 +144,11 @@ impl SpdmPalTransport for McuSpdmDoeTransport {
         DOE_HEADER_SIZE
     }
 
-    fn send_len_alignment(&self) -> usize {
+    fn secured_message_overhead(&self) -> usize {
+        DOE_SECURED_MSG_OVERHEAD
+    }
+
+    fn frame_len_alignment(&self) -> usize {
         4 // DOE data objects must be DWORD-aligned
     }
 
@@ -217,7 +229,10 @@ mod tests {
     fn small_driver_max_does_not_panic() {
         // A driver reporting far below the configured transfer size must yield
         // a smaller MTU, never a release panic (the regression this fixes).
-        assert_eq!(bound_mtu(64, 4096), 64 - DOE_HEADER_SIZE);
+        assert_eq!(
+            bound_mtu(64, 4096),
+            64 - DOE_HEADER_SIZE - DOE_SECURED_MSG_OVERHEAD
+        );
     }
 
     #[test]
@@ -233,7 +248,20 @@ mod tests {
 
     #[test]
     fn exact_floor_reports_full_transfer_size() {
-        assert_eq!(bound_mtu(4096 + DOE_HEADER_SIZE, 4096), 4096);
+        assert_eq!(
+            bound_mtu(4096 + DOE_HEADER_SIZE + DOE_SECURED_MSG_OVERHEAD, 4096),
+            4096
+        );
+    }
+
+    #[test]
+    fn driver_max_reserves_secured_overhead() {
+        // A mailbox that only fits a plain full-size frame lowers the MTU so a
+        // full-size Secured Message also fits.
+        assert_eq!(
+            bound_mtu(4096 + DOE_HEADER_SIZE, 4096),
+            4096 - DOE_SECURED_MSG_OVERHEAD
+        );
     }
 
     #[test]
@@ -241,7 +269,7 @@ mod tests {
         let transport = McuSpdmDoeTransport::default();
         assert!(transport.secure_message_supported());
         assert_eq!(transport.header_size(), 8);
-        assert_eq!(transport.send_len_alignment(), 4);
+        assert_eq!(transport.frame_len_alignment(), 4);
 
         for object_type in [DOE_TYPE_SPDM, DOE_TYPE_SECURE_SPDM] {
             for payload_len in [1usize, 2, 3, 4, 1019, 1020, 1021, 1023, 1024] {

@@ -13,9 +13,11 @@
 //!
 //! On every `recv_request`:
 //!
-//! 1. A single `header_size + mtu` buffer is allocated; the transport
-//!    writes both its framing header *and* the SPDM payload into it
-//!    (no shift / copy is performed afterwards).
+//! 1. A single `header_size + mtu` buffer is allocated, plus
+//!    the transport's secured-message overhead (`DataTransferSize`
+//!    excludes it); the transport writes
+//!    both its framing header *and* the SPDM payload into it (no shift /
+//!    copy is performed afterwards).
 //! 2. The buffer is shrunk to the actual frame length, releasing the
 //!    trailing slots back to the pool.
 //! 3. The resulting [`McuSpdmIo`] is returned to the stack and keeps
@@ -112,7 +114,7 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalIoTransport for McuSp
     }
 
     fn send_len_alignment(&self) -> usize {
-        self.transport_send_len_alignment()
+        self.transport_frame_len_alignment()
     }
 
     /// Maximum SPDM payload the transport will carry in a single
@@ -129,7 +131,8 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalIoTransport for McuSp
     /// Blocks until the next SPDM request arrives from the peer.
     ///
     /// Resets the per-IO allocator, reserves a single
-    /// `header_size + mtu` scratch buffer, lets the transport fill
+    /// `header_size + mtu` scratch buffer (plus the transport's
+    /// secured-message overhead), lets the transport fill
     /// it in place, and shrinks the buffer to the actual frame
     /// length. The returned [`McuSpdmIo`] owns the slots backing
     /// the frame for the duration of the exchange.
@@ -140,9 +143,8 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalIoTransport for McuSp
     ///
     /// # Errors
     ///
-    /// * `OUT_OF_MEMORY` — the scratch region is too small for
-    ///   `header_size + mtu` bytes (configuration error at
-    ///   construction time).
+    /// * `OUT_OF_MEMORY` — the scratch region is too small for the
+    ///   receive buffer (configuration error at construction time).
     /// * Any [`McuErrorCode`] surfaced by the underlying
     ///   [`SpdmPalTransport::recv_request`].
     async fn recv_request(&self) -> McuResult<Self::Io<'_>> {
@@ -150,14 +152,24 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalIoTransport for McuSp
         // buffer (if any) lives on ConnectionState and survives across cycles.
 
         // Need room for header + MTU; the transport writes both into the
-        // same buffer (no shifting).
+        // same buffer (no shifting). A secured request may carry a full
+        // MTU of SPDM plus the secured-message overhead. Round up to the
+        // frame granularity so the padded tail of a full-size frame fits.
         let header = self.transport_header_size();
         let mtu = self.transport_mtu();
-        let mut buf = self.allocator.alloc_bytes(header + mtu)?;
+        let sec_msg_overhead = self.transport_sec_msg_overhead();
+        let align = self.transport_frame_len_alignment();
+        let frame_len = (header + mtu + sec_msg_overhead + align - 1) & !(align - 1);
+        let mut buf = self.allocator.alloc_bytes(frame_len)?;
 
         // SAFETY: single-task responder; no other `&mut` borrow exists.
         let transport = unsafe { self.transport_mut() };
         let (kind, len) = transport.recv_request(buf.as_mut_slice()).await?;
+        // Plain messages keep the previous `header + mtu` bound.
+        let len = match kind {
+            SpdmPalIoKind::Message => len.min(header + mtu),
+            SpdmPalIoKind::SecuredMessage => len,
+        };
         buf.shrink(len)?;
 
         Ok(McuSpdmIo {
@@ -204,5 +216,136 @@ impl<M: MeasurementProvider, S: EndorsementStorage> SpdmPalIoTransport for McuSp
         // and no overlapping send is in flight.
         let transport = unsafe { self.transport_mut() };
         transport.send_response(kind, msg).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate alloc;
+    use alloc::boxed::Box;
+    use alloc::vec;
+    use async_trait::async_trait;
+    use caliptra_mcu_cert_store::SharedCertStore;
+    use core::ptr::NonNull;
+    use futures::executor::block_on;
+
+    const HEADER: usize = 8;
+    const MTU: usize = 64;
+    const SEC_MSG_OVERHEAD: usize = 24;
+
+    struct NoMeasurements;
+
+    impl MeasurementProvider for NoMeasurements {
+        const SCRATCH_SIZE: usize = 0;
+
+        fn measurement_info(&self) -> &[MeasurementInfo] {
+            &[]
+        }
+
+        async fn get_measurement_value(
+            &self,
+            _index: u8,
+            _nonce: Option<&[u8; SPDM_NONCE_LEN]>,
+            _asym_algo: SpdmPalAsymAlgo,
+            _out: &mut [u8],
+            _scratch: &mut [u8],
+            _alloc: &BitmapAllocator,
+        ) -> McuResult<usize> {
+            Ok(0)
+        }
+    }
+
+    /// Delivers one frame of `frame_len` bytes. Like the DOE capsule, it
+    /// copies only whole `align`-byte units that fit the receive buffer.
+    struct FrameTransport {
+        kind: SpdmPalIoKind,
+        frame_len: usize,
+        mtu: usize,
+        align: usize,
+    }
+
+    #[async_trait]
+    impl SpdmPalTransport for FrameTransport {
+        fn secure_message_supported(&self) -> bool {
+            true
+        }
+
+        fn mtu(&self) -> usize {
+            self.mtu
+        }
+
+        fn header_size(&self) -> usize {
+            HEADER
+        }
+
+        fn secured_message_overhead(&self) -> usize {
+            SEC_MSG_OVERHEAD
+        }
+
+        fn frame_len_alignment(&self) -> usize {
+            self.align
+        }
+
+        async fn recv_request(&mut self, buf: &mut [u8]) -> McuResult<(SpdmPalIoKind, usize)> {
+            let len = self.frame_len.min(buf.len() / self.align * self.align);
+            buf[..len].fill(0xa5);
+            Ok((self.kind, len))
+        }
+
+        async fn send_response(&mut self, _kind: SpdmPalIoKind, _msg: &mut [u8]) -> McuResult<()> {
+            Ok(())
+        }
+    }
+
+    fn pal_receiving(kind: SpdmPalIoKind, frame_len: usize) -> McuSpdmPal<NoMeasurements> {
+        pal_receiving_aligned(kind, frame_len, MTU, 1)
+    }
+
+    fn pal_receiving_aligned(
+        kind: SpdmPalIoKind,
+        frame_len: usize,
+        mtu: usize,
+        align: usize,
+    ) -> McuSpdmPal<NoMeasurements> {
+        static CERTS: SharedCertStore = SharedCertStore::new();
+        const CAPACITY: usize = 1024;
+        let buf = vec![0u8; CAPACITY + BITMAP_SLOT_SIZE].leak();
+        let off = (buf.as_ptr() as usize).wrapping_neg() & (BITMAP_SLOT_SIZE - 1);
+        let ptr = NonNull::new(buf[off..].as_mut_ptr()).unwrap();
+        let allocator = Box::leak(Box::new(unsafe { BitmapAllocator::new(ptr, CAPACITY) }));
+        let transport = Box::new(FrameTransport {
+            kind,
+            frame_len,
+            mtu,
+            align,
+        });
+        unsafe { McuSpdmPal::new(transport, allocator, &CERTS, NoMeasurements, mtu, mtu) }
+    }
+
+    #[test]
+    fn secured_request_with_full_mtu_payload_is_not_truncated() {
+        let frame_len = HEADER + MTU + SEC_MSG_OVERHEAD;
+        let pal = pal_receiving(SpdmPalIoKind::SecuredMessage, frame_len);
+        let io = block_on(pal.recv_request()).unwrap();
+        assert_eq!(io.request().len(), MTU + SEC_MSG_OVERHEAD);
+    }
+
+    #[test]
+    fn plain_request_stays_bounded_by_mtu() {
+        let frame_len = HEADER + MTU + SEC_MSG_OVERHEAD;
+        let pal = pal_receiving(SpdmPalIoKind::Message, frame_len);
+        let io = block_on(pal.recv_request()).unwrap();
+        assert_eq!(io.request().len(), MTU);
+    }
+
+    #[test]
+    fn padded_secured_request_with_unaligned_mtu_is_not_truncated() {
+        // A DWORD-granular transport pads a full secured frame to a whole DWORD.
+        let mtu = 62;
+        let frame_len = (HEADER + mtu + SEC_MSG_OVERHEAD).next_multiple_of(4);
+        let pal = pal_receiving_aligned(SpdmPalIoKind::SecuredMessage, frame_len, mtu, 4);
+        let io = block_on(pal.recv_request()).unwrap();
+        assert_eq!(io.request().len(), frame_len - HEADER);
     }
 }

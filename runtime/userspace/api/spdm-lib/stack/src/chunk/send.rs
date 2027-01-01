@@ -112,15 +112,23 @@ pub(crate) async fn handle_chunk_send<
             }
         }
         Err(ChunkProcessError::Spdm(e)) => Err(e),
-        Err(ChunkProcessError::Early {
+        Err(ChunkProcessError::ErrorAck {
             handle,
             chunk_seq_num,
+            error,
+            early_error,
         }) => {
             abort_active_streaming_request(state, pal, io, vdm).await;
-            let mut error = [0u8; 4];
-            let error = encode_error_response(&mut error, state.version, SPDM_INVALID_REQUEST)?;
             state.reset_chunk_assembly();
-            build_chunk_send_ack(pal, io, state.version, true, handle, chunk_seq_num, error)
+            build_chunk_send_error_ack(
+                pal,
+                io,
+                state.version,
+                early_error,
+                handle,
+                chunk_seq_num,
+                error,
+            )
         }
     }
 }
@@ -172,13 +180,22 @@ fn build_chunk_send_error_ack<'a, Pal: SpdmPal>(
     pal: &'a Pal,
     io: &<Pal as SpdmPalIoTransport>::Io<'_>,
     version: SpdmVersion,
+    early_error: bool,
     handle: u8,
     chunk_seq_num: u32,
     error: SpdmError,
 ) -> SpdmResult<PalBytes<'a, Pal>> {
     let mut response = [0u8; SpdmMsgHdrPdu::SIZE + 2 + CALIPTRA_EXTENDED_ERROR_SIZE];
     let response = encode_error_response(&mut response[..], version, error)?;
-    build_chunk_send_ack(pal, io, version, false, handle, chunk_seq_num, response)
+    build_chunk_send_ack(
+        pal,
+        io,
+        version,
+        early_error,
+        handle,
+        chunk_seq_num,
+        response,
+    )
 }
 
 /// Staging buffer size for `ResponseToLargeRequest` inside CHUNK_SEND_ACK.
@@ -189,7 +206,15 @@ const DEBUG_UNLOCK_VENDOR_ID: [u8; 4] =
 
 enum ChunkProcessError {
     Spdm(SpdmError),
-    Early { handle: u8, chunk_seq_num: u32 },
+    /// Error returned to the large request inside CHUNK_SEND_ACK.
+    /// `early_error` is clear only when the error was found while
+    /// processing a correctly framed last chunk.
+    ErrorAck {
+        handle: u8,
+        chunk_seq_num: u32,
+        error: SpdmError,
+        early_error: bool,
+    },
 }
 
 async fn process_chunk_send<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
@@ -235,14 +260,19 @@ async fn process_chunk_send<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     let chunk_size = chunk_req.chunk_size.get() as usize;
     let last_chunk = (chunk_req.chunk_sender_attr & CHUNK_ATTR_LAST_CHUNK) != 0;
     if (chunk_req.chunk_sender_attr & !CHUNK_ATTR_LAST_CHUNK) != 0 {
-        return Err(ChunkProcessError::Early {
+        return Err(ChunkProcessError::ErrorAck {
             handle,
             chunk_seq_num,
+            error: SPDM_INVALID_REQUEST,
+            early_error: true,
         });
     }
 
-    if !state.large_msg_ctx.request_in_progress() {
-        process_first_chunk(
+    // DSP0274 EarlyErrorDetected means an error found before the last
+    // chunk. Once a correctly framed last chunk is received, a handler
+    // error is the response to the large request.
+    let (result, early_error) = if !state.large_msg_ctx.request_in_progress() {
+        let result = process_first_chunk(
             state,
             pal,
             io,
@@ -255,29 +285,31 @@ async fn process_chunk_send<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
             session_id,
             set_certificate_allowed,
         )
-        .await
-        .map_err(|_| ChunkProcessError::Early {
-            handle,
-            chunk_seq_num,
-        })?;
+        .await;
+        (result, true)
     } else {
-        process_next_chunk(
+        match validate_next_chunk(
             state,
             pal,
-            io,
-            vdm,
             handle,
             chunk_seq_num,
             chunk_size,
             last_chunk,
             rest,
-        )
-        .await
-        .map_err(|_| ChunkProcessError::Early {
-            handle,
-            chunk_seq_num,
-        })?;
-    }
+        ) {
+            Some(chunk) => (
+                process_next_chunk(state, pal, io, vdm, handle, chunk_seq_num, chunk).await,
+                !last_chunk,
+            ),
+            None => (Err(SPDM_INVALID_REQUEST), true),
+        }
+    };
+    result.map_err(|error| ChunkProcessError::ErrorAck {
+        handle,
+        chunk_seq_num,
+        error,
+        early_error,
+    })?;
 
     Ok(ChunkInfo {
         handle,
@@ -300,9 +332,9 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     rest: &[u8],
     session_id: Option<u32>,
     set_certificate_allowed: bool,
-) -> Result<(), ()> {
+) -> SpdmResult<()> {
     let Some((size_bytes, chunk_data)) = rest.split_first_chunk::<4>() else {
-        return Err(());
+        return Err(SPDM_INVALID_REQUEST);
     };
     let large_msg_size = u32::from_le_bytes(*size_bytes) as usize;
 
@@ -310,10 +342,10 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     // is transport framing, not SPDM. Taking the slice first also proves
     // `chunk_data.len() >= chunk_size`, so the slack below cannot underflow.
     let Some(chunk) = chunk_data.get(..chunk_size) else {
-        return Err(());
+        return Err(SPDM_INVALID_REQUEST);
     };
     if !trailing_slack_is_transport_padding(pal, chunk_data.len(), chunk_size) {
-        return Err(());
+        return Err(SPDM_INVALID_REQUEST);
     }
     let min_chunk_size = CapabilitiesBody::MIN_DATA_TRANSFER_SIZE as usize
         - SpdmMsgHdrPdu::SIZE
@@ -329,13 +361,16 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
         || large_msg_size <= pal.mtu()
         || large_msg_size > pal.max_inbound_spdm_request_size();
     if invalid {
-        return Err(());
+        return Err(SPDM_INVALID_REQUEST);
+    }
+    if chunk.first() != Some(&state.version.to_u8()) {
+        return Err(SPDM_VERSION_MISMATCH);
     }
     #[cfg(feature = "set-certificate")]
     {
         if let Some(required_len) = required_stream_prefix_len(chunk) {
             if !set_certificate_allowed {
-                return Err(());
+                return Err(SPDM_UNEXPECTED_REQUEST);
             }
             let mut prefix = StreamPrefixState {
                 data: [0; super::STREAM_PREFIX_CAPACITY],
@@ -344,21 +379,18 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
             prefix
                 .data
                 .get_mut(..chunk.len())
-                .ok_or(())?
+                .ok_or(SPDM_INVALID_REQUEST)?
                 .copy_from_slice(chunk);
             if required_len > prefix.data.len() {
-                return Err(());
+                return Err(SPDM_INVALID_REQUEST);
             }
-            state
-                .large_msg_ctx
-                .init_streaming_request(
-                    handle,
-                    large_msg_size,
-                    chunk.len(),
-                    ActiveLargeRequest::Prefix(prefix),
-                    session_id,
-                )
-                .map_err(|_| ())?;
+            state.large_msg_ctx.init_streaming_request(
+                handle,
+                large_msg_size,
+                chunk.len(),
+                ActiveLargeRequest::Prefix(prefix),
+                session_id,
+            )?;
             return Ok(());
         }
     }
@@ -373,8 +405,7 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
         session_id,
         set_certificate_allowed,
     )
-    .await
-    .map_err(|_| ())?
+    .await?
     {
         return Ok(());
     }
@@ -382,50 +413,46 @@ async fn process_first_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     {
         // Only non-streamed requests consume the persistent scratch buffer.
         if large_msg_size > pal.large_buffered_msg_capacity() {
-            return Err(());
+            return Err(SPDM_INVALID_REQUEST);
         }
         let rent_buf = match pal.alloc_large_buf(large_msg_size) {
             Ok(buf) => buf,
-            Err(_) => return Err(()),
+            Err(_) => return Err(SPDM_INVALID_REQUEST),
         };
         if state
             .large_msg_ctx
             .init_request(handle, large_msg_size, chunk, rent_buf, session_id)
             .is_err()
         {
-            return Err(());
+            return Err(SPDM_INVALID_REQUEST);
         }
         Ok(())
     }
     #[cfg(not(any(test, feature = "generic-large-request")))]
     {
-        Err(())
+        Err(SPDM_INVALID_REQUEST)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn process_next_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
-    state: &mut ConnectionState<Pal::State, <Pal as SpdmPalAlloc>::LargeBuf>,
+/// Validates the framing of a non-first chunk and returns its SPDM data.
+fn validate_next_chunk<'r, Pal: SpdmPal>(
+    state: &ConnectionState<Pal::State, <Pal as SpdmPalAlloc>::LargeBuf>,
     pal: &Pal,
-    io: &<Pal as SpdmPalIoTransport>::Io<'_>,
-    vdm: &Vdm,
     handle: u8,
     chunk_seq_num: u32,
     chunk_size: usize,
     last_chunk: bool,
-    rest: &[u8],
-) -> Result<(), ()> {
+    rest: &'r [u8],
+) -> Option<&'r [u8]> {
     let bytes_received = state.large_msg_ctx.state.bytes_received as usize;
     let large_msg_size = state.large_msg_ctx.state.large_msg_size as usize;
     let end = bytes_received.saturating_add(chunk_size);
 
     // See `process_first_chunk`: `chunk_size` bounds the SPDM message, and the
     // slice proves `rest.len() >= chunk_size` before the slack is computed.
-    let Some(chunk) = rest.get(..chunk_size) else {
-        return Err(());
-    };
+    let chunk = rest.get(..chunk_size)?;
     if !trailing_slack_is_transport_padding(pal, rest.len(), chunk_size) {
-        return Err(());
+        return None;
     }
     let min_chunk_size = CapabilitiesBody::MIN_DATA_TRANSFER_SIZE as usize
         - SpdmMsgHdrPdu::SIZE
@@ -436,9 +463,18 @@ async fn process_next_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
         || end > large_msg_size
         || (last_chunk && end != large_msg_size)
         || (!last_chunk && (end >= large_msg_size || chunk_size < min_chunk_size));
-    if invalid {
-        return Err(());
-    }
+    (!invalid).then_some(chunk)
+}
+
+async fn process_next_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
+    state: &mut ConnectionState<Pal::State, <Pal as SpdmPalAlloc>::LargeBuf>,
+    pal: &Pal,
+    io: &<Pal as SpdmPalIoTransport>::Io<'_>,
+    vdm: &Vdm,
+    handle: u8,
+    chunk_seq_num: u32,
+    chunk: &[u8],
+) -> SpdmResult<()> {
     #[cfg(feature = "set-certificate")]
     let algo = state.asym_algo();
     match state.large_msg_ctx.active_request_mut() {
@@ -449,54 +485,48 @@ async fn process_next_chunk<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
                 .append_request(handle, chunk_seq_num, chunk)
                 .is_err()
             {
-                return Err(());
+                return Err(SPDM_INVALID_REQUEST);
             }
         }
         #[cfg(feature = "set-certificate")]
         Some(ActiveLargeRequest::Prefix(_)) => {
-            let consumed = continue_setcert_prefix(state, pal, io, handle, chunk)
-                .await
-                .map_err(|_| ())?;
-            let remaining = chunk.get(consumed..).ok_or(())?;
+            let consumed = continue_setcert_prefix(state, pal, io, handle, chunk).await?;
+            let remaining = chunk.get(consumed..).ok_or(SPDM_INVALID_REQUEST)?;
             if !remaining.is_empty() {
-                let active = state.large_msg_ctx.active_request_mut().ok_or(())?;
+                let active = state
+                    .large_msg_ctx
+                    .active_request_mut()
+                    .ok_or(SPDM_INVALID_REQUEST)?;
                 match active {
                     #[cfg(feature = "set-certificate")]
                     ActiveLargeRequest::SetCertificate(stream) => {
                         set_certificate::continue_set_certificate_stream(
                             pal, io, algo, stream, remaining,
                         )
-                        .await
-                        .map_err(|_| ())?;
+                        .await?;
                     }
-                    _ => return Err(()),
+                    _ => return Err(SPDM_INVALID_REQUEST),
                 }
             }
             state
                 .large_msg_ctx
-                .append_streaming_request(handle, chunk_seq_num, chunk.len())
-                .map_err(|_| ())?;
+                .append_streaming_request(handle, chunk_seq_num, chunk.len())?;
         }
         #[cfg(feature = "set-certificate")]
         Some(ActiveLargeRequest::SetCertificate(stream)) => {
-            set_certificate::continue_set_certificate_stream(pal, io, algo, stream, chunk)
-                .await
-                .map_err(|_| ())?;
+            set_certificate::continue_set_certificate_stream(pal, io, algo, stream, chunk).await?;
             state
                 .large_msg_ctx
-                .append_streaming_request(handle, chunk_seq_num, chunk.len())
-                .map_err(|_| ())?;
+                .append_streaming_request(handle, chunk_seq_num, chunk.len())?;
         }
         Some(ActiveLargeRequest::AuthorizeDebugUnlockToken { .. }) => {
             vdm.continue_authorize_debug_unlock_token_stream(chunk, pal, io)
-                .await
-                .map_err(|_| ())?;
+                .await?;
             state
                 .large_msg_ctx
-                .append_streaming_request(handle, chunk_seq_num, chunk.len())
-                .map_err(|_| ())?;
+                .append_streaming_request(handle, chunk_seq_num, chunk.len())?;
         }
-        None => return Err(()),
+        None => return Err(SPDM_INVALID_REQUEST),
     }
 
     Ok(())
@@ -598,9 +628,6 @@ async fn try_start_streaming_request<Pal: SpdmPal, Vdm: SpdmVdmBackend>(
     _set_certificate_allowed: bool,
 ) -> SpdmResult<bool> {
     let (hdr, body) = SpdmMsgHdrPdu::ref_from_prefix(first).map_err(|_| SPDM_INVALID_REQUEST)?;
-    if hdr.version != state.version.to_u8() {
-        return Err(SPDM_INVALID_REQUEST);
-    }
     match hdr.code {
         #[cfg(feature = "set-certificate")]
         ReqRespCode::SET_CERTIFICATE => {
@@ -781,6 +808,7 @@ async fn build_final_chunk_send_ack<
                     pal,
                     io,
                     state.version,
+                    false,
                     handle,
                     chunk_seq_num,
                     SPDM_UNSPECIFIED,
@@ -1033,7 +1061,15 @@ async fn build_final_chunked_key_exchange_response<'a, Pal: SpdmPal, const MAX_S
     if let Err(err) = validation {
         drop(guard);
         state.reset_chunk_assembly();
-        return build_chunk_send_error_ack(pal, io, state.version, handle, chunk_seq_num, err);
+        return build_chunk_send_error_ack(
+            pal,
+            io,
+            state.version,
+            false,
+            handle,
+            chunk_seq_num,
+            err,
+        );
     }
 
     // The handler may now register the response in the same large-message
@@ -1069,7 +1105,9 @@ async fn build_final_chunked_key_exchange_response<'a, Pal: SpdmPal, const MAX_S
             let spdm = resp.get(head..head + spdm_len).ok_or(SPDM_UNSPECIFIED)?;
             build_chunk_send_ack(pal, io, state.version, false, handle, chunk_seq_num, spdm)
         }
-        Err(err) => build_chunk_send_error_ack(pal, io, state.version, handle, chunk_seq_num, err),
+        Err(err) => {
+            build_chunk_send_error_ack(pal, io, state.version, false, handle, chunk_seq_num, err)
+        }
     }
 }
 
@@ -1980,6 +2018,184 @@ mod tests {
 
         assert_eq!(rsp[1], ReqRespCode::CHUNK_SEND_ACK.0);
         assert_ne!(rsp[2] & CHUNK_ACK_ATTR_EARLY_ERROR, 0);
+        let error = &rsp[rsp.len() - 4..];
+        assert_eq!(error[1], ReqRespCode::ERROR.0);
+        assert_eq!(error[2], SPDM_INVALID_REQUEST.spec_byte());
+        assert!(!state.large_msg_ctx.request_in_progress());
+    }
+
+    #[test]
+    fn incoming_chunk_reports_version_mismatch_in_early_error() {
+        let pal = TestPal {
+            mtu: 96,
+            large_buffered_msg_capacity: 256,
+            ..TestPal::default()
+        };
+        let mut state = chunking_state();
+        let mut sessions = test_sessions();
+        let vdm = CaptureVdmBackend::new();
+        let host_mailbox_payload = vec![0x5au8; 4 + 96];
+        let mut large_req = vendor_defined_authorize_debug_unlock_request(&host_mailbox_payload);
+        large_req[0] = SpdmVersion::V11.to_u8();
+        let first_chunk = chunk_send_request(14, 0, false, Some(large_req.len()), &large_req[..64]);
+
+        let first_io = TestIo::message(first_chunk.clone());
+        let rsp = block_on(handle_chunk_send(
+            &mut state,
+            &mut sessions,
+            &pal,
+            &first_io,
+            &vdm,
+            &first_chunk,
+            None,
+            true,
+        ))
+        .unwrap();
+
+        assert_eq!(rsp[1], ReqRespCode::CHUNK_SEND_ACK.0);
+        assert_ne!(rsp[2] & CHUNK_ACK_ATTR_EARLY_ERROR, 0);
+        let error = &rsp[rsp.len() - 4..];
+        assert_eq!(error[1], ReqRespCode::ERROR.0);
+        assert_eq!(error[2], SPDM_VERSION_MISMATCH.spec_byte());
+        assert!(!state.large_msg_ctx.request_in_progress());
+    }
+
+    #[test]
+    fn incoming_chunk_reports_streaming_handler_error_in_early_error() {
+        struct FailingContinueVdmBackend;
+
+        impl SpdmVdmBackend for FailingContinueVdmBackend {
+            fn match_id(&self, registry: &VdmRegistry<'_>) -> bool {
+                registry.standard_id == 0x0004 && registry.vendor_id == CALIPTRA_VENDOR_ID_BYTES
+            }
+
+            async fn start_authorize_debug_unlock_token_stream<Alloc, Io>(
+                &self,
+                _req_len: usize,
+                _first: &[u8],
+                _alloc: &Alloc,
+                _io: &Io,
+            ) -> McuResult<bool>
+            where
+                Alloc: SpdmPalAlloc,
+                Io: SpdmPalIo,
+            {
+                Ok(true)
+            }
+
+            async fn continue_authorize_debug_unlock_token_stream<Alloc, Io>(
+                &self,
+                _chunk: &[u8],
+                _alloc: &Alloc,
+                _io: &Io,
+            ) -> McuResult<()>
+            where
+                Alloc: SpdmPalAlloc,
+                Io: SpdmPalIo,
+            {
+                Err(mcu_error::McuErrorCode::new(
+                    mcu_error::domain::SPDM,
+                    caliptra_mcu_spdm_errors::SUBDOMAIN_VDM,
+                    SPDM_UNEXPECTED_REQUEST.spec_byte() as u16,
+                ))
+            }
+
+            async fn handle_request<Alloc, Io>(
+                &self,
+                _req: &[u8],
+                _rsp: VdmResponseBuffer<'_, Alloc, Io>,
+            ) -> McuResult<VdmResponse>
+            where
+                Alloc: SpdmPalAlloc,
+                Io: SpdmPalIo,
+            {
+                unreachable!()
+            }
+        }
+
+        let pal = TestPal {
+            mtu: 96,
+            ..TestPal::default()
+        };
+        let mut state = chunking_state();
+        let mut sessions = test_sessions();
+        let vdm = FailingContinueVdmBackend;
+        let host_mailbox_payload = vec![0x5au8; 4 + 160];
+        let large_req = vendor_defined_authorize_debug_unlock_request(&host_mailbox_payload);
+        let first_chunk = chunk_send_request(15, 0, false, Some(large_req.len()), &large_req[..64]);
+        let second_chunk = chunk_send_request(15, 1, false, None, &large_req[64..128]);
+
+        let first_io = TestIo::message(first_chunk.clone());
+        block_on(handle_chunk_send(
+            &mut state,
+            &mut sessions,
+            &pal,
+            &first_io,
+            &vdm,
+            &first_chunk,
+            None,
+            true,
+        ))
+        .unwrap();
+        assert!(state.large_msg_ctx.request_in_progress());
+
+        let second_io = TestIo::message(second_chunk.clone());
+        let rsp = block_on(handle_chunk_send(
+            &mut state,
+            &mut sessions,
+            &pal,
+            &second_io,
+            &vdm,
+            &second_chunk,
+            None,
+            true,
+        ))
+        .unwrap();
+
+        assert_eq!(rsp[1], ReqRespCode::CHUNK_SEND_ACK.0);
+        assert_ne!(rsp[2] & CHUNK_ACK_ATTR_EARLY_ERROR, 0);
+        let error = &rsp[rsp.len() - 4..];
+        assert_eq!(error[1], ReqRespCode::ERROR.0);
+        assert_eq!(error[2], SPDM_UNEXPECTED_REQUEST.spec_byte());
+        assert!(!state.large_msg_ctx.request_in_progress());
+
+        // The same handler error on a correctly framed last chunk is the
+        // response to the large request, so EarlyErrorDetected stays clear.
+        let large_req = vendor_defined_authorize_debug_unlock_request(&[0x5au8; 4 + 100]);
+        let first_chunk = chunk_send_request(16, 0, false, Some(large_req.len()), &large_req[..64]);
+        let last_chunk = chunk_send_request(16, 1, true, None, &large_req[64..]);
+        let first_io = TestIo::message(first_chunk.clone());
+        block_on(handle_chunk_send(
+            &mut state,
+            &mut sessions,
+            &pal,
+            &first_io,
+            &vdm,
+            &first_chunk,
+            None,
+            true,
+        ))
+        .unwrap();
+        assert!(state.large_msg_ctx.request_in_progress());
+
+        let last_io = TestIo::message(last_chunk.clone());
+        let rsp = block_on(handle_chunk_send(
+            &mut state,
+            &mut sessions,
+            &pal,
+            &last_io,
+            &vdm,
+            &last_chunk,
+            None,
+            true,
+        ))
+        .unwrap();
+
+        assert_eq!(rsp[1], ReqRespCode::CHUNK_SEND_ACK.0);
+        assert_eq!(rsp[2] & CHUNK_ACK_ATTR_EARLY_ERROR, 0);
+        let error = &rsp[rsp.len() - 4..];
+        assert_eq!(error[1], ReqRespCode::ERROR.0);
+        assert_eq!(error[2], SPDM_UNEXPECTED_REQUEST.spec_byte());
         assert!(!state.large_msg_ctx.request_in_progress());
     }
 
