@@ -106,7 +106,7 @@ impl PldmCodec for UpdateComponentRequest {
             let mut arr = [0u8; PLDM_FWUP_IMAGE_SET_VER_STR_MAX_LEN];
             let str_len = fixed.comp_ver_str_len as usize;
             arr.get_mut(..str_len)
-                .ok_or(PldmCodecError::BufferTooShort)?
+                .ok_or(PldmCodecError::InvalidData)?
                 .copy_from_slice(
                     buffer
                         .get(offset..offset + str_len)
@@ -346,7 +346,7 @@ mod test {
         request.fixed.encode(&mut buffer).unwrap();
         assert_eq!(
             UpdateComponentRequest::decode(&buffer),
-            Err(PldmCodecError::BufferTooShort)
+            Err(PldmCodecError::InvalidData)
         );
     }
 
