@@ -18,6 +18,7 @@
 //! records; it does not compute digests.
 
 use caliptra_mcu_libtock_platform::{return_variant, syscall_class, ErrorCode, Syscalls};
+use zerocopy::{little_endian::U32, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::DefaultSyscalls;
 
@@ -37,17 +38,6 @@ mod cmd {
 }
 
 /// A `fw_id`-keyed Software PCR measurement record.
-///
-/// Serialized layout (112 bytes, little-endian):
-///
-/// ```text
-/// offset   0: fw_id          u32 LE
-/// offset   4: current_digest [u8; 48]
-/// offset  52: journey_digest [u8; 48]
-/// offset 100: svn            u32 LE
-/// offset 104: version        u32 LE
-/// offset 108: reserved       [u8; 4]
-/// ```
 #[derive(Clone, Debug)]
 pub struct MeasurementRecord {
     pub fw_id: u32,
@@ -55,8 +45,23 @@ pub struct MeasurementRecord {
     pub journey_digest: [u8; 48],
     pub svn: u32,
     pub version: u32,
+    /// Byte zero indicates version presence; the remaining bytes are reserved.
     pub reserved: [u8; 4],
 }
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+struct MeasurementRecordWire {
+    fw_id: U32,
+    current_digest: [u8; 48],
+    journey_digest: [u8; 48],
+    svn: U32,
+    version: U32,
+    version_present: u8,
+    reserved: [u8; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<MeasurementRecordWire>() == MEASUREMENT_RECORD_SIZE);
 
 impl Default for MeasurementRecord {
     fn default() -> Self {
@@ -73,33 +78,31 @@ impl Default for MeasurementRecord {
 
 impl MeasurementRecord {
     pub fn serialize(&self) -> [u8; MEASUREMENT_RECORD_SIZE] {
-        let mut out = [0u8; MEASUREMENT_RECORD_SIZE];
-        out[0..4].copy_from_slice(&self.fw_id.to_le_bytes());
-        out[4..52].copy_from_slice(&self.current_digest);
-        out[52..100].copy_from_slice(&self.journey_digest);
-        out[100..104].copy_from_slice(&self.svn.to_le_bytes());
-        out[104..108].copy_from_slice(&self.version.to_le_bytes());
-        // reserved stays zero
-        out
+        zerocopy::transmute!(self.to_wire())
     }
 
     pub fn deserialize(bytes: &[u8; MEASUREMENT_RECORD_SIZE]) -> Self {
-        let fw_id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let mut current_digest = [0u8; 48];
-        current_digest.copy_from_slice(&bytes[4..52]);
-        let mut journey_digest = [0u8; 48];
-        journey_digest.copy_from_slice(&bytes[52..100]);
-        let svn = u32::from_le_bytes([bytes[100], bytes[101], bytes[102], bytes[103]]);
-        let version = u32::from_le_bytes([bytes[104], bytes[105], bytes[106], bytes[107]]);
-        let mut reserved = [0u8; 4];
-        reserved.copy_from_slice(&bytes[108..112]);
+        let wire: &MeasurementRecordWire = zerocopy::transmute_ref!(bytes);
+        let [r0, r1, r2] = wire.reserved;
         Self {
-            fw_id,
-            current_digest,
-            journey_digest,
-            svn,
-            version,
-            reserved,
+            fw_id: wire.fw_id.get(),
+            current_digest: wire.current_digest,
+            journey_digest: wire.journey_digest,
+            svn: wire.svn.get(),
+            version: wire.version.get(),
+            reserved: [wire.version_present, r0, r1, r2],
+        }
+    }
+
+    fn to_wire(&self) -> MeasurementRecordWire {
+        MeasurementRecordWire {
+            fw_id: self.fw_id.into(),
+            current_digest: self.current_digest,
+            journey_digest: self.journey_digest,
+            svn: self.svn.into(),
+            version: self.version.into(),
+            version_present: self.reserved[0],
+            reserved: [0; 3],
         }
     }
 }
@@ -157,8 +160,13 @@ impl<S: Syscalls> SoftwarePcrStore<S> {
         fw_id: u32,
         record: &MeasurementRecord,
     ) -> Result<(), ErrorCode> {
-        let buf = record.serialize();
-        allow_ro_command_unallow::<S>(self.driver_num, cmd::CREATE_MEASUREMENT, fw_id, &buf)
+        let wire = record.to_wire();
+        allow_ro_command_unallow::<S>(
+            self.driver_num,
+            cmd::CREATE_MEASUREMENT,
+            fw_id,
+            wire.as_bytes(),
+        )
     }
 
     /// Update the existing record for `fw_id`.
@@ -169,8 +177,13 @@ impl<S: Syscalls> SoftwarePcrStore<S> {
         fw_id: u32,
         record: &MeasurementRecord,
     ) -> Result<(), ErrorCode> {
-        let buf = record.serialize();
-        allow_ro_command_unallow::<S>(self.driver_num, cmd::UPDATE_MEASUREMENT, fw_id, &buf)
+        let wire = record.to_wire();
+        allow_ro_command_unallow::<S>(
+            self.driver_num,
+            cmd::UPDATE_MEASUREMENT,
+            fw_id,
+            wire.as_bytes(),
+        )
     }
 }
 
@@ -224,4 +237,36 @@ fn allow_ro_command_unallow<S: Syscalls>(
     let result = S::command(driver_num, cmd, arg0, 0).to_result::<(), ErrorCode>();
     S::unallow_ro(driver_num, 0);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measurement_record_keeps_the_existing_wire_layout() {
+        let record = MeasurementRecord {
+            fw_id: 0x0403_0201,
+            current_digest: [0x12; 48],
+            journey_digest: [0x34; 48],
+            svn: 0x0807_0605,
+            version: 0x0c0b_0a09,
+            reserved: [1, 2, 3, 4],
+        };
+        let mut expected = [0; MEASUREMENT_RECORD_SIZE];
+        expected[..4].copy_from_slice(&[1, 2, 3, 4]);
+        expected[4..52].fill(0x12);
+        expected[52..100].fill(0x34);
+        expected[100..109].copy_from_slice(&[5, 6, 7, 8, 9, 10, 11, 12, 1]);
+        assert_eq!(record.serialize(), expected);
+
+        expected[109..].copy_from_slice(&[2, 3, 4]);
+        let decoded = MeasurementRecord::deserialize(&expected);
+        assert_eq!(decoded.fw_id, record.fw_id);
+        assert_eq!(decoded.current_digest, record.current_digest);
+        assert_eq!(decoded.journey_digest, record.journey_digest);
+        assert_eq!(decoded.svn, record.svn);
+        assert_eq!(decoded.version, record.version);
+        assert_eq!(decoded.reserved, record.reserved);
+    }
 }

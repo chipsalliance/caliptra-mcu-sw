@@ -78,6 +78,8 @@ pub struct CaliptraBuildArgs<'a> {
     pub use_second_key: bool,
     pub no_default_features: bool,
     pub user_app_config_fingerprint: Option<String>,
+    /// Concise-evidence measurement budget passed to the user-app build.
+    pub concise_evidence_measurement_count: Option<usize>,
 }
 
 use anyhow::{anyhow, bail, Result};

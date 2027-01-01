@@ -15,10 +15,10 @@
 //!
 //! ```text
 //! offset  0 : magic                     u32 LE  (0xD9E4_C7A1)
-//! offset  4 : version                   u8      (2)
+//! offset  4 : version                   u8      (3)
 //! offset  5 : _pad                      u8
 //! offset  6 : header_size               u16 LE  (72)
-//! offset  8 : record_size               u16 LE  (DPE_HANDLE_RECORD_SIZE = 32)
+//! offset  8 : record_size               u16 LE  (DPE_HANDLE_RECORD_SIZE = 36)
 //! offset 10 : record_capacity           u16 LE
 //! offset 12 : record_count              u32 LE
 //! offset 16 : attestation_target_fw_id  u32 LE  (0xFFFF_FFFF = none)
@@ -26,7 +26,7 @@
 //! offset 22 : exported_cdi_count        u16 LE  (active slots in 0..=exported_cdi_capacity)
 //! offset 24 : attestation_policy_digest [u8; 48]
 //! offset 72 : exported_cdi_slots[0..exported_cdi_capacity] (EXPORTED_CDI_SLOT_SIZE = 36 B each)
-//! offset 72 + exported_cdi_capacity * 36 : records[0..record_capacity] (32 B each)
+//! offset 72 + exported_cdi_capacity * 36 : records[0..record_capacity] (36 B each)
 //! ```
 //!
 //! Each exported-CDI slot (`EXPORTED_CDI_SLOT_SIZE` = 36 bytes) holds:
@@ -68,7 +68,7 @@
 //!     KeyVault slots (`EXPORTED_HANDLES_NUM`) are full.
 //!   - On the MCU side: By calling `CLEAR_EXPORTED_CDI` to remove the slot for `fw_id`.
 //!
-//! ### Record layout (`DPE_HANDLE_RECORD_SIZE` = 32 bytes)
+//! ### Record layout (`DPE_HANDLE_RECORD_SIZE` = 36 bytes)
 //!
 //! ```text
 //! offset  0 : fw_id            u32 LE
@@ -76,7 +76,9 @@
 //! offset  8 : context_handle   [u8; 16]
 //! offset 24 : tci_tag          u32 LE
 //! offset 28 : flags            u8  (reserved)
-//! offset 29 : _pad             [u8; 3]
+//! offset 29 : version_present  u8  (0 = no version)
+//! offset 30 : _pad             [u8; 2]
+//! offset 32 : version          u32 LE
 //! ```
 //!
 //! ## Syscalls
@@ -104,14 +106,14 @@ use kernel::syscall::{CommandReturn, SyscallDriver};
 use kernel::{ErrorCode, ProcessId};
 
 pub const DRIVER_NUM: usize = 0x8000_0020;
-pub const DPE_HANDLE_RECORD_SIZE: usize = 32;
+pub const DPE_HANDLE_RECORD_SIZE: usize = 36;
 pub const POLICY_DIGEST_SIZE: usize = 48;
 pub const EXPORTED_CDI_SIZE: usize = 32;
 pub const EXPORTED_CDI_SLOT_SIZE: usize = 36;
 pub const DEFAULT_EXPORTED_CDI_CAPACITY: usize = 1;
 
 const HEADER_MAGIC: u32 = 0xD9E4_C7A1;
-const HEADER_VERSION: u8 = 2;
+const HEADER_VERSION: u8 = 3;
 const SENTINEL_NONE: u32 = 0xFFFF_FFFF;
 
 const META_MAGIC: usize = 0;

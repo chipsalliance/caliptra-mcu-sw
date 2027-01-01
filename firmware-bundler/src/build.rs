@@ -548,6 +548,12 @@ impl<'a> BuildPass<'a> {
             if let Some(fingerprint) = &self.build_args.user_app_config_fingerprint {
                 cmd.env("MCU_USER_APP_CONFIG_FINGERPRINT", fingerprint);
             }
+            const MEASUREMENT_COUNT_ENV: &str = "CALIPTRA_CONCISE_EVIDENCE_MEASUREMENT_COUNT";
+            if let Some(count) = self.build_args.concise_evidence_measurement_count {
+                if std::env::var_os(MEASUREMENT_COUNT_ENV).is_none() {
+                    cmd.env(MEASUREMENT_COUNT_ENV, count.to_string());
+                }
+            }
         }
 
         cmd.arg("--").args(linker_args.split(' '));

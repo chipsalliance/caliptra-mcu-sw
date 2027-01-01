@@ -19,6 +19,7 @@ use crate::attestation_manifest::AttestationManifestEntry;
 use crate::errors::{MeasurementApiError, MeasurementApiResult};
 use crate::ImageMetadata;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn create_dpe_context<S: Syscalls, A: ScratchAlloc>(
     api: &mut MeasurementApi<'_, S>,
     alloc: &A,
@@ -26,6 +27,7 @@ pub(super) async fn create_dpe_context<S: Syscalls, A: ScratchAlloc>(
     parent_fw_id: u32,
     measurement: &[u8; crate::IMAGE_MEASUREMENT_DIGEST_SIZE],
     svn: u32,
+    version: Option<u32>,
     is_ak_target: bool,
 ) -> MeasurementApiResult {
     api.initial_load_measurement_state_ready()?;
@@ -58,7 +60,10 @@ pub(super) async fn create_dpe_context<S: Syscalls, A: ScratchAlloc>(
         .write_record(parent.fw_id, &parent)
         .map_err(|_| api.enter_error_state(MeasurementApiError::StoreFailed))?;
 
-    let child = tcb_child_record(fw_id, parent.fw_id, derived.child_handle);
+    let child = DpeHandleRecord {
+        version,
+        ..tcb_child_record(fw_id, parent.fw_id, derived.child_handle)
+    };
     dpe_store
         .write_record(fw_id, &child)
         .map_err(|_| api.enter_error_state(MeasurementApiError::StoreFailed))?;
@@ -94,6 +99,7 @@ pub(super) async fn record_authorized_image<S: Syscalls, A: ScratchAlloc>(
             parent_fw_id,
             &metadata.measurement,
             metadata.svn,
+            metadata.component_version(),
             entry.is_ak_target(),
         )
         .await?;
@@ -168,7 +174,10 @@ fn software_pcr_initial_load_record(
         journey_digest,
         svn: metadata.svn,
         version: metadata.version,
-        reserved: [0u8; 4],
+        reserved: super::read::soft_pcr_reserved_with_version(
+            [0u8; 4],
+            metadata.component_version(),
+        ),
     }
 }
 

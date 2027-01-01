@@ -52,14 +52,14 @@ The DPE Handle Storage capsule stores `fw_id`-keyed DPE context handle records f
 
 ### Storage and record format
 
-The DPE subregion begins with a 72-byte store header, followed by `exported_cdi_capacity` 36-byte exported-CDI slots (`exported_cdi_slots[0..exported_cdi_capacity]`), followed by an ordered log of 32-byte records (`records[0..record_count]`). The header uses fixed little-endian byte offsets:
+The DPE subregion begins with a 72-byte store header, followed by `exported_cdi_capacity` 36-byte exported-CDI slots (`exported_cdi_slots[0..exported_cdi_capacity]`), followed by an ordered log of 36-byte records (`records[0..record_count]`). The header uses fixed little-endian byte offsets:
 
 ```text
 offset  0 : magic                     u32 LE   // 0xD9E4_C7A1
-offset  4 : version                   u8       // 2
+offset  4 : version                   u8       // 3
 offset  5 : _pad                      u8
 offset  6 : header_size               u16 LE   // 72 bytes
-offset  8 : record_size               u16 LE   // 32 bytes
+offset  8 : record_size               u16 LE   // 36 bytes
 offset 10 : record_capacity           u16 LE
 offset 12 : record_count              u32 LE   // Valid records occupy records[0..record_count]; last entry is the active DPE leaf
 offset 16 : attestation_target_fw_id  u32 LE   // fw_id of the DPE record marked as the AK target (0xFFFF_FFFF when unset)
@@ -67,8 +67,10 @@ offset 20 : exported_cdi_capacity     u16 LE   // Configured exported-CDI slot c
 offset 22 : exported_cdi_count        u16 LE   // Active exported-CDI slots in exported_cdi_slots[0..exported_cdi_count]
 offset 24 : attestation_policy_digest [u8; 48] // SHA-384 digest of Base Attestation Policy (MCAM + Base SoC Image Load List)
 offset 72 : exported_cdi_slots[0..exported_cdi_capacity] // 36 bytes each: fw_id (u32 LE) + exported_cdi_handle ([u8; 32])
-offset 72 + exported_cdi_capacity * 36 : records[0..capacity] // 32 bytes each
+offset 72 + exported_cdi_capacity * 36 : records[0..capacity] // 36 bytes each
 ```
+
+A hitless MCU Runtime update to firmware with a different DPE store `version` fails store validation; such updates require a cold boot.
 
 Each record holds a serialized `DpeHandleRecord`:
 
@@ -79,6 +81,7 @@ pub struct DpeHandleRecord {
     pub context_handle: [u8; 16],
     pub tci_tag: u32,
     pub flags: u8,
+    pub version: Option<u32>,              // Packed SoC component version (presence byte + u32 LE)
 }
 ```
 
@@ -113,12 +116,12 @@ The DPE Handle Storage capsule implements the `SyscallDriver` trait.
 1. Read-Write Allow
     - Allow number: 0
         - Description: Output buffer used by record reads and `READ_EXPORTED_CDI`.
-        - Argument: Mutable userspace buffer for one 32-byte record or the 32-byte exported CDI handle.
+        - Argument: Mutable userspace buffer for one 36-byte record or the 32-byte exported CDI handle.
 
 2. Read-Only Allow
     - Allow number: 0
         - Description: Input buffer used by `INITIALIZE_STORE`, `VALIDATE_STORE`, `WRITE_RECORD`, and `WRITE_EXPORTED_CDI`.
-        - Argument: A 48-byte base-policy digest, 32-byte serialized record, or 32-byte exported CDI handle, according to the command.
+        - Argument: A 48-byte base-policy digest, 36-byte serialized record, or 32-byte exported CDI handle, according to the command.
 
 3. Subscribe
     - Not used. DPE Handle Storage operations are synchronous.
@@ -222,7 +225,7 @@ pub struct MeasurementRecord {
     pub current_digest: [u8; 48],
     pub journey_digest: [u8; 48],
     pub svn: u32,
-    pub version: u32,
+    pub version: u32,                      // Valid only when reserved[0] != 0
     pub reserved: [u8; 4],
 }
 ```

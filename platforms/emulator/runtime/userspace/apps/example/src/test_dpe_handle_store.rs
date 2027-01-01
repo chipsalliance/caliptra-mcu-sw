@@ -40,6 +40,7 @@ pub(crate) fn test_dpe_handle_store() {
         context_handle: [0xAAu8; 16],
         tci_tag: 0xDEAD_0001,
         flags: 0,
+        version: None,
     };
     store.write_record(root.fw_id, &root).unwrap();
 
@@ -54,6 +55,7 @@ pub(crate) fn test_dpe_handle_store() {
         context_handle: [0xBBu8; 16],
         tci_tag: 0xDEAD_0002,
         flags: 0,
+        version: Some(0x0102_0003),
     };
     store.write_record(child.fw_id, &child).unwrap();
 

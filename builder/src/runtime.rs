@@ -128,6 +128,7 @@ pub fn runtime_build_with_apps(args: &CaliptraBuildArgs) -> Result<PathBuf> {
             no_default_features: args.no_default_features,
             skip_rom: true,
             user_app_config_fingerprint,
+            concise_evidence_measurement_count: args.concise_evidence_measurement_count,
             ..Default::default()
         },
         bundle: BundleArgs {

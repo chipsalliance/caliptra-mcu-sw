@@ -7,7 +7,9 @@ use caliptra_mcu_config::boot::{PartitionId, PartitionStatus, RollbackEnable};
 use caliptra_mcu_config_emulator::flash::{
     PartitionTable, StandAloneChecksumCalculator, IMAGE_A_PARTITION,
 };
-use caliptra_mcu_flash_image::MCU_RT_IDENTIFIER;
+use caliptra_mcu_flash_image::{
+    MCU_RT_IDENTIFIER, OWNER_MEASUREMENT_POLICY_IDENTIFIER, O_AUTH_KEY_ID,
+};
 use caliptra_mcu_pldm_fw_pkg::{
     manifest::{
         ComponentImageInformation, Descriptor, DescriptorType, FirmwareDeviceIdRecord,
@@ -319,6 +321,26 @@ fn create_attestation_soc_images_variant(
     }
 
     (soc_images, soc_image_paths)
+}
+
+/// Evidence budget for a runtime that loads `soc_images` and `owner_soc_images`.
+///
+/// Returns `None` when the runtime loads no images, leaving the SDK default (the
+/// vendor auth key, OWSM, owner measurement policy, and owner auth key) in place.
+fn concise_evidence_measurement_count(
+    soc_images: &[ImageCfg],
+    owner_soc_images: &[ImageCfg],
+) -> Option<usize> {
+    const ALWAYS_PRESENT: usize = 4;
+    let images = soc_images.len()
+        + owner_soc_images
+            .iter()
+            .filter(|image| {
+                image.image_id != OWNER_MEASUREMENT_POLICY_IDENTIFIER
+                    && image.image_id != O_AUTH_KEY_ID
+            })
+            .count();
+    (images > 0).then_some(ALWAYS_PRESENT + images)
 }
 
 fn hitless_attestation_update_feature(feature: &str) -> Option<&'static str> {
@@ -915,11 +937,12 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     // Determine effective SoC images for base runtime features.
     // When the caller didn't supply --soc_image args, auto-create them for
     // features that need SoC images (e.g. attestation).
-    let effective_soc_images = if soc_images.is_none() {
-        let needs_soc = base_runtime_features
+    let base_needs_soc = soc_images.is_none()
+        && base_runtime_features
             .iter()
             .any(|f| FEATURES_REQUIRING_SOC_IMAGES.contains(f));
-        if needs_soc {
+    let effective_soc_images = if soc_images.is_none() {
+        if base_needs_soc {
             let attestation_feature = base_runtime_features.iter().find_map(|f| {
                 if f.starts_with("test-mctp-spdm-attestation") {
                     Some(*f)
@@ -977,6 +1000,12 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     // firmware-update.
     let base_no_default = is_release || (platform == "fpga" && base_runtime_features.is_empty());
     let effective_features = base_runtime_features_str.as_deref();
+    // Only test SoC images get a companion test owner image.
+    let owner_soc_images = configured_owner_soc_images.clone().or_else(|| {
+        base_needs_soc.then(|| {
+            create_default_owner_soc_images(effective_soc_images.as_deref().unwrap_or(&[]))
+        })
+    });
 
     let mcu_runtime = &crate::runtime_build_with_apps(&CaliptraBuildArgs {
         features: effective_features,
@@ -986,6 +1015,10 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
         profile,
         no_default_features: base_no_default,
         user_app_config_fingerprint: Some(base_user_app_config_fingerprint),
+        concise_evidence_measurement_count: concise_evidence_measurement_count(
+            effective_soc_images.as_deref().unwrap_or(&[]),
+            owner_soc_images.as_deref().unwrap_or(&[]),
+        ),
         ..Default::default()
     })?;
     let user_app_profile = profile.unwrap_or("devel");
@@ -1002,15 +1035,11 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
     }
 
     let mcu_image_cfg = get_image_cfg_feature(&mcu_cfgs.clone().unwrap_or_default(), "none");
-    // Caliptra currently rejects owner manifests with an empty metadata collection.
-    let owner_soc_images = configured_owner_soc_images.clone().unwrap_or_else(|| {
-        create_default_owner_soc_images(effective_soc_images.as_deref().unwrap_or(&[]))
-    });
     let mut caliptra_builder = crate::CaliptraBuilder::new(&CaliptraBuildArgs {
         fpga: platform == "fpga",
         mcu_firmware: Some(mcu_runtime.into()),
         soc_images: effective_soc_images.clone(),
-        owner_soc_images: Some(owner_soc_images.clone()),
+        owner_soc_images: owner_soc_images.clone(),
         mcu_image_cfg: mcu_image_cfg.clone(),
         vendor: vendor.map(|s| s.to_string()),
         model: model.map(|s| s.to_string()),
@@ -1062,7 +1091,7 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
         soc_manifest_path: Some(soc_manifest.clone()),
         owner_auth_manifest_path: Some(owner_auth_manifest.clone()),
         owner_measurement_policy_path: Some(owner_measurement_policy),
-        owner_soc_images: Some(owner_soc_images),
+        owner_soc_images,
         mcu_runtime_path: Some(mcu_runtime.into()),
         mcu_image_cfg: mcu_image_cfg.clone(),
         caliptra_firmware_network_filename,
@@ -1197,6 +1226,10 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                 None
             };
             let feature_image_load_list = feature_soc_images.clone().unwrap_or_default();
+            let feature_measurement_count = concise_evidence_measurement_count(
+                &feature_image_load_list,
+                feature_owner_soc_images.as_deref().unwrap_or(&[]),
+            );
             let generated_target_dir = target_dir.clone().unwrap_or_else(crate::target_dir);
             pre_generate_attestation_manifest_config_to_target_dir(
                 &generated_target_dir,
@@ -1229,6 +1262,7 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                 target_dir: target_dir.clone(),
                 no_default_features: true,
                 user_app_config_fingerprint: Some(user_app_config_fingerprint),
+                concise_evidence_measurement_count: feature_measurement_count,
                 ..Default::default()
             })?;
 
@@ -1344,6 +1378,7 @@ pub fn all_build(args: AllBuildArgs) -> Result<()> {
                         profile,
                         target_dir: Some(update_target_dir),
                         no_default_features: true,
+                        concise_evidence_measurement_count: feature_measurement_count,
                         ..Default::default()
                     })?;
 

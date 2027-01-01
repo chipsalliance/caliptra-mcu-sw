@@ -16,6 +16,8 @@ pub(super) const EVIDENCE_INTEGRITY_REGISTER_ID: u64 = 0;
 pub(super) const EVIDENCE_SHA384_ALG_ID: i32 = 7;
 pub(super) const TCB_EVIDENCE_SVN: u64 = 0;
 pub(super) const FW_ID_CLASS_ID_LEN: usize = 10;
+// Longest packed `ComponentVersion` text: "255.255.65535".
+const MAX_VERSION_TEXT_LEN: usize = 13;
 
 const _: () = assert!(EVIDENCE_DIGEST_SIZE == crate::IMAGE_MEASUREMENT_DIGEST_SIZE);
 const _: () = assert!(EVIDENCE_DIGEST_SIZE == 48);
@@ -120,13 +122,53 @@ fn encode_measurement_value_to(
     writer: &mut TemplateWriter<'_>,
     measurement: &MeasurementValue,
 ) -> MeasurementApiResult {
-    writer.write(MEASUREMENT_VALUE_PREFIX)?;
+    match measurement.version {
+        Some(version) => {
+            writer.write(VERSIONED_MEASUREMENT_VALUE_PREFIX)?;
+            write_version_text(writer, version)?;
+            writer.write(VERSION_SVN_PREFIX)?;
+        }
+        None => writer.write(MEASUREMENT_VALUE_PREFIX)?,
+    }
     writer.write_uint(measurement.svn)?;
     writer.write(CURRENT_DIGEST_PREFIX)?;
     writer.write(&measurement.current_digest)?;
     writer.write(JOURNEY_DIGEST_PREFIX)?;
     encode_digest_entry(writer, &measurement.journey_digest)?;
     writer.write(MEASUREMENT_VALUE_SUFFIX)
+}
+
+#[inline(never)]
+fn write_version_text(writer: &mut TemplateWriter<'_>, version: u32) -> MeasurementApiResult {
+    let mut text = [0u8; MAX_VERSION_TEXT_LEN];
+    let mut len = 0;
+    {
+        // Fill from the end so digits come out in order without a reverse pass.
+        let mut slots = text.iter_mut().rev();
+        let mut push = |byte: u8| {
+            if let Some(slot) = slots.next() {
+                *slot = byte;
+                len += 1;
+            }
+        };
+        for (index, mut part) in [version & 0xffff, (version >> 16) & 0xff, version >> 24]
+            .into_iter()
+            .enumerate()
+        {
+            if index != 0 {
+                push(b'.');
+            }
+            loop {
+                push(b'0' + (part % 10) as u8);
+                part /= 10;
+                if part == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    writer.write_type_value(3, len as u64)?;
+    writer.write(&text[MAX_VERSION_TEXT_LEN - len..])
 }
 
 fn encode_digest_entry(
@@ -214,7 +256,7 @@ mod tests {
     use caliptra_ocp_eat::{
         CborEncodable, CborEncoder, ClassIdTypeChoice, ClassMap, ConciseEvidence,
         ConciseEvidenceMap, DigestEntry, EnvironmentMap, EvTriplesMap, EvidenceTripleRecord,
-        MeasurementMap, MeasurementValue as OcpMeasurementValue, TaggedBytes,
+        MeasurementMap, MeasurementValue as OcpMeasurementValue, TaggedBytes, VersionMap,
     };
 
     fn marker<const N: usize>(start: u8) -> [u8; N] {
@@ -241,7 +283,17 @@ mod tests {
         evidence.to_cbor().unwrap()
     }
 
+    fn semver_text(version: u32) -> std::string::String {
+        std::format!(
+            "{}.{}.{}",
+            version >> 24,
+            (version >> 16) & 0xff,
+            version & 0xffff
+        )
+    }
+
     fn encode_ocp_measurement_value(measurement: &MeasurementValue, encoded: &mut [u8]) -> usize {
+        let version_text = measurement.version.map(semver_text);
         let digest = [DigestEntry {
             alg_id: EVIDENCE_SHA384_ALG_ID,
             value: &measurement.current_digest,
@@ -255,7 +307,10 @@ mod tests {
             digests: &integrity_digest,
         }];
         let measurement_value = OcpMeasurementValue {
-            version: None,
+            version: version_text.as_deref().map(|version| VersionMap {
+                version,
+                version_scheme: Some(16384),
+            }),
             svn: Some(measurement.svn),
             digests: Some(&digest),
             integrity_registers: Some(&integrity_registers),
@@ -309,6 +364,7 @@ mod tests {
             current_digest: current,
             journey_digest: cumulative,
             svn: TCB_EVIDENCE_SVN,
+            version: None,
         };
 
         assert_eq!(measurement.target_env_id, 0x1000);
@@ -326,6 +382,7 @@ mod tests {
             current_digest: current,
             journey_digest: journey,
             svn: 7,
+            version: None,
         };
 
         assert_eq!(measurement.target_env_id, 0x2000);
@@ -343,6 +400,7 @@ mod tests {
             current_digest: current,
             journey_digest: journey,
             svn: 3,
+            version: None,
         };
 
         let mut encoded = [0u8; 256];
@@ -358,6 +416,47 @@ mod tests {
         );
         assert!(find_subslice(encoded, &current).is_some());
         assert!(find_subslice(encoded, &journey).is_some());
+    }
+
+    #[test]
+    fn measurement_value_encoder_emits_semver_version_map() {
+        for (version, text) in [
+            (0x0102_0003, "1.2.3"),
+            (0, "0.0.0"),
+            (u32::MAX, "255.255.65535"),
+        ] {
+            let measurement = MeasurementValue {
+                target_env_id: 0x1000,
+                current_digest: marker::<EVIDENCE_DIGEST_SIZE>(0x10),
+                journey_digest: marker::<EVIDENCE_DIGEST_SIZE>(0x60),
+                svn: 3,
+                version: Some(version),
+            };
+
+            let mut encoded = [0u8; 256];
+            let encoded_len = super::encode_measurement_value(&mut encoded, &measurement).unwrap();
+            let mut expected = [0u8; 256];
+            let expected_len = encode_ocp_measurement_value(&measurement, &mut expected);
+            assert_eq!(&encoded[..encoded_len], &expected[..expected_len]);
+
+            let mut evidence = [0u8; 512];
+            let evidence_len = {
+                let mut encoder =
+                    MeasurementEvidenceEncoder::new(&mut evidence, "vendor", "model", 1).unwrap();
+                encoder.encode_measurement(&measurement).unwrap();
+                encoder.finish().unwrap()
+            };
+            let decoded =
+                corim_rs::coev::TaggedConciseEvidence::from_cbor(&evidence[..evidence_len])
+                    .unwrap();
+            let triples = decoded.ev_triples.evidence_triples.as_ref().unwrap();
+            let version_map = triples[0].ref_claims[0].mval.version.as_ref().unwrap();
+            assert_eq!(version_map.version, text);
+            assert_eq!(
+                version_map.version_scheme,
+                Some(corim_rs::VersionScheme::Semver)
+            );
+        }
     }
 
     #[test]
@@ -444,12 +543,14 @@ mod tests {
             current_digest: current,
             journey_digest: integrity,
             svn: 3,
+            version: None,
         };
         let second_measurement = MeasurementValue {
             target_env_id: 0x0000_2000,
             current_digest: current,
             journey_digest: integrity,
             svn: 3,
+            version: None,
         };
         let mut templated = [0u8; 512];
         let templated_len = {

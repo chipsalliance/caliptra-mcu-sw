@@ -10,15 +10,16 @@ use caliptra_ocp_eat::ocp_profile::{
     ClassIdTypeChoice, ClassMap, ConciseEvidence, ConciseEvidenceMap, DebugStatus, DigestEntry,
     EnvironmentMap, EvTriplesMap, EvidenceTripleRecord, IntegrityRegisterEntry,
     IntegrityRegisterIdChoice, MeasurementFormat, MeasurementMap, MeasurementValue, OcpEatClaims,
-    OcpEatProfile, PrivateClaim, TaggedConciseEvidence,
+    OcpEatProfile, PrivateClaim, TaggedConciseEvidence, VersionMap,
 };
 use caliptra_ocp_eat::{CborEncodable, CborEncoder, TaggedBytes};
 use serde::Deserialize;
 
 const NONCE_LEN: usize = 32;
 const KID_LEN: usize = 48;
-// Reference inventory: three Base entries, OWSM, and four Owner entries.
-const DEFAULT_CONCISE_EVIDENCE_MEASUREMENT_COUNT: usize = 3 + 1 + 4;
+// Entries every build carries: the vendor auth key, OWSM, the owner measurement
+// policy, and the owner auth key. Platforms that load SoC images raise this.
+const DEFAULT_CONCISE_EVIDENCE_MEASUREMENT_COUNT: usize = 4;
 const CONCISE_EVIDENCE_MEASUREMENT_COUNT_ENV: &str = "CALIPTRA_CONCISE_EVIDENCE_MEASUREMENT_COUNT";
 const EAT_CLAIMS_CONFIG_ENV: &str = "CALIPTRA_EAT_CLAIMS_CONFIG";
 const EVIDENCE_DIGEST_SIZE: usize = 48;
@@ -450,8 +451,11 @@ fn concise_evidence_max_size(measurement_count: usize, hardware_class_id: &[u8])
     let measurements = [MeasurementMap {
         key: EVIDENCE_MEASUREMENT_KEY,
         mval: MeasurementValue {
-            version: None,
-            svn: Some(u64::MAX),
+            version: Some(VersionMap {
+                version: "255.255.65535",
+                version_scheme: Some(16384),
+            }),
+            svn: Some(u64::from(u32::MAX)),
             digests: Some(&digest),
             integrity_registers: Some(&integrity_registers),
             raw_value: None,

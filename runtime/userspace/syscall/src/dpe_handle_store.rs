@@ -7,7 +7,7 @@ use caliptra_mcu_libtock_platform::{return_variant, syscall_class, ErrorCode, Sy
 use core::marker::PhantomData;
 
 pub const DPE_HANDLE_STORE_DRIVER_NUM: u32 = 0x8000_0020;
-pub const DPE_HANDLE_RECORD_SIZE: usize = 32;
+pub const DPE_HANDLE_RECORD_SIZE: usize = 36;
 pub const POLICY_DIGEST_SIZE: usize = 48;
 pub const EXPORTED_CDI_SIZE: usize = 32;
 pub const EXPORTED_CDI_SLOT_SIZE: usize = 36;
@@ -31,6 +31,8 @@ pub struct DpeHandleRecord {
     pub tci_tag: u32,
     /// Reserved; not interpreted by the kernel capsule.
     pub flags: u8,
+    /// Packed component version; `None` is serialized with a zero presence byte.
+    pub version: Option<u32>,
 }
 
 impl DpeHandleRecord {
@@ -46,12 +48,14 @@ impl DpeHandleRecord {
         context_handle.copy_from_slice(&b[8..24]);
         let tci_tag = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
         let flags = b[28];
+        let version = (b[29] != 0).then(|| u32::from_le_bytes([b[32], b[33], b[34], b[35]]));
         Self {
             fw_id,
             parent_fw_id,
             context_handle,
             tci_tag,
             flags,
+            version,
         }
     }
 
@@ -63,6 +67,10 @@ impl DpeHandleRecord {
         b[8..24].copy_from_slice(&self.context_handle);
         b[24..28].copy_from_slice(&self.tci_tag.to_le_bytes());
         b[28] = self.flags;
+        if let Some(version) = self.version {
+            b[29] = 1;
+            b[32..36].copy_from_slice(&version.to_le_bytes());
+        }
         b
     }
 }
@@ -233,4 +241,36 @@ mod rw_allow {
 
 mod ro_allow {
     pub const INPUT: usize = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_round_trips_optional_version() {
+        let record = DpeHandleRecord {
+            fw_id: 0x1000,
+            parent_fw_id: Some(0x2),
+            context_handle: [0x11; 16],
+            tci_tag: 0x1000,
+            flags: 0xaa,
+            version: None,
+        };
+        let bytes = record.to_bytes();
+        assert_eq!(&bytes[29..36], &[0; 7]);
+        assert_eq!(DpeHandleRecord::from_bytes(&bytes), record);
+
+        for version in [0, 0x0102_0003, u32::MAX] {
+            let record = DpeHandleRecord {
+                version: Some(version),
+                ..record
+            };
+            let bytes = record.to_bytes();
+            assert_eq!(bytes[28], 0xaa);
+            assert_eq!(bytes[29], 1);
+            assert_eq!(bytes[32..36], version.to_le_bytes());
+            assert_eq!(DpeHandleRecord::from_bytes(&bytes), record);
+        }
+    }
 }

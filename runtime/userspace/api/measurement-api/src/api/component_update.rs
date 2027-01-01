@@ -38,6 +38,7 @@ pub(super) async fn record_authorized_image<S: Syscalls, A: ScratchAlloc>(
             alloc,
             entry.fw_id,
             &metadata.measurement,
+            metadata.component_version(),
             DpeUpdateMode::AlwaysRecord,
         )
         .await
@@ -54,6 +55,7 @@ pub(super) async fn update_dpe_context<S: Syscalls, A: ScratchAlloc>(
     alloc: &A,
     fw_id: u32,
     measurement: &[u8; crate::IMAGE_MEASUREMENT_DIGEST_SIZE],
+    version: Option<u32>,
     mode: DpeUpdateMode,
 ) -> MeasurementApiResult {
     api.initial_load_measurement_state_ready()?;
@@ -81,6 +83,7 @@ pub(super) async fn update_dpe_context<S: Syscalls, A: ScratchAlloc>(
         }
     }
 
+    component.version = version;
     dpe_update_context_and_persist(api, alloc, &dpe_store, component, measurement).await?;
     revoke_exported_cdi_if_lineage_updated(api, alloc, &dpe_store, fw_id).await?;
 
@@ -213,7 +216,10 @@ fn software_pcr_update_record(
         journey_digest,
         svn: metadata.svn,
         version: metadata.version,
-        reserved,
+        reserved: super::read::soft_pcr_reserved_with_version(
+            reserved,
+            metadata.component_version(),
+        ),
     }
 }
 
@@ -232,6 +238,7 @@ mod tests {
             context_handle: [0x11; 16],
             tci_tag: 0x1000,
             flags: 0xaa,
+            version: None,
         };
         let component = DpeHandleRecord {
             fw_id: 0x2000,
@@ -239,6 +246,7 @@ mod tests {
             context_handle: [0x22; 16],
             tci_tag: 0x2000,
             flags: 0xbb,
+            version: None,
         };
         let updated = DpeUpdateContextMeasurementResult {
             component_handle: [0xcc; 16],
@@ -298,7 +306,24 @@ mod tests {
         assert_ne!(updated.current_digest, updated.journey_digest);
         assert_eq!(updated.svn, metadata.svn);
         assert_eq!(updated.version, metadata.version);
-        assert_eq!(updated.reserved, record.reserved);
+        assert_eq!(updated.reserved, [0, 0xa5, 0xa5, 0xa5]);
+    }
+
+    #[test]
+    fn software_pcr_update_record_sets_version_presence_from_new_metadata() {
+        let metadata =
+            ImageMetadata::component_update(crate::ImageHashSource::InRequest, 0, [0; 48], 0, 0)
+                .with_version(Some(crate::ComponentVersion {
+                    major: 2,
+                    minor: 0,
+                    patch: 1,
+                }));
+
+        let updated =
+            software_pcr_update_record(0x3000, [0, 0xa5, 0xa5, 0xa5], [0; 48], [0; 48], metadata);
+
+        assert_eq!(updated.version, 0x0200_0001);
+        assert_eq!(updated.reserved, [1, 0xa5, 0xa5, 0xa5]);
     }
 
     #[test]
@@ -309,6 +334,7 @@ mod tests {
             context_handle: [0x11; 16],
             tci_tag: MCU_RT_FW_ID,
             flags: 0,
+            version: None,
         };
         let component = DpeHandleRecord {
             fw_id: V_AUTH_KEY_ID,
@@ -316,6 +342,7 @@ mod tests {
             context_handle: [0x22; 16],
             tci_tag: V_AUTH_KEY_ID,
             flags: 0,
+            version: None,
         };
         let updated = DpeUpdateContextMeasurementResult {
             component_handle: [0x33; 16],
@@ -341,6 +368,7 @@ mod tests {
             context_handle: [0x11; 16],
             tci_tag: MCU_RT_FW_ID,
             flags: 0,
+            version: None,
         };
         let component = DpeHandleRecord {
             fw_id: OWSM_FW_ID,
@@ -348,6 +376,7 @@ mod tests {
             context_handle: [0x22; 16],
             tci_tag: OWSM_FW_ID,
             flags: 0,
+            version: None,
         };
         let updated = DpeUpdateContextMeasurementResult {
             component_handle: [0x55; 16],
@@ -373,6 +402,7 @@ mod tests {
             context_handle: [0x33; 16],
             tci_tag: OWNER_MEASUREMENT_POLICY_IDENTIFIER,
             flags: 0,
+            version: None,
         };
         let component = DpeHandleRecord {
             fw_id: O_AUTH_KEY_ID,
@@ -380,6 +410,7 @@ mod tests {
             context_handle: [0x44; 16],
             tci_tag: O_AUTH_KEY_ID,
             flags: 0,
+            version: None,
         };
         let updated = DpeUpdateContextMeasurementResult {
             component_handle: [0x77; 16],

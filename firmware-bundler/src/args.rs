@@ -160,6 +160,11 @@ pub struct BuildArgs {
     /// Content fingerprint for generated user-app configuration.
     #[arg(skip)]
     pub user_app_config_fingerprint: Option<String>,
+
+    /// Concise-evidence measurement budget for the user app. An explicit
+    /// `CALIPTRA_CONCISE_EVIDENCE_MEASUREMENT_COUNT` in the environment takes precedence.
+    #[arg(skip)]
+    pub concise_evidence_measurement_count: Option<usize>,
 }
 
 /// Arguments required for commands which execute the bundle step of the bundle process.
