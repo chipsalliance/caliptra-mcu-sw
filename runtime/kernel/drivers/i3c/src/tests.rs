@@ -661,3 +661,105 @@ fn back_to_back_tx_complete_and_rx_completes_tx_before_delivering_rx() {
     assert_eq!(h.rx.calls.get(), 1);
     assert_eq!(h.rx.tx_calls_at_rx.get(), 1);
 }
+
+fn staging(len: usize) -> &'static mut [u32] {
+    Box::leak(vec![0; len].into_boxed_slice())
+}
+
+#[test]
+fn rx_data_threshold_drain_is_opt_in() {
+    let h = Harness::new();
+    h.driver.enable_interrupts();
+    let enable = h.driver.registers.tti_interrupt_enable.extract();
+    assert!(enable.is_set(InterruptEnable::RxDescStatEn));
+    assert!(!enable.is_set(InterruptEnable::RxDataThldStatEn));
+    // RX_DATA_THLD is left as the ROM programmed it.
+    assert_eq!(h.driver.registers.tti_tti_data_buffer_thld_ctrl.get(), 0);
+    assert!(!h.driver.rx_data_threshold_drain());
+}
+
+#[test]
+fn rx_data_threshold_drain_arms_before_or_after_enable_interrupts() {
+    let thld = |h: &Harness| {
+        h.driver
+            .registers
+            .tti_tti_data_buffer_thld_ctrl
+            .read(TtiDataBufferThldCtrl::RxDataThld)
+    };
+    let armed = |h: &Harness| {
+        h.driver
+            .registers
+            .tti_interrupt_enable
+            .is_set(InterruptEnable::RxDataThldStatEn)
+    };
+
+    // Enabled after the interrupts are on: armed immediately.
+    let h = Harness::new();
+    h.driver.enable_interrupts();
+    h.driver
+        .enable_rx_data_threshold_drain(staging(64), RxDataThreshold::Dwords8)
+        .unwrap();
+    // RX_DATA_THLD holds N for 2^(N+1) DWORDs: 8 DWORDs is N = 2.
+    assert_eq!(thld(&h), 2);
+    assert!(armed(&h));
+
+    // Enabled before: armed by enable_interrupts.
+    let h = Harness::new();
+    h.driver
+        .enable_rx_data_threshold_drain(staging(64), RxDataThreshold::Dwords16)
+        .unwrap();
+    assert!(!armed(&h));
+    h.driver.enable_interrupts();
+    assert_eq!(thld(&h), 3);
+    assert!(armed(&h));
+}
+
+#[test]
+fn rx_data_threshold_drain_rejects_empty_staging() {
+    let h = Harness::new();
+    assert_eq!(
+        h.driver
+            .enable_rx_data_threshold_drain(staging(0), RxDataThreshold::Dwords8),
+        Err(ErrorCode::INVAL)
+    );
+    assert!(!h.driver.rx_data_threshold_drain());
+}
+
+#[test]
+fn rx_data_threshold_drain_does_not_spin_on_stale_rx_desc_stat() {
+    // After an empty descriptor the drain keeps going on QUEUE_STATUS. RX_DESC_STAT is
+    // left set here, as on hardware when the empty queue is read: the read returns 0
+    // and does not clear it. The handler must still return.
+    let h = Harness::new();
+    h.driver
+        .enable_rx_data_threshold_drain(staging(64), RxDataThreshold::Dwords8)
+        .unwrap();
+    h.driver.set_rx_buffer(buffer(4));
+    h.registers
+        .port(0x210)
+        .set((QueueStatus::RxDescQueueEmpty::SET + QueueStatus::RxDataQueueEmpty::SET).value);
+    h.registers.port(0x270).set(0);
+    h.driver
+        .registers
+        .tti_interrupt_status
+        .write(InterruptStatus::RxDescStat::SET);
+    h.driver.handle_interrupt();
+    assert_eq!(h.rx.calls.get(), 0);
+    assert!(h.driver.rx_buffer.is_some());
+    assert!(!h.driver.retry_incoming_write.get());
+}
+
+#[test]
+fn rx_data_threshold_variants_encode_rx_data_thld() {
+    // Each variant is the RX_DATA_THLD field value N for 2^(N+1) DWORDs.
+    for (threshold, dwords) in [
+        (RxDataThreshold::Dwords2, 2),
+        (RxDataThreshold::Dwords4, 4),
+        (RxDataThreshold::Dwords8, 8),
+        (RxDataThreshold::Dwords16, 16),
+        (RxDataThreshold::Dwords32, 32),
+        (RxDataThreshold::Dwords64, 64),
+    ] {
+        assert_eq!(1u32 << (threshold as u32 + 1), dwords);
+    }
+}
