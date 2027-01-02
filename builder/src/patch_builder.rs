@@ -13,8 +13,9 @@
 //!   and `PATCH_FUNCS_KEEP_END`.
 //! - Other functions in `.patch_funcs` are helpers: written with the rest, not redirected to.
 //! - The modified ROM must come from the same tree, toolchain, checkout path, lockfile and Cargo
-//!   features: crate hashes are in every symbol name, and absolute paths are in the ROM. A
-//!   `--cfg` changes neither, so it is how a copy is switched on.
+//!   features: a feature changes the ROM's code, the toolchain changes the crate hashes in every
+//!   symbol name (the bundler drops `-C metadata`), and absolute paths are in the ROM. A `--cfg`
+//!   that only gates copies changes none of these, so it is how a copy is switched on.
 //! - The platform's addresses come from the baseline's symbols ([`regions`]).
 //! - Each ROM's post-LTO LLVM IR is read from `<rom>.ll`, next to its ELF, where the bundler
 //!   writes it for a pinned ROM. Keep it with a shipped ROM's ELF.
@@ -323,16 +324,22 @@ fn shift_guard(baseline: &RomElf, modified: &RomElf) -> Result<()> {
         return Ok(());
     }
     let mut hint = String::new();
-    if only_in_one > base.len() / 2 {
-        hint += "\nMost symbol names differ: were the two ROMs built with different features? A \
-                 Cargo feature changes the crate hashes in every symbol name; a --cfg does not.";
+    let renamed = only_in_one > base.len() / 2;
+    if renamed {
+        hint += "\nMost symbol names differ: were the two ROMs built with different toolchains? \
+                 The bundler drops -C metadata, so a Cargo feature no longer changes the crate \
+                 hashes; a toolchain does.";
     }
     let patchable = modified.patchable_text()?;
     let added: Vec<_> = (modi.iter())
         .filter(|(name, v)| !base.contains_key(*name) && patchable.contains(&v[0].0) && v[0].1 > 0)
         .map(|(name, _)| demangle(name).unwrap_or_else(|| name.to_string()))
         .collect();
-    if !added.is_empty() && only_in_one <= base.len() / 2 {
+    if added.is_empty() && !renamed {
+        hint += "\nCode outside .patch_funcs changed: were the two ROMs built with different \
+                 features? Switch copies on with a --cfg instead.";
+    }
+    if !added.is_empty() && !renamed {
         hint += &format!(
             "\nNew functions in .text: {}{}; a copy probably instantiated generic or `core` code \
              that the original inlines or does not use (for example a new trait method such as \
@@ -1541,6 +1548,7 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("New functions"), "{err}");
+        assert!(err.contains("built with different features?"), "{err}");
         // NOBITS has no file bytes even when its address and memory size match.
         let err = shift(&|m| m.sections[0].data.clear()).unwrap_err();
         assert!(err.contains("section .text: file size 512 -> 0"), "{err}");
@@ -1573,7 +1581,7 @@ mod tests {
         assert!(!err.contains("different features"), "{err}");
         assert!(err.contains("New functions in .text: _Rnew;"), "{err}");
 
-        // An added function outside the patchable range gets no hint, nor does a byte change.
+        // An added function outside the patchable range gets no "New functions" hint.
         let err = shift(&|m| {
             m.symbols.push(symbol(
                 "_Rnew",
@@ -1586,13 +1594,14 @@ mod tests {
         .unwrap_err();
         assert!(!err.contains("New functions"), "{err}");
 
-        // Every symbol renamed, as by a different Cargo feature.
+        // Every symbol renamed, as by a different toolchain.
         let err = shift(&|m| {
             for s in m.symbols.iter_mut().filter(|s| s.name.starts_with("_R")) {
                 s.name.insert(2, 'X');
             }
         })
         .unwrap_err();
-        assert!(err.contains("built with different features?"), "{err}");
+        assert!(err.contains("built with different toolchains?"), "{err}");
+        assert!(!err.contains("different features"), "{err}");
     }
 }
