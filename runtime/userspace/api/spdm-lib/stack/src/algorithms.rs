@@ -124,7 +124,13 @@ pub(crate) async fn handle_negotiate_algorithms<'a, Pal: SpdmPal>(
 
     // SPDM: NEGOTIATE_ALGORITHMS + ALGORITHMS contribute to VCA.
     let head = pal.header_size();
-    state.transcript.append_vca(pal, io, io.request()).await?;
+    // Trim transport padding (e.g. PCIe-VDM DWORD alignment): NEGOTIATE_ALGORITHMS
+    // carries its own total request length (including the SPDM header) in the
+    // fixed body's Length field (DSP0274 Table 18); feed exactly that to VCA so
+    // it matches what the requester hashes.
+    let req_len = fixed.length.get() as usize;
+    let req_msg = req.get(..req_len).ok_or(SPDM_INVALID_REQUEST)?;
+    state.transcript.append_vca(pal, io, req_msg).await?;
     let end = head.checked_add(spdm_len).ok_or(SPDM_UNSPECIFIED)?;
     let response = resp.get(head..end).ok_or(SPDM_UNSPECIFIED)?;
     state.transcript.append_vca(pal, io, response).await?;
@@ -447,6 +453,32 @@ pub(crate) mod tests {
                 baseline = Some(state.transcript.vca.as_ref().unwrap().bytes.clone());
             }
         }
+    }
+
+    /// Trailing transport padding on the request (here the 3 bytes a PCIe VDM
+    /// binding can leave on a DWORD-sized message) must not reach VCA.
+    #[test]
+    fn negotiate_algorithms_request_padding_is_not_hashed() {
+        let request = negotiate_request(
+            SpdmVersion::V14,
+            PqcAsymAlgos::ML_DSA_87,
+            AsymAlgos::ECDSA_ECC_NIST_P384,
+            false,
+        );
+        let vca_after = |request: Vec<u8>| {
+            let pal = TestPal::default();
+            let mut state = ConnectionState {
+                phase: Phase::AfterCapabilities,
+                version: SpdmVersion::V14,
+                ..ConnectionState::default()
+            };
+            let io = TestIo::message(request);
+            block_on(state.transcript.append_vca(&pal, &io, b"VCA")).unwrap();
+            block_on(handle_negotiate_algorithms(&mut state, &pal, &io)).unwrap();
+            state.transcript.vca.as_ref().unwrap().bytes.clone()
+        };
+        let padded = [request.as_slice(), &[0u8; 3]].concat();
+        assert_eq!(vca_after(padded), vca_after(request));
     }
 
     fn run_negotiate(request: Vec<u8>) -> (ConnectionState<TestHashState, Vec<u8>>, Vec<u8>) {
