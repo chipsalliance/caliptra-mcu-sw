@@ -536,6 +536,72 @@ pub fn lc_decode_memory(mem: &[u8; LIFECYCLE_MEM_SIZE]) -> Result<(u8, u8)> {
     Ok((state, count))
 }
 
+impl LifecycleControllerState {
+    /// Decodes a persistent state id (RAW..SCRAP). Unlike `From<u8>`, an unknown id is
+    /// refused instead of folded to RAW.
+    pub fn from_id(id: u32) -> Option<Self> {
+        if id <= Self::Scrap as u32 {
+            Some(Self::from(id as u8))
+        } else {
+            None
+        }
+    }
+
+    /// Decodes an LC_STATE register value: six equal 5-bit copies of a state RAW..SCRAP.
+    pub fn from_state_register(value: u32) -> Option<Self> {
+        let state = Self::from_id(value & 0x1f)?;
+        (state.mnemonic() == value).then_some(state)
+    }
+
+    /// TEST_UNLOCKEDn has odd ids 1..=15.
+    fn is_test_unlocked(self) -> bool {
+        matches!(self as u8, 1..=15) && !(self as u8).is_multiple_of(2)
+    }
+
+    /// TEST_LOCKEDn has even ids 2..=14.
+    fn is_test_locked(self) -> bool {
+        matches!(self as u8, 2..=14) && (self as u8).is_multiple_of(2)
+    }
+}
+
+/// The token the lifecycle controller checks for a transition edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionToken {
+    /// Unconditional edge: the token registers must be all zero.
+    Zero,
+    RawUnlock,
+    TestUnlock,
+    TestExitToDev,
+    DevExitToProd,
+    ProdExitToProdEnd,
+    Rma,
+}
+
+/// Returns the token the controller requires for `from` -> `to`, or `None` for an edge it
+/// rejects. Mirrors `TransTokenIdxMatrix` in the Caliptra RTL `lc_ctrl_pkg.sv`.
+pub fn transition_token(
+    from: LifecycleControllerState,
+    to: LifecycleControllerState,
+) -> Option<TransitionToken> {
+    use LifecycleControllerState as S;
+    use TransitionToken as T;
+    let from_test = from.is_test_unlocked() || from.is_test_locked();
+    // Test states only move forward, alternating unlocked and locked.
+    let forward = to as u8 > from as u8;
+    match to {
+        S::Scrap if !matches!(from, S::Scrap | S::PostTransition) => Some(T::Zero),
+        S::Rma if from.is_test_unlocked() => Some(T::Zero),
+        S::Rma if matches!(from, S::Dev | S::Prod) => Some(T::Rma),
+        S::ProdEnd if from_test || matches!(from, S::Dev | S::Prod) => Some(T::ProdExitToProdEnd),
+        S::Prod if from_test || from == S::Dev => Some(T::DevExitToProd),
+        S::Dev if from_test => Some(T::TestExitToDev),
+        _ if to.is_test_unlocked() && from == S::Raw => Some(T::RawUnlock),
+        _ if to.is_test_unlocked() && from.is_test_locked() && forward => Some(T::TestUnlock),
+        _ if to.is_test_locked() && from.is_test_unlocked() && forward => Some(T::Zero),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +642,119 @@ mod tests {
         let (state, count) = lc_decode_memory(&memory).unwrap();
         assert_eq!(state, 0);
         assert_eq!(count, 0);
+    }
+
+    /// One `TransTokenIdxMatrix` row from the RTL `lc_ctrl_pkg.sv`, built the way its
+    /// `TEST_UNLOCKED`/`TEST_LOCKED` macros build it (targets SCRAP down to RAW), then indexed
+    /// by target id.
+    fn rtl_row(from: u8) -> Vec<Option<TransitionToken>> {
+        use TransitionToken::*;
+        let inv = None;
+        let mut row = Vec::new();
+        match from {
+            // SCRAP
+            20 => row.extend([inv; 21]),
+            // PROD_END, RMA
+            18 | 19 => {
+                row.push(Some(Zero));
+                row.extend([inv; 20]);
+            }
+            // PROD
+            17 => {
+                row.extend([Some(Zero), Some(Rma), Some(ProdExitToProdEnd)]);
+                row.extend([inv; 18]);
+            }
+            // DEV
+            16 => {
+                row.extend([Some(Zero), Some(Rma), Some(ProdExitToProdEnd)]);
+                row.push(Some(DevExitToProd));
+                row.extend([inv; 17]);
+            }
+            // RAW
+            0 => {
+                row.push(Some(Zero));
+                row.extend([inv; 4]);
+                for _ in 0..8 {
+                    row.extend([Some(RawUnlock), inv]);
+                }
+            }
+            // TEST_UNLOCKED(idx) and TEST_LOCKED(idx)
+            id => {
+                let unlocked = id % 2 == 1;
+                let first = if unlocked { 1 } else { 2 };
+                let idx = usize::from((id - first) / 2);
+                let rma = if unlocked { Some(Zero) } else { inv };
+                row.extend([
+                    Some(Zero),
+                    rma,
+                    Some(ProdExitToProdEnd),
+                    Some(DevExitToProd),
+                ]);
+                row.push(Some(TestExitToDev));
+                for _ in 0..7 - idx {
+                    if unlocked {
+                        row.extend([inv, Some(Zero)]);
+                    } else {
+                        row.extend([Some(TestUnlock), inv]);
+                    }
+                }
+                row.extend(vec![inv; 2 * idx + 2]);
+            }
+        }
+        row.reverse();
+        row
+    }
+
+    #[test]
+    fn test_transition_token_matches_the_rtl_matrix() {
+        for from in 0..=20u8 {
+            let row = rtl_row(from);
+            assert_eq!(row.len(), 21, "row {from}");
+            for to in 0..=20u8 {
+                assert_eq!(
+                    transition_token(from.into(), to.into()),
+                    row[usize::from(to)],
+                    "{from} -> {to}"
+                );
+            }
+            assert_eq!(
+                transition_token(from.into(), LifecycleControllerState::PostTransition),
+                None
+            );
+            assert_eq!(
+                transition_token(LifecycleControllerState::PostTransition, from.into()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn test_checked_state_decoding() {
+        use LifecycleControllerState::*;
+        assert_eq!(LifecycleControllerState::from_id(20), Some(Scrap));
+        assert_eq!(LifecycleControllerState::from_id(21), None);
+        // `From<u32>` would mask this to RMA.
+        assert_eq!(LifecycleControllerState::from_id(0x33), None);
+        for id in 0..=20u8 {
+            let state = LifecycleControllerState::from(id);
+            assert_eq!(
+                LifecycleControllerState::from_state_register(state.mnemonic()),
+                Some(state)
+            );
+        }
+        let dev = Dev.mnemonic();
+        assert_eq!(
+            LifecycleControllerState::from_state_register(dev ^ (1 << 5)),
+            None
+        );
+        assert_eq!(
+            LifecycleControllerState::from_state_register(dev | (1 << 30)),
+            None
+        );
+        assert_eq!(
+            LifecycleControllerState::from_state_register(PostTransition.mnemonic()),
+            None
+        );
     }
 
     #[cfg(feature = "sha3")]

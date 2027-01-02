@@ -220,3 +220,215 @@ impl Lifecycle {
         }
     }
 }
+
+pub use caliptra_mcu_otp_lifecycle::{transition_token, TransitionToken};
+
+use lc_ctrl::bits::Status;
+
+const TRANSITION_MUTEX_TRUE: u32 = 0x96;
+/// STATUS bits that end a transition attempt; they stay set until reset.
+const STATUS_ATTEMPT_DONE: u32 = Status::TransitionSuccessful::SET.value
+    | Status::TransitionCountError::SET.value
+    | Status::TransitionError::SET.value
+    | Status::TokenError::SET.value
+    | Status::FlashRmaError::SET.value
+    | Status::OtpError::SET.value
+    | Status::StateError::SET.value;
+
+/// True if STATUS shows an initialized, idle controller with no attempt or error since reset.
+pub fn lc_status_is_idle(status: u32) -> bool {
+    let idle = Status::Initialized::SET.value | Status::Ready::SET.value;
+    let errors = STATUS_ATTEMPT_DONE
+        | Status::BusIntegError::SET.value
+        | Status::OtpPartitionError::SET.value;
+    status & (idle | errors) == idle
+}
+
+/// Why [`Lifecycle::wait_for_transition`] did not see TRANSITION_SUCCESSFUL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LcTransitionError {
+    /// The controller reported an error; a count is usually spent.
+    Rejected,
+    /// No result within the poll bound; the attempt may still be running.
+    Timeout,
+}
+
+/// Bounded runtime steps, kept after the ROM code above so ROM-linked lines do not move.
+impl Lifecycle {
+    /// Raw LC_STATE: the state id replicated six times.
+    pub fn lc_state(&self) -> u32 {
+        self.registers.lc_state.get()
+    }
+
+    /// Raw LC_TRANSITION_CNT.
+    pub fn transition_count(&self) -> u32 {
+        self.registers.lc_transition_cnt.get()
+    }
+
+    /// Claims the AXI-side transition interface once; writes nothing if it is already held.
+    pub fn claim_transition_interface(&self) -> bool {
+        let claim = &self.registers.claim_transition_if;
+        if claim.get() == TRANSITION_MUTEX_TRUE {
+            return false;
+        }
+        claim.set(TRANSITION_MUTEX_TRUE);
+        claim.get() == TRANSITION_MUTEX_TRUE
+    }
+
+    /// Releases the claim. Use it only before [`Self::start_transition`]: lc_ctrl keeps the
+    /// token until reset, and the claim stops the LC TAP from reading it.
+    pub fn release_transition_interface(&self) {
+        self.registers.claim_transition_if.set(0);
+    }
+
+    /// Writes the request and starts it. The caller then keeps the claim until reset.
+    pub fn start_transition(&self, state: LifecycleControllerState, token: &LifecycleToken) {
+        let regs = self.registers;
+        regs.transition_target.set(state.mnemonic());
+        let words = [
+            &regs.transition_token_0,
+            &regs.transition_token_1,
+            &regs.transition_token_2,
+            &regs.transition_token_3,
+        ];
+        for (reg, bytes) in words.iter().zip(token.0.as_chunks::<4>().0) {
+            reg.set(u32::from_le_bytes(*bytes));
+        }
+        regs.transition_cmd.set(1);
+    }
+
+    /// Polls STATUS at most `max_polls` times for the result of the started attempt.
+    pub fn wait_for_transition(&self, max_polls: u32) -> Result<(), LcTransitionError> {
+        for _ in 0..max_polls {
+            let status = self.registers.status.get();
+            if status & Status::TransitionSuccessful::SET.value != 0 {
+                return Ok(());
+            }
+            if status & STATUS_ATTEMPT_DONE != 0 {
+                return Err(LcTransitionError::Rejected);
+            }
+        }
+        Err(LcTransitionError::Timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use core::mem::offset_of;
+    use lc_ctrl::regs::LcCtrl;
+
+    const TOKEN: LifecycleToken = LifecycleToken([
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10,
+    ]);
+
+    /// Plain memory laid out as the lc_ctrl register block.
+    struct FakeLc {
+        memory: *mut u8,
+        layout: std::alloc::Layout,
+        lifecycle: Lifecycle,
+    }
+
+    impl FakeLc {
+        fn new(status: u32) -> Self {
+            let layout = std::alloc::Layout::new::<LcCtrl>();
+            let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+            if memory.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            unsafe {
+                memory
+                    .add(offset_of!(LcCtrl, status))
+                    .cast::<u32>()
+                    .write(status);
+                let lifecycle = Lifecycle::new(StaticRef::new(memory.cast()));
+                Self {
+                    memory,
+                    layout,
+                    lifecycle,
+                }
+            }
+        }
+    }
+
+    impl Drop for FakeLc {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.memory, self.layout) }
+        }
+    }
+
+    fn idle() -> u32 {
+        Status::Initialized::SET.value | Status::Ready::SET.value
+    }
+
+    #[test]
+    fn idle_status_means_ready_with_no_result_or_error() {
+        let idle = idle();
+        assert!(lc_status_is_idle(idle));
+        assert!(lc_status_is_idle(
+            idle | Status::ExtClockSwitched::SET.value
+        ));
+        assert!(!lc_status_is_idle(Status::Initialized::SET.value));
+        for bit in 3..=11 {
+            assert!(!lc_status_is_idle(idle | (1 << bit)), "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn claim_refuses_an_interface_another_agent_holds() {
+        let lc = FakeLc::new(0);
+        assert!(lc.lifecycle.claim_transition_interface());
+        assert_eq!(
+            lc.lifecycle.registers.claim_transition_if.get(),
+            TRANSITION_MUTEX_TRUE
+        );
+        // Held now, so a second claim is refused and changes nothing.
+        assert!(!lc.lifecycle.claim_transition_interface());
+        assert_eq!(
+            lc.lifecycle.registers.claim_transition_if.get(),
+            TRANSITION_MUTEX_TRUE
+        );
+        lc.lifecycle.release_transition_interface();
+        assert_eq!(lc.lifecycle.registers.claim_transition_if.get(), 0);
+    }
+
+    #[test]
+    fn start_writes_the_target_token_and_command() {
+        let lc = FakeLc::new(0);
+        lc.lifecycle
+            .start_transition(LifecycleControllerState::Prod, &TOKEN);
+        let regs = lc.lifecycle.registers;
+        assert_eq!(
+            regs.transition_target.get(),
+            LifecycleControllerState::Prod.mnemonic()
+        );
+        let words = [
+            regs.transition_token_0.get(),
+            regs.transition_token_1.get(),
+            regs.transition_token_2.get(),
+            regs.transition_token_3.get(),
+        ];
+        assert_eq!(words, [0x0403_0201, 0x0807_0605, 0x0c0b_0a09, 0x100f_0e0d]);
+        assert_eq!(regs.transition_cmd.get(), 1);
+    }
+
+    #[test]
+    fn wait_reports_the_result_bit_or_times_out() {
+        let ok = FakeLc::new(idle() | Status::TransitionSuccessful::SET.value);
+        assert_eq!(ok.lifecycle.wait_for_transition(1), Ok(()));
+        let token_error =
+            FakeLc::new(Status::Initialized::SET.value | Status::TokenError::SET.value);
+        assert_eq!(
+            token_error.lifecycle.wait_for_transition(1),
+            Err(LcTransitionError::Rejected)
+        );
+        // BUS_INTEG_ERROR does not end the attempt, so the wait goes on.
+        let bus = FakeLc::new(Status::Initialized::SET.value | Status::BusIntegError::SET.value);
+        assert_eq!(
+            bus.lifecycle.wait_for_transition(5),
+            Err(LcTransitionError::Timeout)
+        );
+    }
+}

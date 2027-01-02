@@ -25,8 +25,8 @@ pub use commands::authorized_command::{
     AUTH_SET_CERT_CHAIN_CMD_ID, DEVICE_OWNERSHIP_TRANSFER_CMD_ID, DOT_DISABLE_CMD_ID,
     DOT_ENABLE_CMD_ID, DOT_LOCK_CMD_ID, DOT_ROTATE_CMD_ID, FE_PROG_CMD_ID,
     FUSE_LOCK_PARTITION_CMD_ID, GET_AUTH_CHALLENGE_CMD_ID, GET_DOT_BACKUP_BLOB_CMD_ID,
-    INCREASE_MIN_SVN_CMD_ID, PROVISION_OWNER_PK_HASH_CMD_ID, PROVISION_VENDOR_PK_HASH_CMD_ID,
-    REVOKE_VENDOR_PK_HASH_CMD_ID, REVOKE_VENDOR_PUB_KEY_CMD_ID,
+    INCREASE_MIN_SVN_CMD_ID, LC_TRANSITION_CMD_ID, PROVISION_OWNER_PK_HASH_CMD_ID,
+    PROVISION_VENDOR_PK_HASH_CMD_ID, REVOKE_VENDOR_PK_HASH_CMD_ID, REVOKE_VENDOR_PUB_KEY_CMD_ID,
 };
 #[cfg(feature = "ocp-lock")]
 pub use commands::authorized_command::{
@@ -592,6 +592,10 @@ mod tests {
         FuseLockPartition {
             partition: u32,
         },
+        LcTransition {
+            target: u32,
+            token: [u8; 16],
+        },
         Vendor([u8; 4]),
         DotEnable,
         DotLock {
@@ -951,6 +955,17 @@ mod tests {
             partition: u32,
         ) -> caliptra_mcu_common_commands::CaliptraCmdResult<()> {
             self.complete_authorized(AuthorizedOperation::FuseLockPartition { partition })
+        }
+
+        async fn lc_transition(
+            &self,
+            target: u32,
+            token: &[u8; 16],
+        ) -> caliptra_mcu_common_commands::CaliptraCmdResult<()> {
+            self.complete_authorized(AuthorizedOperation::LcTransition {
+                target,
+                token: *token,
+            })
         }
 
         async fn auth_set_cert_chain(
@@ -2681,6 +2696,18 @@ mod tests {
                 0x0Eu32.to_le_bytes().to_vec(),
                 AuthorizedOperation::FuseLockPartition { partition: 0x0E },
             ),
+            (
+                LC_TRANSITION_CMD_ID,
+                {
+                    let mut payload = 17u32.to_le_bytes().to_vec();
+                    payload.extend_from_slice(&[0x5A; 16]);
+                    payload
+                },
+                AuthorizedOperation::LcTransition {
+                    target: 17,
+                    token: [0x5A; 16],
+                },
+            ),
         ];
 
         for (sub_cmd, payload, expected) in cases {
@@ -2756,6 +2783,7 @@ mod tests {
             (REVOKE_VENDOR_PUB_KEY_CMD_ID, vec![0u8; 16]),
             (REVOKE_VENDOR_PK_HASH_CMD_ID, vec![0u8; 8]),
             (FUSE_LOCK_PARTITION_CMD_ID, vec![0u8; 4]),
+            (LC_TRANSITION_CMD_ID, vec![0u8; 20]),
             #[cfg(feature = "device-ownership-transfer")]
             (
                 DEVICE_OWNERSHIP_TRANSFER_CMD_ID,

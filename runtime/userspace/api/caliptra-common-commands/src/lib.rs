@@ -690,6 +690,11 @@ pub trait CaliptraCmdHandler {
         Err(CaliptraCompletionCode::UnsupportedOperation)
     }
 
+    /// Reports the raw lifecycle controller STATUS, LC_STATE and LC_TRANSITION_CNT registers.
+    async fn lc_status(&self) -> CaliptraCmdResult<(u32, u32, u32)> {
+        Err(CaliptraCompletionCode::UnsupportedOperation)
+    }
+
     /// Retrieves the OCP Lock endorsement certificate using task-local scratch
     /// for the signing request and response.
     #[cfg(feature = "ocp-lock")]
@@ -768,6 +773,13 @@ pub trait CaliptraCmdHandler {
     /// Lock an OTP partition against further writes.
     async fn fuse_lock_partition(&self, partition: u32) -> CaliptraCmdResult<()> {
         let _ = partition;
+        Err(CaliptraCompletionCode::UnsupportedOperation)
+    }
+
+    /// Make one lifecycle controller transition attempt to state id `target` with the
+    /// unhashed `token`. The new state takes effect after a subsystem reset.
+    async fn lc_transition(&self, target: u32, token: &[u8; 16]) -> CaliptraCmdResult<()> {
+        let _ = (target, token);
         Err(CaliptraCompletionCode::UnsupportedOperation)
     }
 

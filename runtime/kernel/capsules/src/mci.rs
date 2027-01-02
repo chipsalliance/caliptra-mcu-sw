@@ -11,6 +11,10 @@ use caliptra_mcu_registers_generated::fuses::{
     OtpPartitionInfo, SECRET_MANUF_PARTITION, SECRET_PROD_PARTITION_0, SECRET_PROD_PARTITION_1,
     SECRET_PROD_PARTITION_2, SECRET_PROD_PARTITION_3,
 };
+use caliptra_mcu_romtime::{
+    lc_status_is_idle, transition_token, LcTransitionError, LifecycleControllerState,
+    LifecycleToken, TransitionToken,
+};
 
 const RMA_SECRET_PARTITIONS: [&OtpPartitionInfo; 5] = [
     SECRET_MANUF_PARTITION,
@@ -42,6 +46,37 @@ fn uds_and_field_entropy_are_zeroized(
     Ok(true)
 }
 
+/// The controller takes a transition below this count, or to SCRAP at it.
+const LC_TRANSITION_COUNT_MAX: u32 = 24;
+/// Bounds the STATUS poll so a controller that never reports a result cannot hang the kernel.
+const LC_TRANSITION_MAX_POLLS: u32 = 4_000_000;
+
+/// Checks a transition request against the controller before anything is written. The
+/// controller spends a count before it checks the edge or the token, so it must not see a
+/// request it would reject.
+fn check_lc_transition(
+    target: u32,
+    token: &LifecycleToken,
+    status: u32,
+    lc_state: u32,
+    count: u32,
+) -> Result<LifecycleControllerState, ErrorCode> {
+    let target = LifecycleControllerState::from_id(target).ok_or(ErrorCode::INVAL)?;
+    // An attempt this reset, or an error, leaves the controller no longer idle.
+    if !lc_status_is_idle(status) {
+        return Err(ErrorCode::ALREADY);
+    }
+    let from = LifecycleControllerState::from_state_register(lc_state).ok_or(ErrorCode::ALREADY)?;
+    let needed = transition_token(from, target).ok_or(ErrorCode::INVAL)?;
+    if (needed == TransitionToken::Zero) != token.0.iter().all(|&byte| byte == 0) {
+        return Err(ErrorCode::INVAL);
+    }
+    if target != LifecycleControllerState::Scrap && count >= LC_TRANSITION_COUNT_MAX {
+        return Err(ErrorCode::ALREADY);
+    }
+    Ok(target)
+}
+
 /// The driver number for Caliptra MCI commands.
 pub const DRIVER_NUM: usize = 0xB000_0000;
 
@@ -55,10 +90,13 @@ mod cmd {
     pub const MCI_SET_SPDM_DOE_RESPONDER_READY: u32 = 7;
     pub const MCI_ENTER_RMA: u32 = 8;
     pub const MCI_SET_PLDM_READY: u32 = 9;
+    pub const MCI_LC_TRANSITION: u32 = 10;
+    pub const MCI_LC_STATUS: u32 = 11;
 }
 
 mod ro_allow {
-    pub const RMA_TOKEN: usize = 0;
+    /// Unhashed token for `MCI_ENTER_RMA` and `MCI_LC_TRANSITION`.
+    pub const LC_TOKEN: usize = 0;
     pub const COUNT: u8 = 1;
 }
 
@@ -150,39 +188,59 @@ impl Mci {
         CommandReturn::success()
     }
 
-    fn enter_rma(&self, processid: ProcessId) -> CommandReturn {
+    /// `MCI_LC_TRANSITION`, and `MCI_ENTER_RMA` with target RMA.
+    fn lc_transition(&self, target: u32, processid: ProcessId) -> CommandReturn {
         let result = self.apps.enter(processid, |_, kernel_data| {
             let token_buffer = kernel_data
-                .get_readonly_processbuffer(ro_allow::RMA_TOKEN)
+                .get_readonly_processbuffer(ro_allow::LC_TOKEN)
                 .map_err(|_| ErrorCode::INVAL)?;
-            let mut token = [0u8; 16];
+            let mut token = LifecycleToken([0; 16]);
             token_buffer
                 .enter(|buffer| {
-                    if buffer.len() != token.len() {
+                    if buffer.len() != token.0.len() {
                         return Err(ErrorCode::INVAL);
                     }
-                    buffer.copy_to_slice(&mut token);
+                    buffer.copy_to_slice(&mut token.0);
                     Ok(())
                 })
                 .map_err(|_| ErrorCode::FAIL)??;
-
-            match self.uds_and_field_entropy_are_zeroized() {
-                Ok(true) => {}
-                Ok(false) | Err(_) => return Err(ErrorCode::INVAL),
-            }
-
-            self.lifecycle
-                .transition(
-                    caliptra_mcu_romtime::LifecycleControllerState::Rma,
-                    &caliptra_mcu_romtime::LifecycleToken(token),
-                )
-                .map_err(|_| ErrorCode::FAIL)
+            self.run_lc_transition(target, &token)
         });
 
         match result {
             Ok(Ok(())) => CommandReturn::success(),
             Ok(Err(error)) => CommandReturn::failure(error),
             Err(error) => CommandReturn::failure(error.into()),
+        }
+    }
+
+    fn run_lc_transition(&self, target: u32, token: &LifecycleToken) -> Result<(), ErrorCode> {
+        let lifecycle = self.lifecycle;
+        let target = check_lc_transition(
+            target,
+            token,
+            lifecycle.status(),
+            lifecycle.lc_state(),
+            lifecycle.transition_count(),
+        )?;
+        if target == LifecycleControllerState::Rma
+            && !matches!(self.uds_and_field_entropy_are_zeroized(), Ok(true))
+        {
+            return Err(ErrorCode::ALREADY);
+        }
+        if !lifecycle.claim_transition_interface() {
+            return Err(ErrorCode::BUSY);
+        }
+        // The LC TAP may have run an attempt since the check; ours would then be ignored.
+        if !lc_status_is_idle(lifecycle.status()) {
+            lifecycle.release_transition_interface();
+            return Err(ErrorCode::BUSY);
+        }
+        lifecycle.start_transition(target, token);
+        match lifecycle.wait_for_transition(LC_TRANSITION_MAX_POLLS) {
+            Ok(()) => Ok(()),
+            Err(LcTransitionError::Rejected) => Err(ErrorCode::FAIL),
+            Err(LcTransitionError::Timeout) => Err(ErrorCode::NOACK),
         }
     }
 }
@@ -222,13 +280,21 @@ impl SyscallDriver for Mci {
                 );
                 CommandReturn::success()
             }
-            cmd::MCI_ENTER_RMA => self.enter_rma(processid),
+            cmd::MCI_ENTER_RMA => {
+                self.lc_transition(LifecycleControllerState::Rma as u32, processid)
+            }
             cmd::MCI_SET_PLDM_READY => {
                 self.driver.set_flow_milestone(
                     caliptra_mcu_romtime::McuBootMilestones::FIRMWARE_PLDM_READY.into(),
                 );
                 CommandReturn::success()
             }
+            cmd::MCI_LC_TRANSITION => self.lc_transition(arg1 as u32, processid),
+            cmd::MCI_LC_STATUS => CommandReturn::success_u32_u32_u32(
+                self.lifecycle.status(),
+                self.lifecycle.lc_state(),
+                self.lifecycle.transition_count(),
+            ),
             _ => CommandReturn::failure(ErrorCode::NOSUPPORT),
         }
     }
@@ -241,6 +307,7 @@ impl SyscallDriver for Mci {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caliptra_mcu_registers_generated::lc_ctrl::bits::Status;
 
     #[test]
     fn rma_requires_every_uds_and_field_entropy_partition_to_be_zeroized() {
@@ -265,5 +332,71 @@ mod tests {
     #[test]
     fn rma_fails_closed_when_otp_cannot_be_read() {
         assert!(uds_and_field_entropy_are_zeroized(|_| Err(ErrorCode::FAIL)).is_err());
+    }
+
+    const IDLE: u32 = Status::Initialized::SET.value | Status::Ready::SET.value;
+    const NO_TOKEN: LifecycleToken = LifecycleToken([0; 16]);
+    const TOKEN: LifecycleToken = LifecycleToken([0x5a; 16]);
+
+    #[test]
+    fn lc_transition_accepts_edges_the_controller_takes() {
+        use LifecycleControllerState::*;
+        let dev = Dev.mnemonic();
+        let check = |target: LifecycleControllerState, token| {
+            check_lc_transition(target as u32, token, IDLE, dev, 1)
+        };
+        assert_eq!(check(Prod, &TOKEN), Ok(Prod));
+        assert_eq!(check(ProdEnd, &TOKEN), Ok(ProdEnd));
+        assert_eq!(check(Rma, &TOKEN), Ok(Rma));
+        assert_eq!(check(Scrap, &NO_TOKEN), Ok(Scrap));
+        // The controller takes SCRAP at the maximum count.
+        assert_eq!(
+            check_lc_transition(Scrap as u32, &NO_TOKEN, IDLE, dev, 24),
+            Ok(Scrap)
+        );
+    }
+
+    #[test]
+    fn lc_transition_refuses_what_the_controller_would_reject() {
+        use LifecycleControllerState::*;
+        let dev = Dev.mnemonic();
+        let check = check_lc_transition;
+        let prod = Prod as u32;
+
+        // Not a target state; `From<u32>` would turn 0x33 into RMA.
+        assert_eq!(check(21, &NO_TOKEN, IDLE, dev, 1), Err(ErrorCode::INVAL));
+        assert_eq!(check(0x33, &TOKEN, IDLE, dev, 1), Err(ErrorCode::INVAL));
+
+        // Only an idle controller in a persistent state takes an attempt.
+        let token_error = IDLE | Status::TokenError::SET.value;
+        let successful = IDLE | Status::TransitionSuccessful::SET.value;
+        let not_ready = Status::Initialized::SET.value;
+        for status in [token_error, successful, not_ready] {
+            assert_eq!(check(prod, &TOKEN, status, dev, 1), Err(ErrorCode::ALREADY));
+        }
+        let post = PostTransition.mnemonic();
+        assert_eq!(check(prod, &TOKEN, IDLE, post, 1), Err(ErrorCode::ALREADY));
+        assert_eq!(
+            check(prod, &TOKEN, IDLE, dev ^ 1, 1),
+            Err(ErrorCode::ALREADY)
+        );
+
+        // The edge and the token kind, then the count.
+        let to_tu0 = TestUnlocked0 as u32;
+        assert_eq!(
+            check(to_tu0, &NO_TOKEN, IDLE, dev, 1),
+            Err(ErrorCode::INVAL)
+        );
+        let from_prod = Prod.mnemonic();
+        assert_eq!(
+            check(Dev as u32, &TOKEN, IDLE, from_prod, 1),
+            Err(ErrorCode::INVAL)
+        );
+        assert_eq!(check(prod, &NO_TOKEN, IDLE, dev, 1), Err(ErrorCode::INVAL));
+        assert_eq!(
+            check(Scrap as u32, &TOKEN, IDLE, dev, 1),
+            Err(ErrorCode::INVAL)
+        );
+        assert_eq!(check(prod, &TOKEN, IDLE, dev, 24), Err(ErrorCode::ALREADY));
     }
 }

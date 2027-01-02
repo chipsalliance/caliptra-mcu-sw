@@ -18,6 +18,7 @@ use caliptra_mcu_common_commands::{
 };
 use caliptra_mcu_libsyscall_caliptra::flash::SpiFlash;
 use caliptra_mcu_libsyscall_caliptra::mailbox::{Mailbox, MailboxError, PayloadStream};
+use caliptra_mcu_libsyscall_caliptra::mci::Mci;
 use caliptra_mcu_libsyscall_caliptra::otp::{Otp, RevokeVendorPubKeyType};
 use caliptra_mcu_libsyscall_caliptra::{caliptra, otp, DefaultSyscalls};
 use caliptra_mcu_libtock_platform::ErrorCode;
@@ -1389,6 +1390,24 @@ pub fn hek_status() -> CaliptraCmdResult<(u32, u32)> {
     Otp::<DefaultSyscalls>::new()
         .hek_status()
         .map_err(|_| CaliptraCompletionCode::OperationFailed)
+}
+
+pub fn lc_status() -> CaliptraCmdResult<(u32, u32, u32)> {
+    Mci::<DefaultSyscalls>::new()
+        .lc_status()
+        .map_err(|_| CaliptraCompletionCode::OperationFailed)
+}
+
+pub fn lc_transition(target: u32, token: &[u8; 16]) -> CaliptraCmdResult<()> {
+    Mci::<DefaultSyscalls>::new()
+        .lc_transition(target, token)
+        .map_err(|error| match error {
+            ErrorCode::Invalid => CaliptraCompletionCode::InvalidParameter,
+            ErrorCode::Already => CaliptraCompletionCode::InvalidState,
+            ErrorCode::Busy => CaliptraCompletionCode::ResourceUnavailable,
+            ErrorCode::NoAck => CaliptraCompletionCode::Timeout,
+            _ => CaliptraCompletionCode::OperationFailed,
+        })
 }
 
 #[cfg(feature = "ocp-lock")]

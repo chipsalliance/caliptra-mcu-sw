@@ -50,6 +50,7 @@ bitflags::bitflags! {
         const OCP_LOCK_ZERO_HEK = 1 << 16;
         // Bit 17 is reserved (retired ZEROIZE_UDS_FE_AND_ENTER_RMA).
         const AUTH_SET_CERT_CHAIN = 1 << 18;
+        const LC_TRANSITION = 1 << 19;
     }
 }
 
@@ -143,6 +144,10 @@ mod tests {
         assert_eq!(
             AuthorizedSubcommandCapabilities::AUTH_SET_CERT_CHAIN.bits(),
             1 << 18
+        );
+        assert_eq!(
+            AuthorizedSubcommandCapabilities::LC_TRANSITION.bits(),
+            1 << 19
         );
     }
 

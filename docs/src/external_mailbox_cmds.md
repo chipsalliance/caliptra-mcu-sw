@@ -101,6 +101,8 @@ framing and is not changed by this Runtime ABI.
 | MC_FE_STATUS                  | 0x4D43_4653 ("MCFS") | Reports field entropy partition status.                                                |
 | MC_VENDOR_PK_HASH_STATUS      | 0x4D56_5053 ("MVPS") | Reports occupied vendor PK hash slots and their PQC key types.                          |
 | MC_HEK_STATUS                 | 0x4D48_4B53 ("MHKS") | Reports used HEK slots and the total number of configured HEK slots.                    |
+| MC_LC_STATUS                  | 0x4D4C_4353 ("MLCS") | Reports the lifecycle controller status, state and transition count.                    |
+| MC_LC_TRANSITION              | 0x4D4C_4354 ("MLCT") | Target ID under `MC_AUTHORIZED_COMMAND`; see [LC Transition](caliptra_common_commands.md#lc-transition). |
 | MC_FUSE_REVOKE_VENDOR_PUB_KEY | 0x4D52_564B ("MRVK") | Target ID under `MC_AUTHORIZED_COMMAND`; see [fuses spec](fuses.md).                    |
 | MC_FUSE_REVOKE_VENDOR_PK_HASH | 0x5256_4b48 ("RVKH") | Target ID under `MC_AUTHORIZED_COMMAND`; see [fuses spec](fuses.md).                    |
 | MC_AUTH_SET_CERT_CHAIN        | 0x4D41_5343 ("MASC") | Target ID under `MC_AUTHORIZED_COMMAND`; authorizes a certificate-chain write or erase for a managed PKI slot. |
@@ -579,6 +581,15 @@ of configured HEK slots. This command does not require authorization.
 Command Code: `0x4D48_4B53` ("MHKS")
 
 Payload semantics are defined by [HEK Status](caliptra_common_commands.md#hek-status).
+
+### MC_LC_STATUS
+
+Reports the raw lifecycle controller status, state and transition count. This
+command does not require authorization.
+
+Command Code: `0x4D4C_4353` ("MLCS")
+
+Payload semantics are defined by [LC Status](caliptra_common_commands.md#lc-status).
 
 ### MC_OCP_LOCK_PROGRAM_HEK
 
