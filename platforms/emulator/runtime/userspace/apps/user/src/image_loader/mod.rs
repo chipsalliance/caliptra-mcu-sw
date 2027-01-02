@@ -297,8 +297,9 @@ async fn image_loading<D: DMAMapping>(
             #[cfg(feature = "streaming-boot")]
             {
                 let fw_params = PldmFirmwareDeviceParams {
-                    descriptors: &config::streaming_boot_consts::DESCRIPTOR.get()[..],
-                    fw_params: config::streaming_boot_consts::STREAMING_BOOT_FIRMWARE_PARAMS.get(),
+                    device_identifiers: &config::streaming_boot_consts::DEVICE_IDENTIFIERS,
+                    firmware_parameters: &config::streaming_boot_consts::FIRMWARE_PARAMETERS,
+                    component: &config::streaming_boot_consts::COMPONENT,
                 };
                 let pldm_image_loader =
                     PldmImageLoader::new(&fw_params, EXECUTOR.get().spawner(), dma_mapping);
@@ -481,13 +482,17 @@ async fn image_loading<D: DMAMapping>(
         feature = "test-pldm-fw-update-e2e"
     ))]
     {
-        let fdops = pldm_fdops_mock::FdOpsObject::new();
-        let mut pldm_service = PldmService::init(&fdops, EXECUTOR.get().spawner());
+        static FD_OPS: static_cell::StaticCell<pldm_fdops_mock::FdOpsObject> =
+            static_cell::StaticCell::new();
+        static PLDM_SERVICE: static_cell::StaticCell<PldmService<'static>> =
+            static_cell::StaticCell::new();
+        let fdops = FD_OPS.init(pldm_fdops_mock::FdOpsObject::new());
+        let pldm_service = PLDM_SERVICE.init(PldmService::init(fdops, EXECUTOR.get().spawner()));
         crate::log_info!(
             console_writer,
             "PLDM_APP: Starting PLDM service for testing..."
         );
-        if let Err(e) = pldm_service.start().await {
+        if let Err(e) = pldm_service.start() {
             crate::log_error!(
                 console_writer,
                 "PLDM_APP: Error starting PLDM service: {}",

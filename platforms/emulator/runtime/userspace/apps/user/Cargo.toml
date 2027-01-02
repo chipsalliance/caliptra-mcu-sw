@@ -66,6 +66,7 @@ defmt = { workspace = true, optional = true }
 
 [build-dependencies]
 caliptra-mcu-measurement-api.workspace = true
+caliptra-mcu-pldm-common.workspace = true
 serde.workspace = true
 toml.workspace = true
 

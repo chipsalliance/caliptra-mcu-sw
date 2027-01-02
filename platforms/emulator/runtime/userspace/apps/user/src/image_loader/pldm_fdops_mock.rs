@@ -4,6 +4,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use async_trait::async_trait;
+use caliptra_mcu_pldm_common::codec::PldmCodec;
 use caliptra_mcu_pldm_common::message::firmware_update::apply_complete::ApplyResult;
 use caliptra_mcu_pldm_common::message::firmware_update::get_fw_params::FirmwareParameters;
 use caliptra_mcu_pldm_common::message::firmware_update::get_status::ProgressPercent;
@@ -17,7 +18,9 @@ use caliptra_mcu_pldm_common::protocol::firmware_update::{
 };
 use caliptra_mcu_pldm_common::util::fw_component::FirmwareComponent;
 use caliptra_mcu_pldm_lib::errors as pldm_errors;
-use caliptra_mcu_pldm_lib::firmware_device::fd_ops::{ComponentOperation, FdOps};
+use caliptra_mcu_pldm_lib::firmware_device::fd_ops::{
+    encode_device_identifiers, ComponentOperation, FdOps,
+};
 use core::cell::RefCell;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::lazy_lock::LazyLock;
@@ -104,20 +107,15 @@ impl FdOpsObject {
 
 #[async_trait(?Send)]
 impl FdOps for FdOpsObject {
-    fn get_device_identifiers(&self, device_identifiers: &mut [Descriptor]) -> McuResult<usize> {
-        let dev_id = DESCRIPTORS.get();
-        if device_identifiers.len() < dev_id.len() {
-            Err(pldm_errors::DEVICE_IDENTIFIERS_ERROR)
-        } else {
-            device_identifiers[..dev_id.len()].copy_from_slice(dev_id);
-            Ok(dev_id.len())
-        }
+    fn device_identifiers_bytes(&self, buf: &mut [u8]) -> McuResult<usize> {
+        encode_device_identifiers(DESCRIPTORS.get(), buf)
     }
 
-    fn get_firmware_parms(&self, firmware_params: &mut FirmwareParameters) -> McuResult<()> {
-        let fw_params = FIRMWARE_PARAMS.get();
-        *firmware_params = (*fw_params).clone();
-        Ok(())
+    fn firmware_parameters_bytes(&self, buf: &mut [u8]) -> McuResult<usize> {
+        FIRMWARE_PARAMS
+            .get()
+            .encode(buf)
+            .map_err(|_| pldm_errors::BUFFER_TOO_SMALL)
     }
 
     async fn get_xfer_size(&self, ua_transfer_size: usize) -> McuResult<usize> {
@@ -128,10 +126,9 @@ impl FdOps for FdOpsObject {
     fn handle_component(
         &self,
         component: &FirmwareComponent,
-        fw_params: &FirmwareParameters,
         op: ComponentOperation,
     ) -> McuResult<ComponentResponseCode> {
-        let comp_resp_code = component.evaluate_update_eligibility(fw_params);
+        let comp_resp_code = component.evaluate_update_eligibility(FIRMWARE_PARAMS.get());
 
         // If it is update component operation, reset download context
         if op == ComponentOperation::UpdateComponent {

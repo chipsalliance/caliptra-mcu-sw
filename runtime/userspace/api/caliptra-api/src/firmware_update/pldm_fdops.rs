@@ -7,6 +7,7 @@ use super::pldm_context::{State, DOWNLOAD_CTX, FW_UPDATE_HOOKS, PLDM_STATE};
 use alloc::boxed::Box;
 use async_trait::async_trait;
 use caliptra_mcu_flash_image::MIN_FLASH_IMAGE_SIZE;
+use caliptra_mcu_pldm_common::codec::PldmCodec;
 use caliptra_mcu_pldm_common::message::firmware_update::apply_complete::{
     ApplyOutcome, ApplyResult,
 };
@@ -16,11 +17,13 @@ use caliptra_mcu_pldm_common::message::firmware_update::request_fw_data::MAX_PLD
 use caliptra_mcu_pldm_common::message::firmware_update::transfer_complete::TransferResult;
 use caliptra_mcu_pldm_common::message::firmware_update::verify_complete::VerifyResult;
 use caliptra_mcu_pldm_common::protocol::firmware_update::{
-    ComponentResponseCode, Descriptor, PLDM_FWUP_BASELINE_TRANSFER_SIZE,
+    ComponentResponseCode, PLDM_FWUP_BASELINE_TRANSFER_SIZE,
 };
 use caliptra_mcu_pldm_common::util::fw_component::FirmwareComponent;
 use caliptra_mcu_pldm_lib::errors as pldm_errors;
-use caliptra_mcu_pldm_lib::firmware_device::fd_ops::{ComponentOperation, FdOps};
+use caliptra_mcu_pldm_lib::firmware_device::fd_ops::{
+    encode_device_identifiers, ComponentOperation, FdOps,
+};
 use mcu_error::McuResult;
 
 const ESTIMATED_ACTIVATION_TIME_SECS: u16 = 600; // 10 minutes estimated activation time including reset
@@ -29,8 +32,14 @@ pub struct UpdateFdOps {}
 
 impl UpdateFdOps {
     /// Creates a new instance of the UpdateFdOps.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {}
+    }
+
+    fn firmware_parameters(&self) -> McuResult<&'static FirmwareParameters> {
+        DOWNLOAD_CTX
+            .lock(|ctx| ctx.borrow().fw_params)
+            .ok_or(pldm_errors::FIRMWARE_PARAMETERS_ERROR)
     }
 
     async fn copy_data_to_buffer(&self, _offset: usize, data: &[u8]) -> McuResult<()> {
@@ -56,29 +65,17 @@ impl UpdateFdOps {
 
 #[async_trait(?Send)]
 impl FdOps for UpdateFdOps {
-    fn get_device_identifiers(&self, device_identifiers: &mut [Descriptor]) -> McuResult<usize> {
-        let descriptors = DOWNLOAD_CTX.lock(|ctx| ctx.borrow().descriptors);
-        if let Some(descriptors) = descriptors {
-            descriptors.iter().enumerate().for_each(|(i, descriptor)| {
-                if i < device_identifiers.len() {
-                    device_identifiers[i] = *descriptor;
-                }
-            });
-            Ok(descriptors.len())
-        } else {
-            Err(pldm_errors::DEVICE_IDENTIFIERS_ERROR)
-        }
+    fn device_identifiers_bytes(&self, buf: &mut [u8]) -> McuResult<usize> {
+        let descriptors = DOWNLOAD_CTX
+            .lock(|ctx| ctx.borrow().descriptors)
+            .ok_or(pldm_errors::DEVICE_IDENTIFIERS_ERROR)?;
+        encode_device_identifiers(descriptors, buf)
     }
 
-    fn get_firmware_parms(&self, firmware_params: &mut FirmwareParameters) -> McuResult<()> {
-        let fw_params = DOWNLOAD_CTX.lock(|ctx| ctx.borrow().fw_params);
-        if let Some(fw_params) = fw_params {
-            // Clone the firmware parameters to avoid borrowing issues
-            *firmware_params = fw_params.clone();
-            Ok(())
-        } else {
-            Err(pldm_errors::FIRMWARE_PARAMETERS_ERROR)
-        }
+    fn firmware_parameters_bytes(&self, buf: &mut [u8]) -> McuResult<usize> {
+        self.firmware_parameters()?
+            .encode(buf)
+            .map_err(|_| pldm_errors::BUFFER_TOO_SMALL)
     }
 
     async fn get_xfer_size(&self, ua_transfer_size: usize) -> McuResult<usize> {
@@ -88,9 +85,9 @@ impl FdOps for UpdateFdOps {
     fn handle_component(
         &self,
         component: &FirmwareComponent,
-        fw_params: &FirmwareParameters,
         _op: ComponentOperation,
     ) -> McuResult<ComponentResponseCode> {
+        let fw_params = self.firmware_parameters()?;
         if let Some(size) = component.comp_image_size {
             if size < MIN_FLASH_IMAGE_SIZE as u32 {
                 // Image size is too small
