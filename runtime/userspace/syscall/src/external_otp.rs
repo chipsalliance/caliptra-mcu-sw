@@ -16,6 +16,7 @@ use crate::DefaultSyscalls;
 use caliptra_mcu_libtock_platform::{ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
 use core::marker::PhantomData;
+use core::pin::pin;
 
 /// Driver number for the ExternalOTP capsule.
 pub const EXTERNAL_OTP_DRIVER_NUM: u32 = 0xD100_0000;
@@ -80,17 +81,15 @@ impl<S: Syscalls> ExternalOtp<S> {
         S::command(self.driver_num, cmd::SET_PARTITION, partition_id, 0)
             .to_result::<(), ErrorCode>()?;
 
-        let mut sub = TockSubscribe::subscribe::<S>(self.driver_num, subscribe::OPERATION_DONE);
-
-        match S::command(self.driver_num, cmd::READ, offset, 0).to_result::<(), ErrorCode>() {
-            Ok(()) => {}
-            Err(e) => {
-                sub.cancel();
-                return Err(e);
-            }
+        let sub = pin!(TockSubscribe::new());
+        unsafe {
+            sub.as_ref()
+                .subscribe::<S>(self.driver_num, subscribe::OPERATION_DONE);
         }
 
-        let (status, value, _) = TockSubscribe::subscribe_finish(sub).await?;
+        S::command(self.driver_num, cmd::READ, offset, 0).to_result::<(), ErrorCode>()?;
+
+        let (status, value, _) = sub.await?;
         if status == 0 {
             Ok(value)
         } else {
@@ -103,17 +102,15 @@ impl<S: Syscalls> ExternalOtp<S> {
         S::command(self.driver_num, cmd::SET_PARTITION, partition_id, 0)
             .to_result::<(), ErrorCode>()?;
 
-        let mut sub = TockSubscribe::subscribe::<S>(self.driver_num, subscribe::OPERATION_DONE);
-
-        match S::command(self.driver_num, cmd::WRITE, offset, value).to_result::<(), ErrorCode>() {
-            Ok(()) => {}
-            Err(e) => {
-                sub.cancel();
-                return Err(e);
-            }
+        let sub = pin!(TockSubscribe::new());
+        unsafe {
+            sub.as_ref()
+                .subscribe::<S>(self.driver_num, subscribe::OPERATION_DONE);
         }
 
-        let (status, _, _) = TockSubscribe::subscribe_finish(sub).await?;
+        S::command(self.driver_num, cmd::WRITE, offset, value).to_result::<(), ErrorCode>()?;
+
+        let (status, _, _) = sub.await?;
         if status == 0 {
             Ok(())
         } else {
@@ -123,19 +120,16 @@ impl<S: Syscalls> ExternalOtp<S> {
 
     /// Lock a partition, preventing further writes.
     pub async fn lock_partition(&self, partition_id: u32) -> Result<(), ErrorCode> {
-        let mut sub = TockSubscribe::subscribe::<S>(self.driver_num, subscribe::OPERATION_DONE);
-
-        match S::command(self.driver_num, cmd::LOCK_PARTITION, partition_id, 0)
-            .to_result::<(), ErrorCode>()
-        {
-            Ok(()) => {}
-            Err(e) => {
-                sub.cancel();
-                return Err(e);
-            }
+        let sub = pin!(TockSubscribe::new());
+        unsafe {
+            sub.as_ref()
+                .subscribe::<S>(self.driver_num, subscribe::OPERATION_DONE);
         }
 
-        let (status, _, _) = TockSubscribe::subscribe_finish(sub).await?;
+        S::command(self.driver_num, cmd::LOCK_PARTITION, partition_id, 0)
+            .to_result::<(), ErrorCode>()?;
+
+        let (status, _, _) = sub.await?;
         if status == 0 {
             Ok(())
         } else {
@@ -145,19 +139,16 @@ impl<S: Syscalls> ExternalOtp<S> {
 
     /// Check whether a partition is locked.
     pub async fn is_partition_locked(&self, partition_id: u32) -> Result<bool, ErrorCode> {
-        let mut sub = TockSubscribe::subscribe::<S>(self.driver_num, subscribe::OPERATION_DONE);
-
-        match S::command(self.driver_num, cmd::IS_PARTITION_LOCKED, partition_id, 0)
-            .to_result::<(), ErrorCode>()
-        {
-            Ok(()) => {}
-            Err(e) => {
-                sub.cancel();
-                return Err(e);
-            }
+        let sub = pin!(TockSubscribe::new());
+        unsafe {
+            sub.as_ref()
+                .subscribe::<S>(self.driver_num, subscribe::OPERATION_DONE);
         }
 
-        let (status, value, _) = TockSubscribe::subscribe_finish(sub).await?;
+        S::command(self.driver_num, cmd::IS_PARTITION_LOCKED, partition_id, 0)
+            .to_result::<(), ErrorCode>()?;
+
+        let (status, value, _) = sub.await?;
         if status == 0 {
             Ok(value != 0)
         } else {

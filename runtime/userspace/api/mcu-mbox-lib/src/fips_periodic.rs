@@ -13,6 +13,7 @@ use caliptra_mcu_libtockasync::TockSubscribe;
 use caliptra_mcu_userlog::{log_error, log_info};
 #[allow(unused_imports)]
 use core::fmt::Write;
+use core::pin::pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -86,7 +87,10 @@ async fn sleep_ms(ms: u32) {
 
     let ticks = Milliseconds(ms).to_ticks(freq).0;
 
-    let sub = TockSubscribe::subscribe::<DefaultSyscalls>(DRIVER_NUM, 0);
+    let sub = pin!(TockSubscribe::new());
+    unsafe {
+        sub.as_ref().subscribe::<DefaultSyscalls>(DRIVER_NUM, 0);
+    }
     let _ = DefaultSyscalls::command(DRIVER_NUM, command::SET_RELATIVE, ticks, 0);
     let _ = sub.await;
 }

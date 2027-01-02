@@ -5,6 +5,7 @@ use caliptra_mcu_libtock_alarm::{Convert, Hz, Milliseconds};
 use caliptra_mcu_libtock_platform::{self as platform};
 use caliptra_mcu_libtock_platform::{DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
+use core::pin::pin;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 
@@ -50,7 +51,10 @@ impl<S: Syscalls, C: platform::subscribe::Config> AsyncAlarm<S, C> {
     pub async fn sleep_ticks(ticks: u32) -> Result<(), ErrorCode> {
         // bad things happen if multiple tasks try to use the alarm at once
         let guard = ALARM_MUTEX.lock().await;
-        let sub = TockSubscribe::subscribe::<S>(DRIVER_NUM, 0);
+        let sub = pin!(TockSubscribe::new());
+        unsafe {
+            sub.as_ref().subscribe::<S>(DRIVER_NUM, 0);
+        }
         S::command(DRIVER_NUM, command::SET_RELATIVE, ticks, 0)
             .to_result()
             .map(|_when: u32| ())?;
@@ -145,6 +149,31 @@ mod tests {
         });
         assert_eq!(
             AsyncAlarm::<fake::Syscalls>::get_milliseconds(),
+            Err(ErrorCode::Busy)
+        );
+    }
+
+    #[test]
+    fn sleep_ticks_returns_set_relative_error() {
+        let kernel = fake::Kernel::new();
+        let alarm = fake::Alarm::new(1_000_000);
+        kernel.add_driver(&alarm);
+        kernel.add_expected_syscall(ExpectedSyscall::Subscribe {
+            driver_num: DRIVER_NUM,
+            subscribe_num: subscribe::CALLBACK,
+            skip_with_error: None,
+        });
+        kernel.add_expected_syscall(ExpectedSyscall::Command {
+            driver_id: DRIVER_NUM,
+            command_id: command::SET_RELATIVE,
+            argument0: 5,
+            argument1: 0,
+            override_return: Some(command_return::failure(ErrorCode::Busy)),
+        });
+
+        // SET_RELATIVE fails, so sleep_ticks returns before the upcall; that used to panic.
+        assert_eq!(
+            futures::executor::block_on(AsyncAlarm::<fake::Syscalls>::sleep_ticks(5)),
             Err(ErrorCode::Busy)
         );
     }

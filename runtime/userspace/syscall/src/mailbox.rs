@@ -7,7 +7,7 @@ use alloc::boxed::Box;
 use async_trait::async_trait;
 use caliptra_mcu_libtock_platform::{share, DefaultConfig, ErrorCode, Syscalls};
 use caliptra_mcu_libtockasync::TockSubscribe;
-use core::{hint::black_box, marker::PhantomData};
+use core::{hint::black_box, marker::PhantomData, pin::pin};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex};
 
 // Global mutex to ensure that multiple tasks do not overwrite each other's upcall pointers.
@@ -89,26 +89,27 @@ impl<S: Syscalls> Mailbox<S> {
             let mutex = MAILBOX_MUTEX.lock().await;
 
             // Subscribe to the asynchronous notification for when the command is processed
+            let sub = pin!(TockSubscribe::new());
             let result = share::scope::<(), _, _>(|_handle| {
-                let mut sub = TockSubscribe::subscribe_allow_ro_rw::<S, DefaultConfig>(
-                    self.driver_num,
-                    mailbox_subscribe::COMMAND_DONE,
-                    mailbox_ro_buffer::INPUT,
-                    input_data,
-                    mailbox_rw_buffer::RESPONSE,
-                    response_buffer,
-                );
+                unsafe {
+                    sub.as_ref().subscribe_allow_ro_rw::<S, DefaultConfig>(
+                        self.driver_num,
+                        mailbox_subscribe::COMMAND_DONE,
+                        mailbox_ro_buffer::INPUT,
+                        input_data,
+                        mailbox_rw_buffer::RESPONSE,
+                        response_buffer,
+                    );
+                }
 
                 // Issue the command to the kernel
                 match S::command(self.driver_num, mailbox_cmd::EXECUTE_COMMAND, command, 0)
                     .to_result::<(), ErrorCode>()
                 {
-                    Ok(()) => Ok(TockSubscribe::subscribe_finish(sub)),
+                    Ok(()) => Ok(sub),
                     Err(err) => {
                         S::unallow_ro(self.driver_num, mailbox_ro_buffer::INPUT);
                         S::unallow_rw(self.driver_num, mailbox_rw_buffer::RESPONSE);
-                        // If command returned error immediately, cancel the future
-                        sub.cancel();
                         Err(MailboxError::ErrorCode(err))
                     }
                 }
@@ -160,22 +161,24 @@ impl<S: Syscalls> Mailbox<S> {
 
     /// Sends a chunk of data for a previously started chunked mailbox request.
     pub async fn send_chunk(&self, buffer: &[u8]) -> Result<(u32, u32, u32), MailboxError> {
+        let sub = pin!(TockSubscribe::new());
         share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_ro::<S, DefaultConfig>(
-                self.driver_num,
-                mailbox_subscribe::COMMAND_DONE,
-                mailbox_ro_buffer::INPUT,
-                buffer,
-            );
+            unsafe {
+                sub.as_ref().subscribe_allow_ro::<S, DefaultConfig>(
+                    self.driver_num,
+                    mailbox_subscribe::COMMAND_DONE,
+                    mailbox_ro_buffer::INPUT,
+                    buffer,
+                );
+            }
 
             // Issue the command to the kernel
             match S::command(self.driver_num, mailbox_cmd::NEXT_PAYLOAD_CHUNK, 0, 0)
                 .to_result::<(), ErrorCode>()
             {
-                Ok(()) => Ok(TockSubscribe::subscribe_finish(sub)),
+                Ok(()) => Ok(sub),
                 Err(err) => {
                     S::unallow_ro(self.driver_num, mailbox_ro_buffer::INPUT);
-                    sub.cancel();
                     Err(MailboxError::ErrorCode(err))
                 }
             }
@@ -197,13 +200,16 @@ impl<S: Syscalls> Mailbox<S> {
         command: u32,
         response_buffer: &mut [u8],
     ) -> Result<usize, MailboxError> {
+        let sub = pin!(TockSubscribe::new());
         let result = share::scope::<(), _, _>(|_handle| {
-            let mut sub = TockSubscribe::subscribe_allow_rw::<S, DefaultConfig>(
-                self.driver_num,
-                mailbox_subscribe::COMMAND_DONE,
-                mailbox_rw_buffer::RESPONSE,
-                response_buffer,
-            );
+            unsafe {
+                sub.as_ref().subscribe_allow_rw::<S, DefaultConfig>(
+                    self.driver_num,
+                    mailbox_subscribe::COMMAND_DONE,
+                    mailbox_rw_buffer::RESPONSE,
+                    response_buffer,
+                );
+            }
 
             match S::command(
                 self.driver_num,
@@ -213,10 +219,9 @@ impl<S: Syscalls> Mailbox<S> {
             )
             .to_result::<(), ErrorCode>()
             {
-                Ok(()) => Ok(TockSubscribe::subscribe_finish(sub)),
+                Ok(()) => Ok(sub),
                 Err(err) => {
                     S::unallow_rw(self.driver_num, mailbox_rw_buffer::RESPONSE);
-                    sub.cancel();
                     Err(MailboxError::ErrorCode(err))
                 }
             }
