@@ -231,6 +231,7 @@ test-defmt-logging-vdm-ram = ["test-defmt-logging-vdm", "userspace-ram-log", "ca
 test-logging-driver = []
 test-flash-based-boot = ["flash-boot"]
 test-firmware-activate = ["firmware-update"]
+test-firmware-update-axi-staging = ["flash-boot", "firmware-update"]
 test-firmware-update-flash = ["flash-boot", "firmware-update"]
 test-firmware-update-reject = ["flash-boot", "firmware-update"]
 test-firmware-update-streaming = []

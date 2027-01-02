@@ -94,7 +94,7 @@ impl<B: Deref<Target = [u8]> + DerefMut> HashState<B> {
     }
 }
 
-/// Hash algorithms supported by Caliptra's `CM_SHA_*` commands.
+/// Hash algorithms supported by Caliptra's `CM_SHA_*` and `CM_SHA_DMA` commands.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HashAlgo {
     /// SHA-384 (48-byte digest).
@@ -417,7 +417,7 @@ async fn sha_call<A: ScratchAlloc, B: Deref<Target = [u8]> + DerefMut>(
 }
 
 #[inline]
-fn algo_code(algo: HashAlgo) -> u32 {
+pub(crate) fn algo_code(algo: HashAlgo) -> u32 {
     match algo {
         HashAlgo::Sha384 => CM_HASH_ALGO_SHA384,
         HashAlgo::Sha512 => CM_HASH_ALGO_SHA512,

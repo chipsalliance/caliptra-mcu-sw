@@ -67,6 +67,8 @@ mod rng;
 #[cfg(feature = "mailbox-io")]
 mod sha;
 #[cfg(feature = "mailbox-io")]
+mod sha_dma;
+#[cfg(feature = "mailbox-io")]
 mod shake;
 #[cfg(feature = "mailbox-io")]
 mod slice;
@@ -167,6 +169,8 @@ pub use sha::{
     hash_all, sha_finish, sha_init, sha_update, HashAlgo, HashState, SHA_CHUNK_SIZE,
     SHA_CONTEXT_SIZE,
 };
+#[cfg(feature = "mailbox-io")]
+pub use sha_dma::sha_dma;
 #[cfg(feature = "mailbox-io")]
 pub use shake::{
     shake256_finish, shake256_hash, shake256_init, shake256_update, Shake256State,

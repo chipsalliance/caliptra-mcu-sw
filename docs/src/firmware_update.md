@@ -144,6 +144,7 @@ sequenceDiagram
     opt Owner Auth Manifest present
         API->>API: Verify Owner Auth Manifest using VERIFY_OWNER_AUTH_MANIFEST mbox command
     end
+    Note over API: Caliptra hashes the staged images with CM_SHA_DMA when it can read<br/>the staging memory, otherwise the MCU streams them through CM_SHA
     API->>API: Hash MCU Image and verify with SOC Manifest Digest
     loop for all SOC Images
         API->>API: Hash SOC Image and verify with SOC Manifest Digest
@@ -278,6 +279,8 @@ The PLDM package only contains a single component which contains a full flash im
 
 To support full image updates, a SoC-defined staging memory must be provided to store the incoming payload. The designated staging area for the Component must be accessible by the Caliptra ROM to fetch and authorize the image. This staging area could be located in MCU SRAM or MCI mailbox SRAM, as defined in Caliptra 2.1. If the SoC-defined staging memory does not meet this requirement, the image must be copied to the compliant region, which may slightly impact performance. For other components, if the staging memory (e.g., a staging partition on flash) is not directly accessible by the Caliptra core's DMA engine for reading and hashing the image, the MCU must perform the cryptographic operations to compute the hash. The computed hash is then sent via a mailbox command for authorization.
 
+If Caliptra's DMA can read the staging memory, the MCU can hash the staged images with `CM_SHA_DMA` instead. See [Hashing staged images with CM_SHA_DMA](#hashing-staged-images-with-cm_sha_dma).
+
 **Detailed steps**:
 *Note: Actions below are performed by MCU RT Firmware*
 
@@ -289,7 +292,7 @@ To support full image updates, a SoC-defined staging memory must be provided to 
     a. For the Caliptra FW Bundle, the MCU verifies the bundle thorugh the `FIRMWARE_VERIFY` mailbox command.
     b. For the SoC Manifest subcomponent, the MCU sends it to the Caliptra core using the `VERIFY_MANIFEST` mailbox command. The mailbox response confirms the authenticity and correctness of the manifest.
     c. If the package contains an Owner Auth Manifest subcomponent, the MCU sends it to the Caliptra core using the `VERIFY_OWNER_AUTH_MANIFEST` mailbox command. This verifies the manifest without replacing the active Owner Auth Manifest.
-    d. For MCU RT or SoC Image subcomponents, the MCU computes the hash of the MCU RT image and verifies it against the the digest in the verified SoC Manifest. The same is done with the SoC Image subcomponents. Owner SoC Images and the Owner Measurement Policy are verified against the digests in the verified Owner Auth Manifest. Subcomponents are matched to manifest entries by `component_id`.
+    d. For MCU RT or SoC Image subcomponents, the MCU hashes the MCU RT image, with `CM_SHA_DMA` when the staging memory supports it and with `CM_SHA` otherwise, and verifies it against the digest in the verified SoC Manifest. The same is done with the SoC Image subcomponents. Owner SoC Images and the Owner Measurement Policy are verified against the digests in the verified Owner Auth Manifest. Subcomponents are matched to manifest entries by `component_id`.
 6. After verification, the PLDM stack notifies the API to apply the image. If the staging area is not flash, the MCU writes the images from the temporary staging area to the inactive flash partition. Refer to [A/B Partition Mechanism](#a-b-partition-mechanism) for more details.
 7. When the Update Agent issues the `ActivateFirmware` command:
     a. The MCU activates the Caliptra core FW using the `FIRMWARE_LOAD ` mailbox command. This will also reset Caliptra core and boot up with the updated image.
@@ -299,6 +302,30 @@ To support full image updates, a SoC-defined staging memory must be provided to 
     e. During Image loading since `RESET_REASON` is `FW_HITLESS_UPD_RESET`, MCU will check for non-active `VALID` partitions and load the downloaded SoC images. The integrator will need to implement platform specific logic to update the SoC component. This may need clearing the corresponding `FW_EXEC_CTRL` bit of the SoC before loading the new image and setting it back after to indicate to the SoC component the new firmware is ready. 
     d. If all images have been loaded correctly, then the partition is marked as `ACTIVE`.
 
+
+#### Hashing staged images with CM_SHA_DMA
+
+By default, the MCU checks each staged image against its manifest digest (step 5d) with `CM_SHA`, meaning the `CM_SHA_INIT`, `CM_SHA_UPDATE` and `CM_SHA_FINAL` commands. It reads the image from the staging memory and sends it to Caliptra in 512-byte pieces, which is slow for large images.
+
+With `CM_SHA_DMA`, Caliptra reads the image from the staging memory with its own DMA and returns the digest in one command.
+
+To use it, return from `StagingMemory::caliptra_axi_base()` the AXI address at which Caliptra sees staging offset 0. The default returns `None`, which keeps `CM_SHA`.
+
+Even with an address, the MCU uses `CM_SHA` for an image that is empty, whose address or length is not a multiple of 4, or that crosses a 4 GiB boundary.
+
+Requirements when `caliptra_axi_base()` returns an address:
+
+- The Caliptra runtime already running on the device must support `CM_SHA_DMA`. That runtime verifies the update, not the one in the package. If a `CM_SHA_DMA` command fails, verification fails, and the MCU does not retry with `CM_SHA`.
+- For every offset below `size()`, Caliptra's DMA must read at `caliptra_axi_base() + offset` the same bytes that `read()` returns at that offset.
+- The staging memory cannot be in MCU SRAM, even though the full-image staging area described earlier can be. Caliptra's DMA cannot read MCU SRAM while MCU firmware runs.
+- If the staging memory is in MCI mailbox SRAM, both Caliptra's DMA and the MCU's `read()` must be able to read it during the whole verification.
+- The staging memory must not overlap the staging SRAM that the platform gives the kernel mailbox driver. The driver copies large mailbox requests there, including the Caliptra firmware bundle for `FIRMWARE_VERIFY`, which would overwrite staged images.
+- Image sizes come from the package's table of contents, which is not authenticated, so one image can be up to `size()` bytes. On debug-locked devices, `CPTRA_WDT_CFG` must give Caliptra enough time to hash `size()` bytes in one command.
+- Caliptra's DMA must be able to finish every read of the staging memory. The kernel mailbox driver does not time out a command while Caliptra is running it, so if a read never finishes, no MCU process can use the Caliptra mailbox until Caliptra is reset.
+
+`CM_SHA_DMA` is a PL0 command, and the kernel mailbox driver does not filter commands. So any MCU process that can use the Caliptra mailbox can send it, even when `caliptra_axi_base()` returns `None`.
+
+The command's own rules are in the [`CM_SHA_DMA` section](https://github.com/chipsalliance/caliptra-sw/blob/main/runtime/README.md#cm_sha_dma) of the Caliptra runtime documentation: the address ranges Caliptra accepts, what it does when its DMA cannot finish a read, and what memory its DMA must not be allowed to read.
 
 ### A/B Partition Mechanism
 
@@ -401,5 +428,20 @@ pub struct FirmwareUpdater<'a, D: DMAMapping> {
     /// Returns `Ok(())` on success or an `ErrorCode` on failure.
     fn start(&self) -> Result<(), ErrorCode>;
 
+}
+
+#[async_trait]
+pub trait StagingMemory: core::fmt::Debug + Send + Sync {
+    async fn write(&self, offset: usize, data: &[u8]) -> Result<(), ErrorCode>;
+    async fn read(&self, offset: usize, data: &mut [u8]) -> Result<(), ErrorCode>;
+    async fn image_valid(&self, img_sz: usize) -> Result<(), ErrorCode>;
+    fn size(&self) -> usize;
+
+    /// Caliptra's AXI address of staging offset 0, used to hash staged images with
+    /// `CM_SHA_DMA`; `None` (the default) keeps `CM_SHA`. Return `Some` only if the
+    /// running Caliptra runtime supports `CM_SHA_DMA`: failures are not retried with `CM_SHA`.
+    fn caliptra_axi_base(&self) -> Option<u64> {
+        None
+    }
 }
 ```
